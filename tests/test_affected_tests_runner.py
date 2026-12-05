@@ -2,6 +2,7 @@
 
 import json
 import os
+import subprocess
 
 import pytest
 
@@ -34,6 +35,106 @@ def mixed_tests(tmp_path, monkeypatch):
     assert status == 0, output
     monkeypatch.chdir(tmp_path)
     return tmp_path
+
+
+def test_affected_tests_help_example_runs(mixed_tests, cli_runner):
+    help_result = invoke_cli(cli_runner, ["affected-tests", "--help"])
+    example = next(line.strip() for line in help_result.stdout.splitlines() if "roam affected-tests --staged" in line)
+    actual = invoke_cli(cli_runner, example.split()[1:])
+    assert actual.exit_code == 0, actual.output
+
+
+def test_affected_tests_json_command_keeps_runner_fields(mixed_tests, cli_runner):
+    plain = invoke_cli(cli_runner, ["affected-tests", "transform", "--command"])
+    assert plain.exit_code == 0
+    assert "pytest test_main.py" in plain.stdout.splitlines()
+
+    result = invoke_cli(cli_runner, ["--json", "affected-tests", "transform", "--command"])
+    assert result.exit_code == 0
+    commands = json.loads(result.stdout)["test_commands"]
+    assert [entry["command"] for entry in commands] == ["pytest test_main.py"]
+
+
+def test_affected_tests_staged_empty_with_explicit_target(mixed_tests, cli_runner):
+    result = invoke_cli(cli_runner, ["--json", "affected-tests", "transform", "--staged"])
+    assert result.exit_code == 0
+    assert json.loads(result.stdout)["test_files"] == ["test_main.py"]
+
+
+def test_affected_tests_missing_explicit_file_is_structured(mixed_tests, cli_runner):
+    result = invoke_cli(cli_runner, ["--json", "affected-tests", "absent_module.py"])
+    assert result.exit_code != 0
+    summary = json.loads(result.stdout)["summary"]
+    assert summary["partial_success"] is True
+    assert "absent_module.py" in summary["verdict"]
+
+
+@pytest.mark.parametrize("stage_known", [False, True], ids=["unindexed", "mixed"])
+def test_staged_paths_use_exact_index_matches(project_factory, cli_runner, stage_known):
+    project = project_factory(
+        {
+            "nested/fresh.py": "def different(): return 1\n",
+            "core.py": "def known(): return 1\n",
+            "tests/test_known.py": "from core import known\ndef test_known(): assert known() == 1\n",
+            "tests/test_different.py": "from nested.fresh import different\ndef test_different(): assert different() == 1\n",
+            "pytest.ini": "[pytest]\n",
+        }
+    )
+    # Stage a new root file that has a suffix match in the existing index.
+    (project / "fresh.py").write_text("def distinct(): return 2\n", encoding="utf-8")
+    staged = ["fresh.py"]
+    if stage_known:
+        (project / "core.py").write_text("def known(): return 2\n", encoding="utf-8")
+        staged.append("core.py")
+    subprocess.run(["git", "add", "--", *staged], cwd=project, check=True, timeout=15)
+
+    result = invoke_cli(cli_runner, ["--json", "affected-tests", "--staged"], cwd=project)
+    data = json.loads(result.stdout)
+    assert data["summary"]["unindexed_staged_files"] == 1
+    assert data["unindexed_staged_paths"] == ["fresh.py"]
+    assert data["summary"]["partial_success"] is True
+    assert data["test_files"] == (["tests/test_known.py"] if stage_known else [])
+
+
+def test_affected_tests_git_read_failure_is_distinct_from_empty(mixed_tests, cli_runner):
+    # Break only this disposable project's Git index. Roam's SQLite index remains intact.
+    (mixed_tests / ".git/index").write_bytes(b"invalid index")
+    result = invoke_cli(cli_runner, ["--json", "affected-tests", "--staged"])
+    data = json.loads(result.stdout)
+    summary = data["summary"]
+    assert summary["state"] == "git_error"
+    assert summary["git_error"]
+    assert summary["partial_success"] is True
+    assert "no staged changes" not in summary["verdict"].lower()
+
+
+@pytest.mark.parametrize("stage", ["clean", "git_error", "unindexed", "mixed"])
+def test_staged_sarif_distinguishes_empty_from_incomplete(mixed_tests, cli_runner, stage):
+    if stage == "git_error":
+        (mixed_tests / ".git/index").write_bytes(b"invalid index")
+    elif stage in {"unindexed", "mixed"}:
+        (mixed_tests / "new_source.py").write_text("def extra(): pass\n", encoding="utf-8")
+        files = ["new_source.py"]
+        if stage == "mixed":
+            (mixed_tests / "main.py").write_text("def transform(): return 42\n", encoding="utf-8")
+            files.append("main.py")
+        subprocess.run(["git", "add", "--", *files], cwd=mixed_tests, check=True, timeout=15)
+
+    result = invoke_cli(cli_runner, ["--sarif", "affected-tests", "--staged"])
+    run = json.loads(result.stdout)["runs"][0]
+    notices = [
+        notice["message"]["text"]
+        for invocation in run.get("invocations", [])
+        for notice in invocation.get("toolExecutionNotifications", [])
+    ]
+    if stage == "clean":
+        assert notices == []
+    elif stage == "git_error":
+        assert any("git" in notice.lower() for notice in notices), notices
+    else:
+        assert any("index" in notice.lower() for notice in notices), notices
+    paths = {r["locations"][0]["physicalLocation"]["artifactLocation"]["uri"] for r in run["results"]}
+    assert paths == ({"test_main.py"} if stage == "mixed" else set())
 
 
 def test_typescript_uses_vitest_and_python_uses_pytest(mixed_tests, cli_runner):

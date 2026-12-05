@@ -19,6 +19,7 @@ Scope: behaviour-only tests against the JSON envelope shape. No new fixtures.
 
 from __future__ import annotations
 
+import subprocess
 import sys
 from pathlib import Path
 
@@ -136,3 +137,66 @@ class TestPreflightResolutionDisclosure:
         assert data["partial_success"] is True
         # Error path keeps the existing ``risk_level`` shape.
         assert data["summary"]["risk_level"] == "UNKNOWN"
+
+
+@pytest.mark.parametrize("stage", ["clean", "git_error", "unindexed", "mixed", "indexed", "symbol_free"])
+def test_staged_preflight_reports_exact_git_scope(project_factory, cli_runner, stage):
+    project = project_factory(
+        {
+            "nested/fresh.py": "def different(): return 1\n",
+            "core.py": "def known(): return 1\n",
+            "tests/test_known.py": "from core import known\ndef test_known(): assert known() == 1\n",
+            "pytest.ini": "[pytest]\n",
+            "empty.py": "# no symbols\n",
+        }
+    )
+    staged = []
+    if stage == "git_error":
+        (project / ".git/index").write_bytes(b"invalid index")
+    if stage in {"unindexed", "mixed"}:
+        (project / "fresh.py").write_text("def distinct(): return 2\n", encoding="utf-8")
+        staged.append("fresh.py")
+    if stage in {"indexed", "mixed"}:
+        (project / "core.py").write_text("def known(): return 2\n", encoding="utf-8")
+        staged.append("core.py")
+    if stage == "symbol_free":
+        (project / "empty.py").write_text("# still no symbols\n", encoding="utf-8")
+        staged.append("empty.py")
+    if staged:
+        subprocess.run(["git", "add", "--", *staged], cwd=project, check=True, timeout=15)
+
+    result = invoke_cli(cli_runner, ["preflight", "--staged"], cwd=project / "nested", json_mode=True)
+    data = parse_json_output(result, "preflight")
+    summary = data["summary"]
+    if stage in {"mixed", "indexed"}:
+        assert data["tests"]["test_files"] == ["tests/test_known.py"]
+        assert summary["files_checked"] == 1
+    if stage in {"unindexed", "mixed"}:
+        assert summary["state"] == "staged_paths_unindexed"
+        assert summary["staged_files"] == len(staged)
+        assert summary["unindexed_staged_files"] == 1
+        assert data["unindexed_staged_paths"] == ["fresh.py"]
+        assert summary["partial_success"] is True
+        assert summary["risk_level"] == "UNKNOWN"
+        assert "index" in summary["verdict"].lower()
+        if stage == "mixed":
+            assert summary["indexed_risk_level"] in {"LOW", "MEDIUM", "HIGH", "CRITICAL"}
+            text_result = invoke_cli(cli_runner, ["preflight", "--staged"], cwd=project, json_mode=False)
+            assert text_result.exit_code == 0
+            assert "Overall risk: UNKNOWN" in text_result.output
+    elif stage == "symbol_free":
+        assert summary["state"] == "no_staged_symbols"
+        assert summary["risk_level"] == "UNKNOWN"
+        assert "no indexed symbols" in summary["verdict"].lower()
+    elif stage == "git_error":
+        assert summary["state"] == "git_error"
+        assert summary["git_error"]
+        assert summary["risk_level"] == "UNKNOWN"
+    elif stage == "clean":
+        assert summary["state"] == "no_staged_changes"
+        assert summary.get("git_error") is None
+        assert summary["risk_level"] == "UNKNOWN"
+    else:
+        assert summary["staged_files"] == 1
+        assert summary.get("unindexed_staged_files", 0) == 0
+        assert summary["risk_level"] in {"LOW", "MEDIUM", "HIGH", "CRITICAL"}

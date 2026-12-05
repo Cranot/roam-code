@@ -326,16 +326,9 @@ class TestStagedResolutionDisclosure:
         )
 
 
-class TestSilentSafeInheritedFromSharedHelper:
-    """Family-confirmation test: cmd_affected_tests inherits the same
-    silent-SAFE shape as cmd_diff, cmd_pr_diff, cmd_attest, and
-    cmd_test_gaps via the shared ``get_changed_files`` helper. FIFTH
-    strict consumer -- elevates the family to 5-STRONG STRUCTURAL.
-    Pins the inheritance so a fix to the shared helper unblocks ALL
-    FIVE consumers atomically."""
-
-    def test_staged_envelope_has_git_error_field(self, cli_runner, clean_indexed_project, monkeypatch):
-        """--staged-on-clean must emit ``summary.git_error`` distinct from no-args."""
+class TestSuccessfulEmptyComparison:
+    def test_staged_clean_tree_is_complete(self, cli_runner, clean_indexed_project, monkeypatch):
+        """Git successfully observed an empty staged diff."""
         monkeypatch.chdir(clean_indexed_project)
         result = invoke_cli(
             cli_runner,
@@ -343,12 +336,10 @@ class TestSilentSafeInheritedFromSharedHelper:
             cwd=clean_indexed_project,
             json_mode=True,
         )
-        data = parse_json_output(result, "affected-tests")
-        summary = data["summary"]
-        git_error = summary.get("git_error")
-        assert git_error and isinstance(git_error, str) and git_error.strip(), (
-            f"W805-SSSS: --staged-on-clean path must emit summary.git_error distinct from no-args; got {git_error!r}"
-        )
+        summary = parse_json_output(result, "affected-tests")["summary"]
+        assert summary["state"] == "no_staged_changes"
+        assert summary.get("git_error") is None
+        assert summary["partial_success"] is False
 
 
 # ---------------------------------------------------------------------------

@@ -1340,6 +1340,48 @@ class TestCompoundOperations:
                 "Payment",
             ]
 
+    @pytest.mark.parametrize(
+        ("preflight", "partial", "failed"),
+        [
+            ({"summary": {"verdict": "LOW risk"}}, False, []),
+            ({"summary": {"verdict": "incomplete coverage", "partial_success": True}}, True, []),
+            ({"error": "Git failed"}, True, ["preflight"]),
+        ],
+    )
+    def test_prepare_change_staged_only(self, preflight, partial, failed):
+        from roam.mcp_server import prepare_change
+
+        with patch("roam.mcp_server._run_roam", return_value=preflight) as run:
+            result = prepare_change(symbol="", staged=True)
+        run.assert_called_once_with(["preflight", "--staged"], ".")
+        summary = result["summary"]
+        assert summary["failed_subcommands"] == failed
+        assert summary["errors"] == len(failed)
+        assert summary["partial_success"] is partial
+        assert summary["skipped_subcommands"] == {"context": "requires_symbol", "effects": "requires_symbol"}
+        if failed:
+            assert result["_errors"] == [{"command": "preflight", "error": "Git failed"}]
+        else:
+            assert summary["sections"] == ["preflight"]
+            assert result["preflight"] == preflight
+            assert "_errors" not in result
+
+    def test_prepare_change_symbol_preserves_partial_staged_scope(self):
+        from roam.mcp_server import prepare_change
+
+        preflight = {"summary": {"verdict": "Incomplete staged preflight", "partial_success": True}}
+        with patch("roam.mcp_server._run_roam") as run:
+            run.side_effect = [
+                preflight,
+                {"summary": {"verdict": "context ok"}},
+                {"summary": {"verdict": "effects ok"}},
+            ]
+            result = prepare_change(symbol="delivery_cost", staged=True)
+        assert result["summary"]["sections"] == ["preflight", "context", "effects"]
+        assert result["summary"]["failed_subcommands"] == []
+        assert result["summary"]["partial_success"] is True
+        assert "skipped_subcommands" not in result["summary"]
+
     def test_prepare_change_staged(self):
         from roam.mcp_server import prepare_change
 

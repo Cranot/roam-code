@@ -45,7 +45,7 @@ from roam.commands.changed_files import (
     GIT_ERROR,
     get_changed_files_status,
     is_test_file,
-    resolve_changed_to_db,
+    resolve_exact_changed_files,
 )
 from roam.commands.resolve import ensure_index, find_symbol, resolve_file_symbols
 from roam.db.connection import batched_in, find_project_root, open_db
@@ -2935,6 +2935,23 @@ def _looks_like_file(target):
     return "/" in target or "\\" in target or target.endswith(".py")
 
 
+def _emit_target_not_found(target, verdict, json_mode):
+    if json_mode:
+        disclosure = resolution_disclosure("unresolved", target=target)
+        click.echo(
+            to_json(
+                json_envelope(
+                    "affected-tests",
+                    summary={"verdict": verdict, "state": "not_found", **disclosure},
+                    **disclosure,
+                )
+            )
+        )
+    else:
+        click.echo(verdict)
+    raise SystemExit(1)
+
+
 # ---------------------------------------------------------------------------
 # CLI command
 # ---------------------------------------------------------------------------
@@ -2961,7 +2978,7 @@ def _looks_like_file(target):
     "--command",
     "show_command",
     is_flag=True,
-    help="Output runnable commands for the detected test runners",
+    help="Output runnable commands in text mode. JSON includes the same commands in test_commands.",
 )
 @click.pass_context
 def affected_tests_cmd(ctx, target, staged, show_command):
@@ -3008,7 +3025,7 @@ def affected_tests_cmd(ctx, target, staged, show_command):
     Examples:
       roam affected-tests handle_login
       roam affected-tests src/auth.py
-      roam affected-tests --staged --show-command
+      roam affected-tests --staged --command
 
     See also ``test-map`` (test topology for one symbol), ``preflight``
     (pre-change safety), and ``pr-risk`` (overall PR risk score).
@@ -3056,44 +3073,40 @@ def affected_tests_cmd(ctx, target, staged, show_command):
         resolution_tier: str = "symbol"
         resolved_target_label: str | None = None
 
-        # --staged mode: resolve changed files to symbols
+        staged_status = {}
+        unindexed_paths = []
+        staged_message = ""
         if staged:
-            root = find_project_root()
-            # W805-SSSS: use get_changed_files_status so the --staged path
-            # emits a JSON envelope (not plain text) and discloses
-            # state/git_error when the helper returns [].
             try:
-                changed, _staged_git_err = get_changed_files_status(root, staged=True)
-            except Exception:  # noqa: BLE001
-                changed, _staged_git_err = [], GIT_ERROR
-            if not changed:
-                if json_mode:
-                    click.echo(
-                        to_json(
-                            json_envelope(
-                                "affected-tests",
-                                summary={
-                                    "verdict": "no staged changes found",
-                                    "state": "git_error" if _staged_git_err else "no_staged_changes",
-                                    "git_error": _staged_git_err or "no_staged_changes",
-                                    "partial_success": True,
-                                    "tests": [],
-                                },
-                            )
-                        )
-                    )
-                else:
-                    click.echo("No staged changes found.")
-                return
-            file_map = resolve_changed_to_db(conn, changed)
-            if not file_map:
-                click.echo("Staged files not found in index. Try `roam index` first.")
-                return
-            for path, fid in file_map.items():
-                all_file_paths.add(path)
-                syms = conn.execute("SELECT id FROM symbols WHERE file_id = ?", (fid,)).fetchall()
-                all_sym_ids.update(s["id"] for s in syms)
-            target_label = f"staged changes ({len(file_map)} files)"
+                changed, git_error = get_changed_files_status(find_project_root(), staged=True)
+            except Exception as exc:  # noqa: BLE001
+                log_swallowed("affected-tests:staged_git", exc)
+                changed, git_error = [], GIT_ERROR
+            # Git supplies repository-relative paths. Only an exact match is evidence
+            # for the staged file, even if an indexed file has the same basename.
+            indexed = resolve_exact_changed_files(conn, changed)
+            all_file_paths.update(indexed)
+            all_sym_ids.update(
+                row["id"]
+                for row in batched_in(conn, "SELECT id FROM symbols WHERE file_id IN ({ph})", list(indexed.values()))
+            )
+            unindexed_paths = sorted(set(changed) - all_file_paths)
+            if git_error:
+                staged_status = {"state": "git_error", "git_error": git_error}
+                staged_message = f"Could not read staged changes ({git_error})."
+            elif not changed and not target:
+                staged_status = {"state": "no_staged_changes", "git_error": None}
+                staged_message = "No staged changes found."
+            elif unindexed_paths:
+                staged_status = {
+                    "state": "staged_paths_unindexed",
+                    "unindexed_staged_files": len(unindexed_paths),
+                    "staged_files": len(changed),
+                }
+                staged_message = f"{len(unindexed_paths)} of {len(changed)} staged paths absent from the index."
+            if not changed and not target:
+                staged_status["tests"] = []  # Existing empty-stage summary field.
+            target_label = f"staged changes ({len(changed)} files)"
 
         # Explicit target (may combine with --staged)
         if target:
@@ -3109,8 +3122,7 @@ def affected_tests_cmd(ctx, target, staged, show_command):
                 # ``not sym_ids`` — preserves the resolved-but-empty
                 # tier-disclosable shape.
                 if file_tier is None:
-                    click.echo(f"File not found in index: {target}")
-                    raise SystemExit(1)
+                    _emit_target_not_found(target, f"File not found in index: {target}", json_mode)
                 resolution_tier = file_tier
                 all_sym_ids.update(sym_ids)
                 all_file_paths.update(fpaths)
@@ -3123,28 +3135,7 @@ def affected_tests_cmd(ctx, target, staged, show_command):
             else:
                 sym = find_symbol(conn, target)
                 if sym is None:
-                    # W1245 Pattern-2 variant-D: structured unresolved
-                    # envelope on JSON mode so MCP consumers see the
-                    # same disclosure shape as the resolved branches.
-                    if json_mode:
-                        unresolved_disclosure = resolution_disclosure("unresolved", target=target)
-                        click.echo(
-                            to_json(
-                                json_envelope(
-                                    "affected-tests",
-                                    summary={
-                                        "verdict": f"Symbol not found: {target}",
-                                        "partial_success": True,
-                                        "state": "not_found",
-                                        **unresolved_disclosure,
-                                    },
-                                    **unresolved_disclosure,
-                                )
-                            )
-                        )
-                        raise SystemExit(1)
-                    click.echo(f"Symbol not found: {target}")
-                    raise SystemExit(1)
+                    _emit_target_not_found(target, f"Symbol not found: {target}", json_mode)
                 # W1245 \ W1249 Pattern-2 variant-D: ``find_symbol`` stamps
                 # ``_resolution_tier`` on the returned row so the envelope
                 # can distinguish a fully-resolved success from a degraded
@@ -3158,8 +3149,10 @@ def affected_tests_cmd(ctx, target, staged, show_command):
 
         # Gather affected tests
         dispatch_cache = {}
-        results = _gather_affected_tests(conn, all_sym_ids, all_file_paths, dispatch_cache=dispatch_cache)
-        if not json_mode or show_command or sarif_mode:
+        results = []
+        if all_sym_ids or all_file_paths:
+            results = _gather_affected_tests(conn, all_sym_ids, all_file_paths, dispatch_cache=dispatch_cache)
+        if not json_mode or sarif_mode:
             _report_dispatch_cache_errors(dispatch_cache)
 
         seen_order = list(dict.fromkeys(r["file"] for r in results))
@@ -3167,48 +3160,33 @@ def affected_tests_cmd(ctx, target, staged, show_command):
         pytest_cmd = "\n".join(entry["command"] for entry in commands if entry["runner"] == "pytest")
         unknown_message = unknown_runner_message(unknown_runners) if unknown_runners else ""
 
-        if show_command:
+        if show_command and not json_mode and not sarif_mode:
+            if staged_message:
+                click.echo(f"# {staged_message}")
             for command in test_run_lines({"test_commands": commands}, command_only=True):
                 click.echo(command)
             if unknown_message:
                 click.echo(f"# {unknown_message}")
-            if not seen_order:
+            if not seen_order and not staged_message:
                 click.echo("# No affected tests found.")
             return
 
-        # SARIF output (W1160): projection for CI / GitHub Code Scanning.
-        # Branches BEFORE json/text so the pre-existing paths stay
-        # byte-identical to pre-W1160.
+        staged_incomplete = staged_status.get("state") in {"git_error", "staged_paths_unindexed"}
         if sarif_mode:
-            from roam.output.sarif import affected_tests_to_sarif, write_sarif
+            from roam.output.sarif import affected_tests_to_sarif, with_sarif_disclosures, write_sarif
 
-            click.echo(
-                write_sarif(
-                    affected_tests_to_sarif(
-                        {
-                            "command": "affected-tests",
-                            "summary": {"target": target_label},
-                            "tests": [
-                                {
-                                    "file": r["file"],
-                                    "symbol": r["symbol"],
-                                    "kind": r["kind"],
-                                    "hops": r["hops"],
-                                    "via": r["via"],
-                                }
-                                for r in results
-                            ],
-                        }
-                    )
-                )
-            )
+            sarif = affected_tests_to_sarif({"summary": {"target": target_label}, "tests": results})
+            notices = [staged_message] if staged_incomplete else []
+            click.echo(write_sarif(with_sarif_disclosures(sarif, notices)))
             return
 
         # JSON output
         if json_mode:
             kind_counts = count_kinds(results)
 
-            if results:
+            if staged_message and not (all_sym_ids or all_file_paths):
+                verdict = staged_message
+            elif results:
                 verdict = f"{len(results)} tests affected ({len(seen_order)} files) for {target_label}"
             else:
                 verdict = f"no tests affected for {target_label}"
@@ -3225,17 +3203,24 @@ def affected_tests_cmd(ctx, target, staged, show_command):
                 verdict = f"{verdict} [fuzzy resolution]"
             elif resolution_tier == "file_substring":
                 verdict = f"{verdict} [file substring match]"
+            if staged_incomplete and not (all_sym_ids or all_file_paths):
+                resolution_tier = "unresolved"
             disclosure = resolution_disclosure(
                 resolution_tier,
                 target=resolved_target_label if resolved_target_label is not None else target_label,
             )
 
+            if staged_incomplete:
+                disclosure["partial_success"] = True
+                if staged_message != verdict:
+                    verdict = f"{verdict}. {staged_message}"
             click.echo(
                 to_json(
                     json_envelope(
                         "affected-tests",
                         summary={
                             "verdict": verdict,
+                            **staged_status,
                             "target": target_label,
                             "total_tests": len(results),
                             "direct": kind_counts["direct"],
@@ -3261,6 +3246,7 @@ def affected_tests_cmd(ctx, target, staged, show_command):
                         pytest_command=pytest_cmd,
                         test_commands=commands,
                         unknown_runner_files=unknown_runners,
+                        **({"unindexed_staged_paths": unindexed_paths} if unindexed_paths else {}),
                         test_files=seen_order,
                         dispatch_cache=dispatch_cache,
                         dispatch_cache_definition=DISPATCH_CACHE_DEFINITION,
@@ -3271,6 +3257,10 @@ def affected_tests_cmd(ctx, target, staged, show_command):
             return
 
         # Text output
+        if staged_message:
+            click.echo(staged_message)
+            if not (all_sym_ids or all_file_paths):
+                return
         if not results:
             click.echo(f"VERDICT: no tests affected for {target_label}.")
             return

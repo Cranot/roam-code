@@ -4007,6 +4007,159 @@ def _has_unborn_head(root: Path) -> bool:
     return error is None and refs.stdout == refs.stderr == b""
 
 
+def _typescript_export_arities(source: bytes, grammar: str) -> dict | None:
+    """Bound required positional arity for ordinary, directly exported functions."""
+    from roam.commands.changed_files import parse_source_with_grammar
+
+    tree, _, _ = parse_source_with_grammar(source, grammar)
+    if tree is None or tree.root_node.has_error:
+        return None
+    functions = {}
+    overloaded = set()
+    for statement in tree.root_node.named_children:
+        if statement.type != "export_statement":
+            continue
+        decl = statement.child_by_field_name("declaration")
+        if decl is None or decl.type not in ("function_declaration", "function_signature"):
+            continue
+        name_node = decl.child_by_field_name("name")
+        if name_node is None:
+            continue
+        name = name_node.text.decode("utf-8", errors="replace")
+        if decl.type == "function_signature" or name in functions:
+            overloaded.add(name)
+            continue
+        params = decl.child_by_field_name("parameters")
+        if params is None:
+            continue
+        position = lower = upper = 0
+        for param in params.named_children:
+            if param.type == "comment":
+                continue
+            pattern = param.child_by_field_name("pattern")
+            if pattern is None or pattern.type == "rest_pattern":
+                break  # Rest tuples can impose required arguments of their own.
+            if pattern.type == "this":
+                continue
+            position += 1
+            if param.type == "optional_parameter" or param.child_by_field_name("value") is not None:
+                continue
+            if param.type != "required_parameter":
+                break
+            upper = position
+            annotation = param.child_by_field_name("type")
+            if annotation is not None and any(
+                child.type == "predefined_type"
+                and child.text in (b"string", b"number", b"boolean", b"bigint", b"symbol", b"object")
+                for child in annotation.named_children
+            ):
+                # A trailing void (or alias of void) may be omitted at a call.
+                lower = position
+        else:
+            functions[name] = (lower, upper, name_node.start_point[0] + 1)
+    return {name: bounds for name, bounds in functions.items() if name not in overloaded}
+
+
+def _typescript_file_arity_increases(root: Path, path: str, commit: str) -> tuple[list[dict], str]:
+    from roam.commands.changed_files import GitlinkPath, git_show_at_ref
+    from roam.index.discovery import MAX_FILE_SIZE
+
+    candidate = root / path
+    try:
+        if not candidate.resolve().is_relative_to(root.resolve()) or candidate.is_symlink() or not candidate.is_file():
+            return [], "ineligible_worktree_file"
+        with candidate.open("rb") as stream:
+            current = stream.read(MAX_FILE_SIZE + 1)
+        if len(current) > MAX_FILE_SIZE:
+            return [], "oversized_file"
+        old = git_show_at_ref(root, commit, path, strict=True)
+    except (OSError, RuntimeError, GitlinkPath):
+        return [], "unreadable_comparison"
+    if old is None:
+        return [], "no_baseline_file"
+    if len(old) > MAX_FILE_SIZE:
+        return [], "oversized_file"
+    if current == old:
+        return [], "unchanged"
+    grammar = "tsx" if path.lower().endswith(".tsx") else "typescript"
+    before = _typescript_export_arities(old, grammar)
+    after = _typescript_export_arities(current, grammar)
+    if before is None or after is None:
+        return [], "unparsed_file"
+    matched = sorted(before.keys() & after.keys())
+    if not matched:
+        return [], "no_comparable_export"
+    increases = []
+    for name in matched:
+        lower, _, line = after[name]
+        previous_upper = before[name][1]
+        if lower > previous_upper:
+            increases.append(
+                {
+                    "file": path,
+                    "line": line,
+                    "symbol": name,
+                    "previous_required_at_most": previous_upper,
+                    "now_required_at_least": lower,
+                }
+            )
+    return increases, "compared"
+
+
+def _typescript_call_coverage(root: Path, target_paths: list[str], compare: bool) -> dict | None:
+    paths = sorted({path for path in target_paths if path.lower().endswith((".ts", ".tsx", ".cts", ".mts"))})
+    if not paths:
+        return None
+    increases = []
+    file_states: Counter[str] = Counter()
+    baseline = None
+    baseline_state = "not_requested"
+    if compare:
+        baseline_state = "baseline_unavailable"
+        head, error = run_git_comparison(root, ["git", "rev-parse", "--verify", "HEAD"], None, defer_nonzero=True)
+        if not error and re.fullmatch(rb"[0-9a-f]{40}(?:[0-9a-f]{24})?", head.stdout.strip()):
+            baseline = head.stdout.strip().decode("ascii")
+        elif error == GIT_ERROR and head is not None and _has_unborn_head(root):
+            baseline_state = "no_commits"
+    if baseline:
+        candidates = paths
+        if len(paths) > _MAX_BREAKING_FILES:
+            from roam.commands.changed_files import get_changed_files_status
+
+            changed, error = get_changed_files_status(root, commit_range=baseline)
+            if error is None:
+                tracked_diff = set(changed)
+                candidates = [path for path in paths if path in tracked_diff]
+                if len(candidates) < len(paths):
+                    file_states["outside_tracked_diff"] = len(paths) - len(candidates)
+        for path in candidates[:_MAX_BREAKING_FILES]:
+            changes, state = _typescript_file_arity_increases(root, path, baseline)
+            increases.extend(changes)
+            file_states[state] += 1
+        if len(candidates) > _MAX_BREAKING_FILES:
+            file_states["file_cap"] = len(candidates) - _MAX_BREAKING_FILES
+    else:
+        file_states[baseline_state] = len(paths)
+    incomplete_files = sum(
+        file_states[k]
+        for k in ("file_cap", "baseline_unavailable", "unreadable_comparison", "oversized_file", "unparsed_file")
+    )
+    state = "not_assessed"
+    if increases:
+        state = "type_check_required"
+    elif incomplete_files:
+        state = "arity_scan_incomplete"
+    return {
+        "state": state,
+        "unexamined_file_count": incomplete_files,
+        "target_file_count": len(paths),
+        "baseline_commit": baseline,
+        "arity_file_states": dict(file_states),
+        "arity_increases": increases,
+        "note": "TypeScript call compatibility requires the project's type check.",
+    }
+
+
 def _check_breaking(conn, file_ids: list[int], target_paths: list[str], root: Path) -> dict:
     """Guardrail: signature change + an un-edited external caller => FAIL (BLOCK).
 
@@ -6599,7 +6752,7 @@ def _emit_verify_result(
         return
     if summary_mode:
         summary = verify_envelope["summary"]
-        if _has_only_non_code_targets(summary):
+        if _has_only_non_code_targets(summary) or summary.get("typescript_call_compatibility"):
             click.echo(f"VERDICT: {_verify_display_verdict(summary)}")
         _emit_verify_summary(
             all_violations,
@@ -6642,6 +6795,8 @@ def _verify_display_verdict(summary: dict) -> str:
         return f"{verdict} -- no applicable checks; nothing verified"
     if _has_only_non_code_targets(summary) and summary.get("checks_run"):
         return f"{verdict} -- non-code checks only; source checks not applicable"
+    if coverage := summary.get("typescript_call_compatibility"):
+        return f"{verdict} -- {coverage['note']}"
     return verdict
 
 
@@ -6734,6 +6889,7 @@ def _build_verify_run(
     file_remaining: bool = False,
     index_refresh: dict | None = None,
     target_resolution: dict | None = None,
+    automatic_typescript_guard: bool = False,
 ) -> dict | None:
     index_refresh = index_refresh or {
         "state": "current",
@@ -6758,6 +6914,16 @@ def _build_verify_run(
         else:
             categories = _run_verify_categories(conn, selected, file_ids, target_paths, root)
             _apply_verify_deep(categories, deep, conn, file_ids)
+        explicit_breaking = _VERIFY_BREAKING_CATEGORY in selected and not automatic_typescript_guard
+        ts_coverage = _typescript_call_coverage(
+            root, target_paths, compare=not pre_binding_error and (automatic_typescript_guard or explicit_breaking)
+        )
+        if explicit_breaking and ts_coverage and not pre_binding_error:
+            breaking = categories[_VERIFY_BREAKING_CATEGORY]
+            reason = " ".join(filter(None, (breaking.get("unavailable_reason"), ts_coverage["note"])))
+            breaking.update(
+                score=0, available=False, partial_success=True, execution_state="incomplete", unavailable_reason=reason
+            )
         verification_gaps, incomplete_reasons, unresolved_existing_count = _verification_gap_violations(
             root,
             target_paths,
@@ -6767,6 +6933,38 @@ def _build_verify_run(
             categories,
             selected,
         )
+        if ts_coverage and ts_coverage["unexamined_file_count"]:
+            incomplete_reasons.append("typescript_arity_scan_incomplete")
+            verification_gaps.append(
+                {
+                    "category": "verification",
+                    "severity": SEVERITY_FAIL,
+                    "hard_block": True,
+                    "file": "",
+                    "line": None,
+                    "message": f"TypeScript export arity comparison incomplete for {ts_coverage['unexamined_file_count']} target files.",
+                    "fix": ts_coverage["note"],
+                }
+            )
+        if ts_coverage and ts_coverage["arity_increases"]:
+            incomplete_reasons.append("typescript_call_compatibility_unverified")
+            for increase in ts_coverage["arity_increases"]:
+                verification_gaps.append(
+                    {
+                        "category": "verification",
+                        "severity": SEVERITY_FAIL,
+                        "hard_block": True,
+                        "file": increase["file"],
+                        "line": increase["line"],
+                        "symbol": increase["symbol"],
+                        "message": (
+                            f"Exported function `{increase['symbol']}` previously required at most "
+                            f"{increase['previous_required_at_most']} arguments and now requires at least "
+                            f"{increase['now_required_at_least']}. Caller compatibility is unverified."
+                        ),
+                        "fix": ts_coverage["note"],
+                    }
+                )
         if initial_content_evidence is not None and pre_binding_error is None:
             verification_receipt, binding_error, _post_content_evidence = _verification_request_receipt(
                 root,
@@ -6913,6 +7111,9 @@ def _build_verify_run(
                 "definition": "input-scope eligibility; inspect category results for execution and remaining gaps",
             },
         }
+        if ts_coverage:
+            verify_summary["typescript_call_compatibility"] = ts_coverage
+            envelope_data["agent_contract"] = {"risks": [ts_coverage["note"]]}
         if _has_only_non_code_targets(verify_summary):
             envelope_data["agent_contract"] = {
                 "facts": [
@@ -6991,6 +7192,12 @@ def _resolve_verify_request(
         "target_paths": target_paths,
         "target_resolution": target_resolution,
         "selected": selected,
+        "automatic_typescript_guard": bool(
+            not checks_opt
+            and _verify_env_flag("ROAM_VERIFY_BREAKING", True)
+            and (auto or cfg.get("auto") or not cfg.get("checks"))
+            and (not report or files)
+        ),
         "deep": _auto_deep_enabled(auto, deep),
         "diff_only": diff_only and not report_forced_full_files,
     }
@@ -7053,6 +7260,7 @@ def _emit_verify_run_result(
         file_remaining,
         index_refresh,
         request["target_resolution"],
+        request["automatic_typescript_guard"],
     )
     if run is None:
         return
@@ -7512,6 +7720,8 @@ def _render_verify_report(
         f"VERDICT: REPORT -- {total} finding{'s' if total != 1 else ''} "
         f"({fails} FAIL, {warns} WARN) across {files_n} files (non-gating)"
     )
+    if coverage := summary.get("typescript_call_compatibility"):
+        click.echo(coverage["note"])
     if summary.get("breaking_baseline_state") == "no_commits":
         click.echo(_NO_BREAKING_BASELINE)
     counts = Counter(v.get("category", "?") for v in violations)
@@ -7596,6 +7806,11 @@ def _persist_verify_report(envelope: dict, violations: list, out, root: Path, js
             "score": s_in.get("score"),
             "violation_count": s_in.get("violation_count"),
             "files_checked": s_in.get("files_checked"),
+            **(
+                {"typescript_call_compatibility": s_in["typescript_call_compatibility"]}
+                if s_in.get("typescript_call_compatibility")
+                else {}
+            ),
             "persisted_path": str(out_path),
             "severity_counts": sev_counts,
             "category_counts": cat_counts,
@@ -7611,6 +7826,8 @@ def _persist_verify_report(envelope: dict, violations: list, out, root: Path, js
     if json_mode:
         click.echo(to_json(compact))
         return
+    if coverage := s_in.get("typescript_call_compatibility"):
+        click.echo(coverage["note"])
     click.echo(
         f"VERDICT: {s_in.get('verdict')} -- {s_in.get('violation_count')} issues "
         f"(FAIL {sev_counts.get(SEVERITY_FAIL, 0)}, "

@@ -28,8 +28,9 @@ import click
 
 from roam.capability import roam_capability
 from roam.commands.changed_files import (
-    get_changed_files,
-    resolve_changed_to_db,
+    GIT_ERROR,
+    get_changed_files_status,
+    resolve_exact_changed_files,
 )
 from roam.commands.cmd_affected_tests import (
     DISPATCH_CACHE_DEFINITION,
@@ -55,7 +56,7 @@ from roam.commands.cmd_fitness import (  # noqa: F401 — _CHECKERS re-exported 
 from roam.commands.conventions_helper import compute_conventions
 from roam.commands.next_steps import format_next_steps_text, suggest_next_steps
 from roam.commands.resolve import ensure_index, find_symbol
-from roam.db.connection import find_project_root, open_db
+from roam.db.connection import batched_in, find_project_root, open_db
 from roam.output.formatter import (
     echo_text_warnings,
     json_envelope,
@@ -819,7 +820,7 @@ def _check_fitness(conn, root, target_paths: set[str] | None = None, *, warnings
 # ---------------------------------------------------------------------------
 
 
-def _resolve_targets(conn, target, staged, root):
+def _resolve_targets(conn, target, staged_paths):
     """Resolve CLI arguments into (sym_ids, file_paths, file_ids, label, resolution).
 
     Returns a tuple of:
@@ -844,19 +845,13 @@ def _resolve_targets(conn, target, staged, root):
     file_ids = []
     label = target or "staged changes"
 
-    if staged:
-        changed = get_changed_files(root, staged=True)
-        if not changed:
-            return sym_ids, file_paths, file_ids, "staged (no changes)", "staged"
-        file_map = resolve_changed_to_db(conn, changed)
-        if not file_map:
-            return sym_ids, file_paths, file_ids, "staged (not in index)", "staged"
-        for path, fid in file_map.items():
-            file_paths.add(path)
-            file_ids.append(fid)
-            syms = conn.execute("SELECT id FROM symbols WHERE file_id = ?", (fid,)).fetchall()
-            sym_ids.update(s["id"] for s in syms)
-        label = f"staged changes ({len(file_map)} files)"
+    if staged_paths is not None:
+        file_map = resolve_exact_changed_files(conn, staged_paths)
+        file_paths.update(file_map)
+        file_ids.extend(file_map.values())
+        symbols = batched_in(conn, "SELECT id FROM symbols WHERE file_id IN ({ph})", file_ids)
+        sym_ids.update(row["id"] for row in symbols)
+        label = f"staged changes ({len(staged_paths)} files)"
         return sym_ids, file_paths, file_ids, label, "staged"
 
     if target:
@@ -1145,6 +1140,12 @@ def preflight(ctx, target, staged):
         )
 
     with open_db(readonly=True) as conn:
+        staged_paths = None
+        git_error = None
+        if staged:
+            staged_paths, git_error = _run_check(
+                "staged_git", get_changed_files_status, root, staged=True, default=([], GIT_ERROR)
+            )
         # Resolve targets
         _resolve_default = (set(), set(), [], target or "staged changes", "unresolved")
         sym_ids, file_paths, file_ids, label, resolution = _run_check(
@@ -1152,16 +1153,38 @@ def preflight(ctx, target, staged):
             _resolve_targets,
             conn,
             target,
-            staged,
-            root,
+            staged_paths,
             default=_resolve_default,
         )
 
+        staged_status = {}
+        staged_message = ""
+        unindexed_paths = []
+        if staged_paths is not None:
+            staged_status["staged_files"] = None if git_error else len(staged_paths)
+            if git_error:
+                staged_status.update(state="git_error", git_error=git_error)
+                staged_message = f"Could not read staged changes ({git_error})."
+            elif not staged_paths:
+                staged_status["state"] = "no_staged_changes"
+                staged_message = "No staged changes to assess."
+            elif resolution == "staged":
+                unindexed_paths = sorted(set(staged_paths) - file_paths)
+                if unindexed_paths:
+                    staged_status.update(state="staged_paths_unindexed", unindexed_staged_files=len(unindexed_paths))
+                    staged_message = (
+                        f"{len(unindexed_paths)} of {len(staged_paths)} staged paths absent from the index."
+                    )
+                elif not sym_ids:
+                    staged_status["state"] = "no_staged_symbols"
+                    staged_message = "The staged files contain no indexed symbols to assess."
         if not sym_ids:
             # Strip the "(not found)" suffix added by the symbol resolver
             # so the verdict / next-step hint show the bare query text.
             display_label = label.removesuffix(" (not found)")
             verdict = f"target not found — `{display_label}` is not in the index"
+            if staged_message:
+                verdict = staged_message
             # W1243 — Pattern-2 variant-D disclosure on the unresolved
             # path. ``_resolve_targets`` stamps ``"unresolved"`` for the
             # symbol-not-found and file-not-found branches, and
@@ -1180,11 +1203,16 @@ def preflight(ctx, target, staged):
                 # risk-tier vocabulary — STAYS UPPER.
                 "risk_level": "UNKNOWN",
                 "partial_success": True,
-                "error": "No symbols found",
+                "error": staged_message or "No symbols found",
+                **staged_status,
             }
             if disclosure is not None:
                 not_found_summary["resolution"] = disclosure["resolution"]
             not_found_envelope_kwargs: dict = {"summary": not_found_summary}
+            if staged_status:
+                not_found_envelope_kwargs["partial_success"] = True
+            if unindexed_paths:
+                not_found_envelope_kwargs["unindexed_staged_paths"] = unindexed_paths
             if disclosure is not None:
                 not_found_envelope_kwargs["resolution"] = disclosure["resolution"]
                 not_found_envelope_kwargs["partial_success"] = disclosure["partial_success"]
@@ -1215,6 +1243,8 @@ def preflight(ctx, target, staged):
                 click.echo(to_json(not_found_envelope))
             else:
                 click.echo(f"VERDICT: {verdict}")
+                if staged_message:
+                    return
                 click.echo()
                 click.echo(f"  Try `roam search {display_label}` to find similar names,")
                 click.echo("  or `roam index --force` if the symbol was just added.")
@@ -1417,6 +1447,9 @@ def preflight(ctx, target, staged):
             _compose_verdict,
             default="preflight gate degraded",
         )
+
+        if unindexed_paths:
+            verdict = f"Incomplete staged preflight. {staged_message} Indexed subset risk: {risk}."
 
         # Build the W1241 disclosure block. ``staged`` resolutions are
         # multi-target and don't map onto the canonical enum — omit the
@@ -1637,6 +1670,10 @@ def preflight(ctx, target, staged):
         # so the envelope_kwargs lookup happens BEFORE we re-tie
         # ``summary`` in. Re-stamp so non-degraded callers see the same
         # shape as the pre-W607-EC envelope.
+        summary_dict.update(staged_status)
+        if unindexed_paths:
+            summary_dict.update(risk_level="UNKNOWN", indexed_risk_level=risk, partial_success=True)
+            envelope_kwargs.update(unindexed_staged_paths=unindexed_paths, partial_success=True)
         if "summary" not in envelope_kwargs:
             envelope_kwargs["summary"] = summary_dict
 
@@ -1840,7 +1877,7 @@ def preflight(ctx, target, staged):
             click.echo(f"  Fitness:          {fit_desc:<40s} {_severity_tag(fitns['severity'])}")
 
             # Overall
-            click.echo(f"\n  Overall risk: {risk}")
+            click.echo(f"\n  Overall risk: {summary_dict.get('risk_level', risk)}")
 
             # Risk driver — name the row that's pushing the verdict so an
             # agent doesn't have to deduce it.

@@ -116,6 +116,26 @@ flag matches another CLI. For evidence limits, see [detector evidence](concepts/
 
 ## Check the work after an edit
 
+### Select tests for staged changes
+
+Use `roam --json affected-tests --staged` to get test files and runner commands.
+Read `summary.state` and `summary.partial_success` before relying on the
+selection. A successful empty comparison reports `no_staged_changes`. A Git
+read failure reports `git_error`. Staged paths absent from the index appear in
+`unindexed_staged_paths`, alongside any test suggestions for paths Roam could
+resolve. Refresh the index and check the remaining paths before treating the
+selection as complete.
+
+For shell output, use `roam affected-tests --staged --command`. JSON callers
+can read `test_commands` and `unknown_runner_files` directly. A suggested
+command still needs to run before its result counts as verification.
+
+In the default MCP preset, call `roam_prepare_change` with `staged=true`.
+A staged-only request runs preflight. Its summary lists the context and
+effects checks that require a symbol. On a partly indexed change, preflight
+reports overall risk as `UNKNOWN` and gives the indexed subset its own risk
+rating. Inspect the missing paths before relying on that rating.
+
 ### Analyze a committed change in CI
 
 In the unreleased checkout, `roam --json --budget 0 dogfood --input change.diff`
@@ -160,6 +180,17 @@ the change, these include:
 - **patterns** *(advisory, `--deep`)* — the algorithm/idiom catalog scoped
   to the diff: N+1 query shapes, loop-invariant calls, string-concat loops,
   each with a candidate approach and a fix sketch
+
+For TypeScript changes, inspect `summary.typescript_call_compatibility`.
+The automatic breaking guard compares supported, directly exported named
+functions with the Git baseline. When it sees a definite increase in the
+required argument count, Verify exits 5 and identifies the function. Run the
+project's native type check to determine which callers, if any, need updating.
+A deliberate signature change can remain incomplete in Roam even after the
+compiler accepts all callers. Overloads, inherited methods and wider type
+changes need the project's type check too. An explicit `--checks breaking`
+request stays incomplete for TypeScript targets and preserves any findings
+from the Python part of a mixed change.
 
 **The fix loop.** Wired via `roam hooks claude --write`, findings come back
 to the agent as an actionable list — *fix, then re-verify* — and the gate runs

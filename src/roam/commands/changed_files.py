@@ -7,6 +7,7 @@ import re
 import subprocess
 from pathlib import Path
 
+from roam.db.connection import batched_in
 from roam.index.file_roles import classify_file
 from roam.index.file_roles import is_test as _roles_is_test
 
@@ -577,6 +578,12 @@ def get_changed_files(
         **({"error_details": error_details} if error_details is not None else {}),
     )
     return paths
+
+
+def resolve_exact_changed_files(conn, changed_paths: list[str]) -> dict[str, int]:
+    """Look up literal repository-relative Git paths, retaining only exact index matches."""
+    rows = batched_in(conn, "SELECT id, path FROM files WHERE path IN ({ph})", changed_paths)
+    return {row["path"]: row["id"] for row in rows}
 
 
 def resolve_changed_to_db(conn, changed_paths: list[str]) -> dict[str, int]:

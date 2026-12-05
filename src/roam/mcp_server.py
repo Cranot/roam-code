@@ -7325,7 +7325,7 @@ async def explore(
     output_schema=_SCHEMA_PREPARE_CHANGE,
 )
 def prepare_change(
-    symbol: str,
+    symbol: str = "",
     staged: bool = False,
     budget: int = 0,
     session_hint: str = "",
@@ -7356,7 +7356,8 @@ def prepare_change(
         Comma-separated recently discussed symbols for rank biasing.
 
     Returns: preflight safety data, context files to read, and side
-    effects of the symbol. Each section includes its own verdict.
+    effects of the symbol. A staged-only request runs preflight and lists
+    the two symbol-specific checks under summary.skipped_subcommands.
     """
     budget_args = ["--budget", str(budget)] if budget else []
     pf_args = budget_args + ["preflight"]
@@ -7367,8 +7368,8 @@ def prepare_change(
 
     preflight_data = _run_roam(pf_args, root)
 
-    ctx_data: dict = {}
-    effects_data: dict = {}
+    sub_results = [("preflight", preflight_data)]
+    meta: dict = {"symbol": symbol}
     if symbol:
         ctx_args = budget_args + ["context", symbol, "--task", "refactor"]
         _append_context_personalization_args(
@@ -7376,18 +7377,15 @@ def prepare_change(
             session_hint=session_hint,
             recent_symbols=recent_symbols,
         )
-        ctx_data = _run_roam(ctx_args, root)
-        effects_data = _run_roam(budget_args + ["effects", symbol], root)
+        sub_results.append(("context", _run_roam(ctx_args, root)))
+        sub_results.append(("effects", _run_roam(budget_args + ["effects", symbol], root)))
+    else:
+        meta["skipped_subcommands"] = {"context": "requires_symbol", "effects": "requires_symbol"}
+    # Symbol context can succeed even when only part of the staged diff was assessed.
+    if staged and ((preflight_data or {}).get("summary") or {}).get("partial_success"):
+        meta["partial_success"] = True
 
-    result = _compound_envelope(
-        "prepare-change",
-        [
-            ("preflight", preflight_data),
-            ("context", ctx_data),
-            ("effects", effects_data),
-        ],
-        symbol=symbol,
-    )
+    result = _compound_envelope("prepare-change", sub_results, **meta)
     return _apply_budget(result, budget)
 
 
