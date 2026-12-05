@@ -196,10 +196,18 @@ def _fallback_like_match(conn, like_pattern):
     surfaces ``search_fallback_like_match_failed:``; degraded default
     returns 0 so the envelope still emits.
     """
-    row = conn.execute(
-        "SELECT COUNT(*) FROM symbols WHERE name LIKE ? COLLATE NOCASE",
-        (like_pattern,),
-    ).fetchone()
+    if "." in like_pattern:
+        row = conn.execute(
+            "SELECT COUNT(*) FROM symbols s JOIN files f ON f.id = s.file_id "
+            "WHERE s.name LIKE ? COLLATE NOCASE OR (f.language = 'python' "
+            "AND s.kind = 'function' AND s.parent_id IS NOT NULL AND s.qualified_name LIKE ? COLLATE NOCASE)",
+            (like_pattern, like_pattern),
+        ).fetchone()
+    else:
+        row = conn.execute(
+            "SELECT COUNT(*) FROM symbols WHERE name LIKE ? COLLATE NOCASE",
+            (like_pattern,),
+        ).fetchone()
     return row[0] if row else 0
 
 
@@ -870,6 +878,13 @@ def search_cmd(
         else:
             where_parts = ["s.name LIKE ? COLLATE NOCASE"]
             params: list = [like_pattern]
+        if "." in pattern:
+            qualified_match = where_parts[0].replace("s.name", "s.qualified_name")
+            where_parts[0] = (
+                f"({where_parts[0]} OR (f.language = 'python' AND s.kind = 'function' "
+                f"AND s.parent_id IS NOT NULL AND {qualified_match}))"
+            )
+            params.append(params[0])
         if async_only:
             where_parts.append("s.is_async = 1")
         if fixtures_only:

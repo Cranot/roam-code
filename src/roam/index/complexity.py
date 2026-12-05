@@ -125,7 +125,30 @@ def _count_params(node) -> int:
     return 0
 
 
-def _walk_complexity(node, source: bytes, depth: int = 0) -> dict:
+def _is_python_function(node) -> bool:
+    return node.type == "function_definition" and any(child.type == "def" for child in node.children)
+
+
+def _python_local_bodies(node) -> set:
+    """Find independently indexed bodies below a Python function or one of its statements."""
+    scope = node
+    while scope is not None and not _is_python_function(scope):
+        if scope.type == "class_definition":
+            return set()
+        scope = scope.parent
+    if scope is None:
+        return set()
+
+    from roam.languages.python_lang import nested_function_definitions
+
+    return {
+        body
+        for definition, _ in nested_function_definitions(node)
+        if (body := definition.child_by_field_name("body")) is not None
+    }
+
+
+def _walk_complexity(node, source: bytes, depth: int = 0, *, local_bodies=None) -> dict:
     """Recursively walk an AST subtree and accumulate complexity factors.
 
     Returns a dict with:
@@ -140,6 +163,11 @@ def _walk_complexity(node, source: bytes, depth: int = 0) -> dict:
         "callback_depth": 0,
     }
 
+    if local_bodies is None:
+        local_bodies = _python_local_bodies(node)
+    if node in local_bodies:
+        return result
+
     ntype = node.type
 
     # Control flow: +1 base, +triangular nesting penalty.
@@ -150,7 +178,7 @@ def _walk_complexity(node, source: bytes, depth: int = 0) -> dict:
         result["cognitive"] += 1 + depth * (depth + 1) // 2
         result["nesting"] = max(result["nesting"], depth + 1)
         for child in node.children:
-            child_r = _walk_complexity(child, source, depth + 1)
+            child_r = _walk_complexity(child, source, depth + 1, local_bodies=local_bodies)
             _merge(result, child_r)
         return result
 
@@ -160,7 +188,7 @@ def _walk_complexity(node, source: bytes, depth: int = 0) -> dict:
     if ntype in _CONTINUATION_FLOW:
         result["cognitive"] += 1
         for child in node.children:
-            child_r = _walk_complexity(child, source, depth)
+            child_r = _walk_complexity(child, source, depth, local_bodies=local_bodies)
             _merge(result, child_r)
         return result
 
@@ -195,14 +223,14 @@ def _walk_complexity(node, source: bytes, depth: int = 0) -> dict:
         # Recurse inside the nested function, resetting depth for its own
         # nesting but tracking callback depth
         for child in node.children:
-            child_r = _walk_complexity(child, source, depth + 1)
+            child_r = _walk_complexity(child, source, depth + 1, local_bodies=local_bodies)
             _merge(result, child_r)
             result["callback_depth"] = max(result["callback_depth"], child_r["callback_depth"] + 1)
         return result
 
     # Default: recurse children at same depth
     for child in node.children:
-        child_r = _walk_complexity(child, source, depth)
+        child_r = _walk_complexity(child, source, depth, local_bodies=local_bodies)
         _merge(result, child_r)
 
     return result
@@ -265,7 +293,7 @@ _OPERAND_TYPES = {
 }
 
 
-def _compute_halstead(func_node, source: bytes) -> dict:
+def _compute_halstead(func_node, source: bytes, *, local_bodies=None) -> dict:
     """Compute Halstead complexity metrics from AST.
 
     Counts distinct and total operators (control flow, assignments, calls)
@@ -279,6 +307,8 @@ def _compute_halstead(func_node, source: bytes) -> dict:
     """
     import math as _math
 
+    if local_bodies is None:
+        local_bodies = _python_local_bodies(func_node)
     operators = set()
     operands = set()
     total_operators = 0
@@ -286,6 +316,8 @@ def _compute_halstead(func_node, source: bytes) -> dict:
 
     def _walk(node):
         nonlocal total_operators, total_operands
+        if node in local_bodies:
+            return
         ntype = node.type
 
         if ntype in _OPERATOR_TYPES:
@@ -354,27 +386,37 @@ def _find_function_node(tree, line_start: int, line_end: int):
         return None
     root = tree.root_node
 
-    def _search(node):
-        # tree-sitter lines are 0-indexed, our line_start/end are 1-indexed
+    def _search(node, *, exact_python=False):
+        # Tree-sitter lines are 0-indexed, our line_start/end are 1-indexed.
         node_start = node.start_point[0] + 1
         node_end = node.end_point[0] + 1
 
-        if node.type in _FUNCTION_NODES:
-            # Allow 1-3 lines tolerance for decorators/annotations
-            if abs(node_start - line_start) <= 3 and abs(node_end - line_end) <= 1:
-                return node
+        if exact_python:
+            if _is_python_function(node):
+                parent = node.parent
+                if parent is not None and parent.type == "decorated_definition":
+                    node_start = parent.start_point[0] + 1
+                if (node_start, node_end) == (line_start, line_end):
+                    return node
+        elif node.type in _FUNCTION_NODES and abs(node_start - line_start) <= 3 and abs(node_end - line_end) <= 1:
+            return node
 
         for child in node.children:
-            # Skip children that are entirely outside our range
             child_start = child.start_point[0] + 1
             child_end = child.end_point[0] + 1
             if child_end < line_start - 3 or child_start > line_end + 1:
                 continue
-            found = _search(child)
-            if found:
+            found = _search(child, exact_python=exact_python)
+            if found is not None:
                 return found
         return None
 
+    # Python indexes named functions only. An earlier lambda or nearby
+    # function must not win on range tolerance when the exact definition exists.
+    if root.type == "module":
+        exact = _search(root, exact_python=True)
+        if exact is not None:
+            return exact
     return _search(root)
 
 
@@ -402,14 +444,16 @@ def compute_symbol_complexity(tree, source: bytes, line_start: int, line_end: in
     # Params
     param_count = _count_params(func_node)
 
-    # Line count (body only)
+    # Source ranges still include the complete definition. Metrics count
+    # only this scope, including local declaration headers but excluding their bodies.
+    local_bodies = _python_local_bodies(func_node)
     body_lines = (func_node.end_point[0] - func_node.start_point[0]) + 1
+    for body in local_bodies:
+        first_body_line = max(body.start_point[0], body.parent.start_point[0] + 1)
+        body_lines -= max(0, body.end_point[0] - first_body_line + 1)
 
-    # Walk AST for cognitive complexity
-    metrics = _walk_complexity(func_node, source, depth=0)
-
-    # Halstead metrics: count operators and operands from AST
-    halstead = _compute_halstead(func_node, source)
+    metrics = _walk_complexity(func_node, source, depth=0, local_bodies=local_bodies)
+    halstead = _compute_halstead(func_node, source, local_bodies=local_bodies)
 
     # Cyclomatic density: complexity / lines (Gill & Kemerer, IEEE TSE)
     cc_density = round(metrics["cognitive"] / body_lines, 3) if body_lines > 0 else 0.0
@@ -941,8 +985,11 @@ def _extract_math_signals(func_node, source: bytes, symbol_name: str) -> dict:
     string_vars: set[str] = set()
     _scan_string_inits(func_node, source, string_vars)
     state = _MathSignalState(symbol_lower=symbol_name.lower() if symbol_name else "")
+    local_bodies = _python_local_bodies(func_node)
 
     def _walk(node, loop_depth: int, loop_vars: set[str]):
+        if node in local_bodies:
+            return
         ntype = node.type
 
         if ntype in _LOOP_NODES:

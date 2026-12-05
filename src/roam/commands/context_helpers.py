@@ -941,7 +941,8 @@ def gather_symbol_context(conn, sym, task=None, session_hint="", recent_symbols=
 
     # --- Callers ---
     callers = conn.execute(
-        "SELECT s.id, s.name, s.kind, s.line_start, s.line_end, "
+        "SELECT s.id, CASE WHEN f.language = 'python' AND s.kind = 'function' AND s.parent_id IS NOT NULL "
+        "THEN s.qualified_name ELSE s.name END AS name, s.kind, s.line_start, s.line_end, "
         "f.path as file_path, e.kind as edge_kind, e.line as edge_line "
         "FROM edges e "
         "JOIN symbols s ON e.source_id = s.id "
@@ -953,7 +954,8 @@ def gather_symbol_context(conn, sym, task=None, session_hint="", recent_symbols=
 
     # --- Callees ---
     callees = conn.execute(
-        "SELECT s.id, s.name, s.kind, s.line_start, s.line_end, "
+        "SELECT s.id, CASE WHEN f.language = 'python' AND s.kind = 'function' AND s.parent_id IS NOT NULL "
+        "THEN s.qualified_name ELSE s.name END AS name, s.kind, s.line_start, s.line_end, "
         "f.path as file_path, e.kind as edge_kind, e.line as edge_line "
         "FROM edges e "
         "JOIN symbols s ON e.target_id = s.id "

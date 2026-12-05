@@ -133,6 +133,11 @@ def _skeleton_to_json(frow, symbols, kind_counts, parent_ids):
         "symbols": [
             {
                 "name": s["name"],
+                **(
+                    {"qualified_name": s["qualified_name"]}
+                    if frow["language"] == "python" and s["kind"] == "function" and s["parent_id"] is not None
+                    else {}
+                ),
                 "kind": s["kind"],
                 "signature": s["signature"] or "",
                 "line_start": s["line_start"],
@@ -210,7 +215,10 @@ def _render_skeleton_text(frow, symbols, kind_counts, parent_ids, header=None, f
         if s["line_end"] and s["line_end"] != s["line_start"]:
             line_info += f"-{s['line_end']}"
 
-        parts = [kind, s["name"]]
+        name = s["name"]
+        if frow["language"] == "python" and s["kind"] == "function" and s["parent_id"] is not None:
+            name = s["qualified_name"]
+        parts = [kind, name]
         if sig:
             parts.append(sig)
         parts.append(line_info)

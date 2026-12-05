@@ -1233,6 +1233,8 @@ def _store_symbols(conn, file_id, rel_path, symbols, all_symbol_rows, extractor_
     preceding_owners = {}
     preceding_value_owners = {}
     parent_updates = []
+    python_scope_ids = {}
+    is_python = rel_path.endswith((".py", ".pyi"))
     for sym, sym_id in zip(symbols, symbol_ids):
         parent_name = sym.get("parent_name")
         parent_id = (preceding_owners if js_owners else parent_ids_by_name).get(parent_name) if parent_name else None
@@ -1246,6 +1248,10 @@ def _store_symbols(conn, file_id, rel_path, symbols, all_symbol_rows, extractor_
             parent_id = preceding_value_owners.get(parent_name)
         if js_owners and parent_id is None and parent_name and sym["qualified_name"].startswith(parent_name + "."):
             parent_id = hoisted_functions.get(parent_name)
+        if is_python and sym["kind"] == "function" and parent_name:
+            parent_id = python_scope_ids.get(parent_name)
+        if is_python and sym["kind"] in ("function", "method", "property", "validator"):
+            python_scope_ids[sym["qualified_name"]] = sym_id
         parent_updates.append((parent_id, sym_id))
         name = sym["qualified_name"]
         preceding_owners[name] = sym_id
@@ -1266,6 +1272,7 @@ def _store_symbols(conn, file_id, rel_path, symbols, all_symbol_rows, extractor_
             "kind": sym["kind"],
             "signature": sym.get("signature"),
             "is_exported": bool(sym.get("is_exported")),
+            "is_python_local": is_python and sym["kind"] == "function" and bool(sym.get("parent_name")),
             "line_start": sym["line_start"],
             # W708: include line_end so the relations resolver's
             # _closest_symbol fallback can identify the containing
@@ -1472,6 +1479,11 @@ def _merge_existing_symbols(conn, all_symbol_rows: dict) -> None:
             "signature": row["signature"],
             "parent_id": row["parent_id"],
             "is_exported": bool(row["is_exported"]),
+            "is_python_local": (
+                row["file_path"].endswith((".py", ".pyi"))
+                and row["kind"] == "function"
+                and row["parent_id"] is not None
+            ),
             "line_start": row["line_start"],
             "line_end": row["line_end"],
             "decorators": row["decorators"],

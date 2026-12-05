@@ -143,6 +143,11 @@ def _normalize_reference(ref: dict) -> dict | None:
     ):
         if key in ref:
             result[key] = ref[key]
+    local_line = ref.get("local_target_line")
+    if local_line is not None:
+        if type(local_line) is not int or local_line < 1:
+            return None
+        result["local_target_line"] = local_line
     return result
 
 
@@ -226,6 +231,7 @@ def extract_references(tree: object, source: bytes, file_path: str, extractor: _
 
     Each returned dict has:
         source_name, target_name, kind, line, import_path
+    A lexically resolved reference may also carry local_target_line.
     """
     if tree is None and source is None:
         return []

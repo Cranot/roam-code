@@ -21,8 +21,50 @@ _BUILTIN_TYPES = frozenset(
 )
 
 
+_DEFINITION_CONTAINERS = frozenset(
+    {
+        "block",
+        "if_statement",
+        "elif_clause",
+        "else_clause",
+        "for_statement",
+        "while_statement",
+        "try_statement",
+        "except_clause",
+        "finally_clause",
+        "with_statement",
+        "match_statement",
+        "case_clause",
+        "ERROR",
+    }
+)
+
+
+_COMPREHENSION_NODES = frozenset(
+    {"list_comprehension", "set_comprehension", "dictionary_comprehension", "generator_expression"}
+)
+
+
+def nested_function_definitions(body):
+    """Yield direct local definitions, crossing statement blocks but stopping at scope boundaries."""
+    if body is None:
+        return
+    pending = list(reversed(body.named_children))
+    while pending:
+        node = pending.pop()
+        definition = node.child_by_field_name("definition") if node.type == "decorated_definition" else node
+        if definition is None:
+            continue
+        if definition.type == "function_definition":
+            yield definition, node
+        elif definition.type in _DEFINITION_CONTAINERS:
+            pending.extend(reversed(node.named_children))
+
+
 class PythonExtractor(LanguageExtractor):
     """Full Python symbol and reference extractor."""
+
+    VERSION = "2.0.0"
 
     @property
     def language_name(self) -> str:
@@ -43,6 +85,7 @@ class PythonExtractor(LanguageExtractor):
         refs = []
         # Bindings are file-generation-local; reuse one body walk per scope.
         self._reference_bindings = {}
+        self._local_functions = {}
         self._walk_refs(tree.root_node, source, file_path, refs, scope_name=None)
         # Add inheritance references collected during symbol extraction
         for info in getattr(self, "_pending_inherits", []):
@@ -222,7 +265,7 @@ class PythonExtractor(LanguageExtractor):
                         else:
                             self._extract_class_property(sub, source, symbols, parent_name)
 
-    def _extract_function(self, node, source, symbols, parent_name, dunder_all, decorator_node=None):
+    def _extract_function(self, node, source, symbols, parent_name, dunder_all, decorator_node=None, *, local=False):
         name_node = node.child_by_field_name("name")
         if name_node is None:
             return
@@ -243,19 +286,20 @@ class PythonExtractor(LanguageExtractor):
         if decorators:
             sig = "\n".join(decorators) + "\n" + sig
 
-        kind = "method" if parent_name else "function"
+        is_method = bool(parent_name) and not local
+        kind = "method" if is_method else "function"
         # @property decorated methods get their own kind for accurate search/dead-code
-        if parent_name and any(d.strip() == "@property" for d in decorators):
+        if is_method and any(d.strip() == "@property" for d in decorators):
             kind = "property"
         # Pydantic validators: @validator / @field_validator / @root_validator / @model_validator
-        elif parent_name and any(
+        elif is_method and any(
             d.lstrip("@").split("(")[0] in ("validator", "field_validator", "root_validator", "model_validator")
             for d in decorators
         ):
             kind = "validator"
         qualified = f"{parent_name}.{name}" if parent_name else name
-        vis = self._visibility(name)
-        is_exported = self._is_exported(name, dunder_all)
+        vis = "private" if local else self._visibility(name)
+        is_exported = not local and self._is_exported(name, dunder_all)
 
         # Use decorator_node's range if present (includes decorators)
         outer = decorator_node or node
@@ -277,8 +321,8 @@ class PythonExtractor(LanguageExtractor):
         )
 
         # Extract instance attributes from __init__ body (self.x = ...)
-        if name == "__init__" and parent_name:
-            body = node.child_by_field_name("body")
+        body = node.child_by_field_name("body")
+        if name == "__init__" and is_method:
             if body:
                 self_name = self._detect_self_name(node)
                 self._extract_init_attributes(
@@ -289,6 +333,17 @@ class PythonExtractor(LanguageExtractor):
                     dunder_all,
                     self_name,
                 )
+
+        for definition, wrapper in nested_function_definitions(body):
+            self._extract_function(
+                definition,
+                source,
+                symbols,
+                qualified,
+                dunder_all,
+                decorator_node=wrapper if wrapper != definition else None,
+                local=True,
+            )
 
     def _extract_class(self, node, source, file_path, symbols, parent_name, dunder_all, decorator_node=None):
         name_node = node.child_by_field_name("name")
@@ -636,6 +691,12 @@ class PythonExtractor(LanguageExtractor):
             elif child.type == "decorated_definition":
                 self._extract_decorator_refs(child, source, refs, scope_name)
                 self._walk_refs(child, source, file_path, refs, scope_name)
+            elif child.type == "identifier" and node.type in (
+                "return_statement",
+                "parenthesized_expression",
+                "conditional_expression",
+            ):
+                self._emit_bare_identifier_ref(child, source, refs, scope_name, local_only=True)
             elif child.type in ("assignment", "expression_statement"):
                 # Walk type annotations on assignments: x: Path = ..., self.x: int = ...
                 self._extract_assignment_type_refs(child, source, refs, scope_name)
@@ -732,24 +793,63 @@ class PythonExtractor(LanguageExtractor):
                     if child.type == "class_definition":
                         self._extract_class_base_type_args(child, source, refs, new_scope)
                         self._extract_class_base_identifier_type_refs(child, source, refs, new_scope)
-                self._walk_refs(child, source, file_path, refs, new_scope)
+                if child.type == "function_definition" and self._enclosing_function(child) is not None:
+                    body = child.child_by_field_name("body")
+                    # Defaults run while the enclosing function defines this local.
+                    params = child.child_by_field_name("parameters")
+                    if params is not None:
+                        self._walk_refs(params, source, file_path, refs, scope_name)
+                    if body is not None:
+                        self._walk_refs(body, source, file_path, refs, new_scope)
+                else:
+                    self._walk_refs(child, source, file_path, refs, new_scope)
+
+    @staticmethod
+    def _enclosing_function(node):
+        parent = node.parent
+        while parent is not None:
+            if parent.type == "function_definition":
+                return parent
+            if parent.type == "class_definition":
+                break
+            parent = parent.parent
+        return None
 
     def _extract_decorator_refs(self, decorated_node, source, refs, scope_name):
         """Extract references from decorators (e.g., @cache, @app.route)."""
+        definition = decorated_node.child_by_field_name("definition")
+        if (
+            definition is not None
+            and definition.type == "function_definition"
+            and self._enclosing_function(definition) is not None
+        ):
+            name = definition.child_by_field_name("name")
+            if name is not None:
+                # Applying a decorator passes the function object to it.
+                ref = self._make_reference(
+                    target_name=self.node_text(name, source),
+                    kind="reference",
+                    line=decorated_node.start_point[0] + 1,
+                    source_name=scope_name,
+                )
+                ref["local_target_line"] = ref["line"]
+                refs.append(ref)
         for child in decorated_node.children:
             if child.type == "decorator":
                 # The decorator content is after the '@'
                 for sub in child.children:
                     if sub.type == "identifier":
                         name = self.node_text(sub, source)
-                        refs.append(
-                            self._make_reference(
-                                target_name=name,
-                                kind="call",
-                                line=sub.start_point[0] + 1,
-                                source_name=scope_name,
-                            )
+                        ref = self._make_reference(
+                            target_name=name,
+                            kind="call",
+                            line=sub.start_point[0] + 1,
+                            source_name=scope_name,
                         )
+                        target_line = self._local_function_line(sub, source, name)
+                        if target_line is not None:
+                            ref["local_target_line"] = target_line
+                        refs.append(ref)
                     elif sub.type == "attribute":
                         name = self.node_text(sub, source)
                         refs.append(
@@ -1186,21 +1286,18 @@ class PythonExtractor(LanguageExtractor):
         if func_node is None:
             return
 
-        if func_node.type == "identifier":
-            name = self.node_text(func_node, source)
-        elif func_node.type == "attribute":
-            name = self.node_text(func_node, source)
-        else:
-            name = self.node_text(func_node, source)
-
-        refs.append(
-            self._make_reference(
-                target_name=name,
-                kind="call",
-                line=func_node.start_point[0] + 1,
-                source_name=scope_name,
-            )
+        name = self.node_text(func_node, source)
+        ref = self._make_reference(
+            target_name=name,
+            kind="call",
+            line=func_node.start_point[0] + 1,
+            source_name=scope_name,
         )
+        if func_node.type == "identifier":
+            target_line = self._local_function_line(func_node, source, name)
+            if target_line is not None:
+                ref["local_target_line"] = target_line
+        refs.append(ref)
 
         # Recurse into call arguments for nested calls
         args = node.child_by_field_name("arguments")
@@ -1293,7 +1390,7 @@ class PythonExtractor(LanguageExtractor):
         parent = node.parent
         return node.type == "argument_list" and parent is not None and parent.type == "class_definition"
 
-    def _emit_bare_identifier_ref(self, node, source, refs, scope_name) -> None:
+    def _emit_bare_identifier_ref(self, node, source, refs, scope_name, *, local_only=False) -> None:
         """Record a bare identifier used in VALUE position as a reference.
 
         Covers the higher-order-dispatch blind spot: a function/class name
@@ -1305,18 +1402,86 @@ class PythonExtractor(LanguageExtractor):
         only add noise.
         """
         name = self.node_text(node, source)
-        if not name or name in _BUILTIN_TYPES:
+        if not name:
             return
-        if self._is_locally_bound(node, source, name):
+        target_line = self._local_function_line(node, source, name)
+        if target_line is None and (local_only or name in _BUILTIN_TYPES or self._is_locally_bound(node, source, name)):
             return
-        refs.append(
-            self._make_reference(
-                target_name=name,
-                kind="reference",
-                line=node.start_point[0] + 1,
-                source_name=scope_name,
-            )
+        ref = self._make_reference(
+            target_name=name,
+            kind="reference",
+            line=node.start_point[0] + 1,
+            source_name=scope_name,
         )
+        if target_line is not None:
+            ref["local_target_line"] = target_line
+        refs.append(ref)
+
+    def _local_function_line(self, node, source, name: str) -> int | None:
+        """Look up a written local definition through the containing Python scopes."""
+        scopes = []
+        for scope in self._containing_value_scopes(node, include_comprehensions=True):
+            scopes.append(scope)
+            if scope.type in _COMPREHENSION_NODES:
+                continue
+            if scope.id not in self._local_functions:
+                definitions = {}
+                body = scope.child_by_field_name("body")
+                if scope.type == "function_definition":
+                    for definition, wrapper in nested_function_definitions(body):
+                        name_node = definition.child_by_field_name("name")
+                        if name_node is not None:
+                            definitions.setdefault(self.node_text(name_node, source), []).append((definition, wrapper))
+                self._local_functions[scope.id] = definitions
+            definitions = self._local_functions[scope.id].get(name)
+            if not definitions:
+                continue
+            for inner in scopes:
+                if inner.type in _COMPREHENSION_NODES:
+                    if self._comprehension_binds(inner, node, source, name):
+                        return None
+                else:
+                    bound, globals_, _ = self._function_bindings(inner, source)
+                    if name in globals_ or (inner != scope and name in bound):
+                        return None
+            # A closure can use a sibling defined later. A use in a declaration's
+            # header still sees the previous binding, while a recursive use in its
+            # body belongs to the current definition.
+            _, target = definitions[0]
+            for definition, wrapper in reversed(definitions):
+                body = definition.child_by_field_name("body")
+                if wrapper.end_byte <= node.start_byte or (
+                    body is not None and body.start_byte <= node.start_byte < body.end_byte
+                ):
+                    target = wrapper
+                    break
+            _, _, writes = self._function_bindings(scope, source)
+            if any(target.end_byte < write < node.start_byte for write in writes.get(name, ())):
+                return None
+            return target.start_point[0] + 1
+        return None
+
+    def _comprehension_binds(self, comprehension, node, source, name):
+        clauses = [child for child in comprehension.named_children if child.type == "for_in_clause"]
+        if not clauses:
+            return False
+        # The first iterable runs before the comprehension binds loop variables.
+        iterable = clauses[0].child_by_field_name("right")
+        if iterable is not None and iterable.start_byte <= node.start_byte < iterable.end_byte:
+            return False
+        return any(name in self._binding_target_names(clause.child_by_field_name("left"), source) for clause in clauses)
+
+    @staticmethod
+    def _containing_value_scopes(node, *, include_comprehensions=False):
+        current = node.parent
+        while current is not None:
+            if current.type in ("function_definition", "lambda"):
+                body = current.child_by_field_name("body")
+                if body is not None and body.start_byte <= node.start_byte < body.end_byte:
+                    yield current
+            elif include_comprehensions and current.type in _COMPREHENSION_NODES:
+                yield current
+            current = current.parent
 
     def _binding_target_names(self, node, source) -> set[str]:
         """Read binding patterns, excluding attribute/subscript mutation."""
@@ -1337,7 +1502,7 @@ class PythonExtractor(LanguageExtractor):
             return set()
         return set().union(*(self._binding_target_names(child, source) for child in node.named_children))
 
-    def _function_bindings(self, node, source) -> tuple[set[str], set[str]]:
+    def _function_bindings(self, node, source) -> tuple[set[str], set[str], dict[str, list[int]]]:
         """Cache parameters and assignment bindings for one function body.
 
         Assignments bind throughout a function, including before the statement
@@ -1348,6 +1513,7 @@ class PythonExtractor(LanguageExtractor):
         if node.id in cache:
             return cache[node.id]
         bound, globals_, nonlocals = set(), set(), set()
+        writes: dict[str, list[int]] = {}
         params = node.child_by_field_name("parameters")
         for param in params.named_children if params is not None else ():
             name_node = param.child_by_field_name("name")
@@ -1361,41 +1527,41 @@ class PythonExtractor(LanguageExtractor):
             "class_definition",
             "lambda",
             "decorated_definition",
-            "list_comprehension",
-            "set_comprehension",
-            "dictionary_comprehension",
-            "generator_expression",
-        }
+        } | _COMPREHENSION_NODES
         while pending:
             child = pending.pop()
             if child.type in nested_scopes:
                 continue
             if child.type in ("assignment", "augmented_assignment"):
-                bound.update(self._binding_target_names(child.child_by_field_name("left"), source))
+                names = self._binding_target_names(child.child_by_field_name("left"), source)
+                bound.update(names)
+                statement = child.parent
+                if (
+                    statement is not None
+                    and (statement == body or statement.parent == body)
+                    and child.child_by_field_name("right")
+                ):
+                    # The write happens after the RHS, which can still use the
+                    # old callback (e.g. callback = register(callback)).
+                    for name in names:
+                        writes.setdefault(name, []).append(child.end_byte)
             elif child.type == "global_statement":
                 globals_.update(self.node_text(item, source) for item in child.named_children)
             elif child.type == "nonlocal_statement":
                 nonlocals.update(self.node_text(item, source) for item in child.named_children)
             pending.extend(child.named_children)
-        result = (bound - globals_ - nonlocals, globals_)
+        result = (bound - globals_ - nonlocals, globals_, writes)
         cache[node.id] = result
         return result
 
     def _is_locally_bound(self, node, source, name: str) -> bool:
         """Resolve bare-value shadowing without inventing global-name edges."""
-        cur = node.parent
-        while cur is not None:
-            if cur.type in ("function_definition", "lambda"):
-                body = cur.child_by_field_name("body")
-                # Defaults and annotations evaluate outside the new function's
-                # local scope; the parameter cannot shadow its own default.
-                if body is not None and body.start_byte <= node.start_byte < body.end_byte:
-                    bound, globals_ = self._function_bindings(cur, source)
-                    if name in globals_:
-                        return False
-                    if name in bound:
-                        return True
-            cur = cur.parent
+        for scope in self._containing_value_scopes(node):
+            bound, globals_, _ = self._function_bindings(scope, source)
+            if name in globals_:
+                return False
+            if name in bound:
+                return True
         return False
 
     def _emit_bare_attribute_ref(self, node, source, refs, scope_name) -> None:

@@ -62,7 +62,8 @@ REACH_PCT_DEFINITION = "affected_symbols / total_symbols_in_graph * 100, rounded
 # ---------------------------------------------------------------------------
 
 COGNITIVE_COMPLEXITY_DEFINITION = (
-    "SonarSource-compatible cognitive complexity from symbol_metrics.cognitive_complexity."
+    "SonarSource-compatible cognitive complexity from symbol_metrics.cognitive_complexity. "
+    "Python named local function bodies are scored separately from the enclosing function."
 )
 
 CYCLOMATIC_COMPLEXITY_DEFINITION = "McCabe cyclomatic complexity (decision points + 1)."

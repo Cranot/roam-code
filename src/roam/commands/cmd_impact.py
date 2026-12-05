@@ -185,13 +185,13 @@ def _collect_dependents(
         if dep_id in direct_callers:
             edge_data = G.edges.get((dep_id, sym_id), {})
             edge_kind = edge_data.get("kind", "unknown")
-            by_kind.setdefault(edge_kind, []).append(
-                [
-                    abbrev_kind(node.get("kind", "?")),
-                    node.get("name", "?"),
-                    loc(node.get("file_path", "?"), None),
-                ]
-            )
+            kind = node.get("kind", "?")
+            path = node.get("file_path", "?")
+            name = node.get("name", "?")
+            qualified_name = node.get("qualified_name") or name
+            if kind == "function" and path.endswith((".py", ".pyi")) and "." in qualified_name:
+                name = qualified_name
+            by_kind.setdefault(edge_kind, []).append([abbrev_kind(kind), name, loc(path, None)])
 
     # Convention-based Salesforce test discovery
     sf_test_files = set()

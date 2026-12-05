@@ -234,8 +234,11 @@ def uses(ctx, name, full):
         # Find the target symbol(s) by name
         def _resolve_exact():
             return conn.execute(
-                "SELECT id, name, kind, qualified_name FROM symbols WHERE name = ?",
-                (name,),
+                "SELECT s.id, s.name, s.kind, s.qualified_name FROM symbols s "
+                "JOIN files f ON f.id = s.file_id "
+                "WHERE s.name = ? OR (s.qualified_name = ? AND f.language = 'python' "
+                "AND s.kind = 'function' AND s.parent_id IS NOT NULL)",
+                (name, name),
             ).fetchall()
 
         targets = _run_check("resolve_symbol_exact", _resolve_exact, default=[]) or []
@@ -322,9 +325,12 @@ def uses(ctx, name, full):
         def _fetch_consumers():
             rows = batched_in(
                 conn,
-                """SELECT s.name, s.qualified_name, s.kind, s.line_start,
+                """SELECT CASE
+                           WHEN f.language = 'python' AND s.kind = 'function' AND s.parent_id IS NOT NULL
+                           THEN s.qualified_name ELSE s.name
+                       END AS name, s.qualified_name, s.kind, s.line_start,
                        f.path, e.kind as edge_kind, e.line as edge_line,
-                       t.name as target_name
+                       t.name as target_name, t.qualified_name as target_qualified_name
                 FROM edges e
                 JOIN symbols s ON e.source_id = s.id
                 JOIN symbols t ON e.target_id = t.id
@@ -504,7 +510,12 @@ def uses(ctx, name, full):
                     # bound IO; the agent can roam-uses again for more.
                     if _i < 20:
                         edge_line = r["edge_line"] if "edge_line" in r.keys() else None
-                        call_line = _read_call_line(r["path"], edge_line, name)
+                        written_name = (
+                            r["target_name"]
+                            if "target_qualified_name" in r.keys() and name == r["target_qualified_name"]
+                            else name
+                        )
+                        call_line = _read_call_line(r["path"], edge_line, written_name)
                         if call_line:
                             entry["call_line"] = call_line
                             entry["call_location"] = loc(r["path"], edge_line)

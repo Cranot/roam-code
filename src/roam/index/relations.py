@@ -6,7 +6,7 @@ import os
 import re
 from collections.abc import Callable
 
-_StandardTargetKey = tuple[str | None, ...]
+_StandardTargetKey = tuple[str | int | None, ...]
 
 # ---------------------------------------------------------------------------
 # W167 — import-edge text verification
@@ -565,7 +565,8 @@ def _source_context_for_target_disambiguation(
     else:
         source_sym = _best_match(source_name, source_file, symbols_by_name)
         if source_sym is None:
-            source_sym = _closest_symbol(source_file, line, file_symbols, kind=kind)
+            scope = source_name if source_file.endswith((".py", ".pyi")) else None
+            source_sym = _closest_symbol(source_file, line, file_symbols, kind=kind, scope=scope)
     if source_sym is None:
         return None
 
@@ -899,6 +900,20 @@ def resolve_references(
     Returns:
         List of edge dicts with source_id, target_id, kind, line, source_file_id.
     """
+    # Python closures participate in caller attribution, but they may only
+    # be targets when the extractor found their lexical declaration.
+    _file_symbols = _build_file_symbols_for_scope_fallback(symbols_by_name)
+    source_symbols_by_qualified = _build_qualified_symbols_for_exact_targets(symbols_by_name)
+    local_targets = {}
+    visible_symbols = {}
+    for name, candidates in symbols_by_name.items():
+        for sym in candidates:
+            if sym.get("is_python_local"):
+                local_targets[sym["file_path"], sym.get("line_start"), name] = sym
+            else:
+                visible_symbols.setdefault(name, []).append(sym)
+    symbols_by_name = visible_symbols
+
     # Build a lookup: qualified_name -> list of symbols (multiple files may define same qn)
     symbols_by_qualified = _build_qualified_symbols_for_exact_targets(symbols_by_name)
 
@@ -908,15 +923,11 @@ def resolve_references(
     # Build import map: (source_file, imported_name) -> import_path
     import_map = _build_import_paths_for_target_disambiguation(references)
 
-    # Build fallback map: file_path -> sorted list of symbols for line-based lookup
-    # Used when source_name is None/empty (top-level code, e.g. Vue <script setup>)
-    _file_symbols = _build_file_symbols_for_scope_fallback(symbols_by_name)
-
     hoisted_source_contexts = _precompute_contexts_for_precise_reuse(
         references,
         symbols_by_name,
         _file_symbols,
-        symbols_by_qualified,
+        source_symbols_by_qualified,
     )
 
     # Pre-compute Salesforce canonical file preferences
@@ -935,6 +946,7 @@ def resolve_references(
         symbols_by_qualified,
         symbols_by_name_lower,
         import_map,
+        local_targets,
         project_root,
     )
 
@@ -1172,7 +1184,7 @@ def _resolve_standard(
 
 
 def _standard_target_key(ref: dict, source_parent: str) -> _StandardTargetKey:
-    """Receiver identity is part of resolution identity, including cached misses."""
+    """Cache by receiver evidence and local declaration, including cached misses."""
     return (
         ref.get("target_name", ""),
         ref.get("source_file", ""),
@@ -1188,6 +1200,7 @@ def _standard_target_key(ref: dict, source_parent: str) -> _StandardTargetKey:
         ref.get("receiver_base_import_path"),
         ref.get("binding_import_path"),
         ref.get("binding_export"),
+        ref.get("local_target_line"),
     )
 
 
@@ -1363,6 +1376,7 @@ def _precompute_standard_targets_for_precise_reuse(
     symbols_by_qualified: dict[str, list[dict]],
     symbols_by_name_lower: dict[str, list[dict]],
     import_map: dict[tuple[str, str], str],
+    local_targets: dict[tuple[str, int, str], dict],
     project_root=None,
 ) -> dict[_StandardTargetKey, dict | None]:
     """Resolve each distinct standard target once while preserving context precision.
@@ -1388,6 +1402,10 @@ def _precompute_standard_targets_for_precise_reuse(
         kind = ref.get("kind", "call")
         std_key = _standard_target_key(ref, source_parent)
         if std_key in hoisted_standard_targets:
+            continue
+        local_line = ref.get("local_target_line")
+        if local_line is not None:
+            hoisted_standard_targets[std_key] = local_targets.get((source_file, local_line, target_name))
             continue
         if "binding_import_path" in ref:
             path = modules.module_path(source_file, ref["binding_import_path"])
@@ -1609,6 +1627,8 @@ def _closest_symbol(
     ref_line: int | None,
     file_symbols: dict[str, list[dict]],
     kind: str = "call",
+    *,
+    scope: str | None = None,
 ) -> dict | None:
     """Find the symbol that contains ref_line, or fall back to file-level source.
 
@@ -1661,11 +1681,18 @@ def _closest_symbol(
 
     # Prefer symbol that CONTAINS the reference line (most nested wins)
     containing = None
+    named_scope = None
     for sym in syms:
         ls = sym.get("line_start") or 0
         le = sym.get("line_end") or 0
         if ls <= ref_line and le >= ref_line and le > 0:
             containing = sym  # last containing wins (most nested)
+            if scope and sym.get("qualified_name") == scope:
+                named_scope = sym
+    if named_scope and containing and containing.get("is_python_local"):
+        # Decorator/default evaluation can name an enclosing function
+        # even when its line is inside the local definition's range.
+        return named_scope
     if containing:
         return containing
 
