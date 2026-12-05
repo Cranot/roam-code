@@ -145,7 +145,7 @@ def test_preflight_clean_envelope_omits_w607ec_markers(cli_runner):
     envelope shape byte-identical to pre-EC."""
     result = _invoke_preflight(cli_runner, "preflight", json_mode=True)
     assert result.exit_code == 0, result.output
-    data = _json.loads(result.output)
+    data = _json.loads(result.stdout)
     assert data["command"] == "preflight"
     verdict = data["summary"]["verdict"]
     assert isinstance(verdict, str) and verdict, verdict
@@ -255,8 +255,8 @@ def test_preflight_serialize_envelope_failure_emits_minimal_envelope(cli_runner,
 
     result = _invoke_preflight(cli_runner, "preflight", json_mode=True)
     assert result.exit_code == 0, result.output
-    assert result.output.strip(), "degraded serialize_envelope path must still echo JSON; got empty stdout"
-    data = _json.loads(result.output)
+    assert result.stdout.strip(), "degraded serialize_envelope path must still echo JSON; got empty stdout"
+    data = _json.loads(result.stdout)
     assert data.get("command") == "preflight", data
     summary = data["summary"]
     assert isinstance(summary.get("verdict"), str) and summary["verdict"]
@@ -310,7 +310,7 @@ def test_preflight_w607ec_warnings_in_envelope_both_locations(cli_runner, monkey
 
     result = _invoke_preflight(cli_runner, "preflight", json_mode=True)
     assert result.exit_code == 0, result.output
-    data = _json.loads(result.output)
+    data = _json.loads(result.stdout)
 
     assert data.get("warnings_out"), (
         f"top-level warnings_out missing on W607-EC disclosure path; keys = {sorted(data.keys())!r}"
@@ -338,7 +338,7 @@ def test_preflight_three_segment_marker_shape(cli_runner, monkeypatch):
 
     result = _invoke_preflight(cli_runner, "preflight", json_mode=True)
     assert result.exit_code == 0, result.output
-    data = _json.loads(result.output)
+    data = _json.loads(result.stdout)
 
     top_wo = data.get("warnings_out") or []
     failure_markers = [m for m in top_wo if m.startswith("preflight_serialize_envelope_failed:")]
@@ -372,7 +372,7 @@ def test_w607ec_marker_prefix_stays_in_preflight_family(cli_runner, monkeypatch)
 
     result = _invoke_preflight(cli_runner, "preflight", json_mode=True)
     assert result.exit_code == 0, result.output
-    data = _json.loads(result.output)
+    data = _json.loads(result.stdout)
     top_wo = data.get("warnings_out") or []
     summary_wo = data["summary"].get("warnings_out") or []
     all_wo = list(top_wo) + list(summary_wo)
@@ -514,7 +514,7 @@ def test_pattern_2_silent_fallback_eliminated_on_degraded_path(cli_runner, monke
 
     result = _invoke_preflight(cli_runner, "preflight", json_mode=True)
     assert result.exit_code == 0, result.output
-    data = _json.loads(result.output)
+    data = _json.loads(result.stdout)
     summary = data.get("summary") or {}
 
     assert summary.get("partial_success") is True, (
@@ -553,7 +553,7 @@ def test_w607r_w607aw_w607ec_layers_compose_cleanly(cli_runner, monkeypatch):
 
     result = _invoke_preflight(cli_runner, "preflight", json_mode=True)
     assert result.exit_code == 0, result.output
-    data = _json.loads(result.output)
+    data = _json.loads(result.stdout)
 
     all_wo = list(data.get("warnings_out") or []) + list(data["summary"].get("warnings_out") or [])
     # W607-R capture-layer marker MUST surface.
@@ -606,7 +606,7 @@ def test_cross_prefix_isolation_preflight_markers_never_leak(cli_runner, monkeyp
 
     result = _invoke_preflight(cli_runner, "preflight", json_mode=True)
     assert result.exit_code == 0, result.output
-    data = _json.loads(result.output)
+    data = _json.loads(result.stdout)
 
     all_wo = list(data.get("warnings_out") or []) + list(data["summary"].get("warnings_out") or [])
     for marker in (m for m in all_wo if "_failed:" in m):
@@ -797,7 +797,7 @@ def test_per_phase_isolation_serialize_envelope(cli_runner, monkeypatch):
 
     result = _invoke_preflight(cli_runner, "preflight", json_mode=True)
     assert result.exit_code == 0, result.output
-    data = _json.loads(result.output)
+    data = _json.loads(result.stdout)
     assert data.get("command") == "preflight"
     summary = data["summary"]
     assert isinstance(summary.get("verdict"), str) and summary["verdict"]
@@ -834,7 +834,7 @@ def test_preflight_5_signal_envelope_shape_byte_identical_on_happy_path(cli_runn
     """
     result = _invoke_preflight(cli_runner, "preflight", json_mode=True)
     assert result.exit_code == 0, result.output
-    data = _json.loads(result.output)
+    data = _json.loads(result.stdout)
 
     # 5-signal envelope (technically 6 sections: blast + tests +
     # complexity + coupling + conventions + fitness — the "5-signal"
@@ -886,7 +886,7 @@ def test_w759_internal_upper_case_vocabulary_preserved(cli_runner):
     """
     result = _invoke_preflight(cli_runner, "preflight", json_mode=True)
     assert result.exit_code == 0, result.output
-    data = _json.loads(result.output)
+    data = _json.loads(result.stdout)
     summary = data["summary"]
     risk_level = summary.get("risk_level")
     assert risk_level in {"CRITICAL", "HIGH", "MEDIUM", "LOW", "UNKNOWN"}, (
@@ -943,7 +943,7 @@ def test_preflight_empty_bucket_byte_identical_envelope(cli_runner):
     """
     result = _invoke_preflight(cli_runner, "preflight", json_mode=True)
     assert result.exit_code == 0, result.output
-    data = _json.loads(result.output)
+    data = _json.loads(result.stdout)
     summary = data["summary"]
     # Neither mirror surfaces warnings_out.
     assert "warnings_out" not in summary or not summary.get("warnings_out"), (
