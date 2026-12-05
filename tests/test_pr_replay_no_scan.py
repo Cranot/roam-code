@@ -132,6 +132,8 @@ def test_sample_counts_all_commits_in_a_merge_range(tmp_path, monkeypatch):
     assert "PRs replayed" not in report
     assert "Five PRs only" not in report
     assert "Upgrade to a paid" not in report
+    assert "High-severity findings:" in report
+    assert "would block CI" not in report
 
 
 def test_no_scan_withholds_requested_deliverables(history):

@@ -2684,10 +2684,10 @@ def _append_suggested_gates(out: list[str], gates: list[dict]) -> None:
 
 
 def _append_blocked_review_table(out: list[str], would_block: list[dict]) -> None:
-    out.append("### What Review would have blocked")
+    out.append("### Commits that meet the suggested block threshold")
     out.append("")
     if not would_block:
-        out.append("_No high-severity findings recurred. Review's BLOCK verdict would not have fired on this window._")
+        out.append("_No commit in this range met the suggested high-severity threshold._")
     else:
         out.append("| SHA | Date | Subject | High findings | Rationale |")
         out.append("|---|---|---|---:|---|")
@@ -3254,16 +3254,15 @@ def _append_executive_summary(out: list[str], *, summary: dict, commits: list[di
             f"**Verdict:** Clean window. The current detector set returned no findings across {commits_scanned} commits."
         )
     else:
-        block_word = "block-eligible" if total_high > 0 else "review-eligible"
         out.append(
             f"**Verdict:** {commits_with} of {commits_scanned} commits ({commits_with * 100 // max(commits_scanned, 1)}%) "
-            f"had findings, including {total_high} {block_word} (high) and {total_medium} review-required (medium)."
+            f"had findings, including {total_high} high-severity and {total_medium} medium-severity findings."
         )
     out.append("")
     out.append(f"- Commits replayed: **{commits_scanned}**")
     out.append(f"- Commits with findings: **{commits_with}**")
-    out.append(f"- High-severity findings (would block CI): **{total_high}**")
-    out.append(f"- Medium-severity findings (would gate review): **{total_medium}**")
+    out.append(f"- High-severity findings: **{total_high}**")
+    out.append(f"- Medium-severity findings: **{total_medium}**")
     out.append("")
     return commits_scanned
 
@@ -3307,10 +3306,8 @@ def _append_detector_breakdown(out: list[str], *, by_detector: list[dict], commi
     out.append("")
     top = by_detector[0]
     out.append(
-        f"The highest-impact class on this window was "
-        f"**`{top['detector']}`** ({top['total_findings']} findings across "
-        f"{top['commits_with_finding']} commits). Wiring a CI gate against this class is "
-        f"the single highest-leverage move surfacing from this replay."
+        f"**`{top['detector']}`** returned {top['total_findings']} findings across "
+        f"{top['commits_with_finding']} commits. Inspect the associated diffs to determine their impact."
     )
     out.append("")
 
@@ -3395,9 +3392,8 @@ def _append_recommended_next_steps(out: list[str], *, by_detector: list[dict]) -
     top_three = by_detector[:3]
     labels = ", ".join(f"`{r['detector']}`" for r in top_three)
     out.append(
-        f"- **Wire CI gates against the top {len(top_three)} detector class(es)** — {labels}. "
-        f"`roam critique` returns exit code 5 on any high-severity finding, "
-        f"so a single CI step gates every PR. See <https://roam-code.com/docs/>."
+        f"- **Review the findings for {labels}.** If the team wants these findings to gate merging, "
+        "configure a required CI check. `roam critique` returns exit code 5 on a high-severity finding."
     )
     out.append(
         "- **Run `roam preflight <symbol>` before changing high-blast-radius code.** "
