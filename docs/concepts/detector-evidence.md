@@ -172,6 +172,16 @@ static members; construction and declared-type receivers select instance members
 retain the field's static/instance context and source symbol; crossing a nested
 class without such context leaves `this` unknown.
 
+For `super.method()`, resolution starts at the declared base class. For
+`new Child().method()`, the constructor and the method are separate call
+edges. A method defined on the constructed class takes precedence over one on its base.
+Static and instance lookup remain separate. Within a package, an exact
+self-import can use its explicit root source export. A package that uses
+`@codemirror/buildhelper` can also identify the source of its standard
+distribution entry through a literal `cm-buildhelper <source>` prepare script.
+Roam reads the declaration without executing the script. After upgrading,
+run `roam index` to refresh the affected languages in a persisted index.
+
 Calls such as `this.users.findAll()` can use the declared class/interface type
 of a field or constructor parameter property, including access modifiers and
 `readonly`, or a field initialized directly with `new X()` in its declaration.
@@ -212,12 +222,11 @@ own. A symbol edge through a barrel can point to the underlying definition
 while the direct file import points to the barrel.
 
 Unknown receivers produce no edge. Coverage still omits factory returns,
-arbitrary aliases, inherited-member lookup, destructured option callbacks,
+arbitrary aliases, dynamic base-class expressions, destructured option callbacks,
 Vue `SlotsType` inference, computed/dynamic exports, anonymous default owners,
 and general CommonJS `require`/`module.exports` binding inference. Imported
 bindings subsequently forwarded by a local export clause are not inferred.
-External package export maps and compiler path aliases beyond the existing
-`@/` convention are not resolved. The supported `export =` case is a direct
+External dependency exports and package subpaths remain outside this lookup. The supported `export =` case is a direct
 named local declaration imported with TypeScript `import X = require(...)`.
 An object's own dynamic `this` remains unknown rather than being treated as an
 enclosing class instance. Fields assigned only in a constructor body (without

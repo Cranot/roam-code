@@ -88,6 +88,14 @@
 <p>All notable changes to <a href="https://github.com/Cranot/roam-code">roam-code</a> will be documented in this file.</p>
 <p>The format is based on <a href="https://keepachangelog.com/">Keep a Changelog</a>, and this project adheres to <a href="https://semver.org/">Semantic Versioning</a>.</p>
 <h2>[Unreleased]</h2>
+<h3>Fixed</h3>
+<ul>
+<li>SQLite query budgets apply per statement, and long index builds can finish populating the full-text search index. Doctor distinguishes interrupted builds from FTS inconsistencies.</li>
+<li>Python local functions are indexed under their enclosing scopes, so callers and complexity can be attributed to the nested definition.</li>
+<li>JavaScript and TypeScript call graphs now track <code>super.method()</code> and <code>new Child().method()</code> when the declaring class and its base can be resolved. After upgrading, run <code>roam index</code> to refresh existing JS/TS call edges.</li>
+<li>Staged preflight and affected-test selection match exact Git paths. Mixed changes keep the indexed results and identify any unindexed paths. Staged-only MCP preparation identifies the checks that need a named symbol.</li>
+<li>Automatic Verify flags definite increases in required argument count on supported TypeScript exports and reports incomplete comparisons. Run the project's type check to establish whether callers accept a changed signature.</li>
+</ul>
 <h2>[14.3.0rc2] — 2026-11-27</h2>
 <p>A second pre-release, adding the Rust call-edge change (#136). Install it with <code>pip install --pre roam-code==14.3.0rc2</code>; a plain <code>pip install roam-code</code> still installs 14.2.3.</p>
 <h3>Fixed</h3>

@@ -1832,6 +1832,7 @@ class Indexer:
         self.summary: dict | None = None
         self._parse_issue_paths: dict[Path, str] = {}
         self._phase5_cache = _Phase5SourceCache()
+        self._js_package_scopes: dict[str, list[str] | None] = {}
 
     def _log(self, msg: str):
         """Log a message to stderr, respecting quiet mode."""
@@ -2368,6 +2369,7 @@ class Indexer:
             project_root=self.root,
             module_source=module_source,
             module_imports_out=module_imports,
+            package_scopes=self._js_package_scopes,
         )
         conn.executemany(
             "INSERT INTO edges (source_id, target_id, kind, line, source_file_id) VALUES (?, ?, ?, ?, ?)",
@@ -2915,6 +2917,10 @@ class Indexer:
                 "include_excluded": bool(include_excluded),
             }
         }
+        if self._js_package_scopes:
+            # Missing directory keys represent no self-import entry. Keep ordinary
+            # repositories without root self-exports from growing manifest history.
+            notes_payload["js_package_scopes"] = {k: v for k, v in self._js_package_scopes.items() if v is not None}
         if cluster_sig:
             notes_payload["cluster_signature"] = cluster_sig
         if phase_timings:
@@ -3042,7 +3048,10 @@ class Indexer:
         t_discover = time.perf_counter()
         git_before = capture_git_snapshot(self.root)
         self._log("Discovering files...")
+        from roam.languages.js_package_entry import package_scope_snapshot
+
         all_files = discover_files(self.root, include_excluded=include_excluded)
+        self._js_package_scopes = package_scope_snapshot(self.root, all_files)
         self._log(f"  {_format_count(len(all_files))} files found")
 
         saved_annotations = self._reset_index_for_force(force)
@@ -3053,7 +3062,9 @@ class Indexer:
                 modified = []
                 removed = []
             else:
-                added, modified, removed = get_index_changed_files(conn, all_files, self.root, git_snapshot=git_before)
+                added, modified, removed = get_index_changed_files(
+                    conn, all_files, self.root, git_snapshot=git_before, package_scopes=self._js_package_scopes
+                )
             # Discover-phase wallclock covers ls-files + change detection.
             self._phase_timer.record_phase("discover", time.perf_counter() - t_discover)
 

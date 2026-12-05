@@ -881,6 +881,7 @@ def resolve_references(
     *,
     module_source: Callable[[str], dict | None] | None = None,
     module_imports_out: dict[tuple[str, str], str] | None = None,
+    package_scopes: dict[str, list[str] | None] | None = None,
 ) -> list[dict]:
     """Resolve references to concrete symbol edges.
 
@@ -950,7 +951,7 @@ def resolve_references(
 
     from roam.languages.js_resolution import ModuleExports
 
-    modules = ModuleExports(project_root, symbols_by_name)
+    modules = ModuleExports(project_root, symbols_by_name, package_scopes=package_scopes)
     if module_imports_out is not None:
         for ref in module_refs:
             source_file, module = ref["source_file"], ref["import_path"]
@@ -1257,7 +1258,9 @@ def _resolve_js_member(ref: dict, symbols_by_name: dict[str, list[dict]], module
     return _resolve_js_member_in_owner(base, symbols_by_name, modules)[1]
 
 
-def _resolve_js_member_in_owner(ref: dict, symbols_by_name: dict[str, list[dict]], modules) -> tuple[bool, dict | None]:
+def _resolve_js_member_in_owner(
+    ref: dict, symbols_by_name: dict[str, list[dict]], modules, *, follow_class_base: bool = True
+) -> tuple[bool, dict | None]:
     """Resolve a member only through its evidenced owner, never property-name locality.
 
     An imported namespace owns top-level exports of the exact module. An
@@ -1280,6 +1283,7 @@ def _resolve_js_member_in_owner(ref: dict, symbols_by_name: dict[str, list[dict]
         return True, candidates[0] if len(candidates) == 1 else None
 
     type_only = ref.get("receiver_owner_kind") == "type"
+    class_only = ref.get("receiver_owner_kind") == "class"
     if module_path:
         owners = modules.resolve(module_path, owner_name, type_only=type_only) or []
     else:
@@ -1289,6 +1293,10 @@ def _resolve_js_member_in_owner(ref: dict, symbols_by_name: dict[str, list[dict]
             if s.get("qualified_name") == owner_name and s.get("file_path") == source_file
         ]
     owner_kinds = {"class", "interface"} if type_only else {"class", "constant", "variable", "namespace", "function"}
+    if class_only:
+        owner_kinds = {"class"}
+        if module_path and modules.is_instance_export(module_path, owner_name):
+            return False, None
     owners = [s for s in owners if s.get("kind") in owner_kinds]
     identities = {(s.get("file_path"), s.get("qualified_name")) for s in owners}
     classes = [s for s in owners if s.get("kind") == "class"]
@@ -1301,7 +1309,7 @@ def _resolve_js_member_in_owner(ref: dict, symbols_by_name: dict[str, list[dict]
     mode = ref.get("receiver_mode")
     if module_path and modules.is_instance_export(module_path, owner_name):
         mode = "instance"  # export default new Service()
-    if not type_only and classes and mode == "instance":
+    if not type_only and not class_only and classes and mode == "instance":
         # A class/interface merge contributes interface members to the instance
         # type, including when the class came from a value import.
         owners.extend(
@@ -1333,6 +1341,17 @@ def _resolve_js_member_in_owner(ref: dict, symbols_by_name: dict[str, list[dict]
         ]
     elif mode is not None and all(kind in {"class", "interface"} for kind in parents.values()):
         candidates = [s for s in candidates if ("static" in (s.get("signature") or "").split()) == (mode == "static")]
+    if class_only and follow_class_base and not candidates:
+        base = modules.class_base(owner_path, qualified_owner)
+        if base:
+            base_name, base_import = base
+            # A base's import is relative to the class declaration, even when
+            # the constructor came through an alias or a re-exporting barrel.
+            inherited = dict(ref, source_file=owner_path, receiver_owner=base_name, receiver_import_path=base_import)
+            return _resolve_js_member_in_owner(inherited, symbols_by_name, modules, follow_class_base=False)
+    if class_only and any(s["kind"] != "method" for s in candidates):
+        # A field shadows a prototype method; its value has no proven call target.
+        return False, None
     if len(candidates) <= 1:
         return True, candidates[0] if candidates else None
     if not all(
@@ -1343,7 +1362,9 @@ def _resolve_js_member_in_owner(ref: dict, symbols_by_name: dict[str, list[dict]
         s for s in candidates if parents[s["parent_id"]] == "class" and not (s.get("signature") or "").endswith(";")
     ]
     if implementations:
-        return True, implementations[0] if len(implementations) == 1 else None
+        if len(implementations) > 1:
+            return not class_only, None
+        return True, implementations[0]
     return True, min(candidates, key=lambda s: (s["line_start"], s["id"]))
 
 

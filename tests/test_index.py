@@ -52,6 +52,37 @@ def multilang_project(tmp_path):
     return proj
 
 
+@pytest.mark.parametrize("legacy_manifest", [False, True])
+def test_incremental_refresh_reextracts_js_family_after_upgrade(multilang_project, monkeypatch, legacy_manifest):
+    from roam.db.connection import open_db
+    from roam.languages.javascript_lang import JavaScriptExtractor
+
+    with monkeypatch.context() as old:
+        old.setattr(JavaScriptExtractor, "VERSION", "1.0.0")
+        out, rc = index_in_process(multilang_project)
+        assert rc == 0, out
+    with open_db(project_root=multilang_project) as conn:
+        if legacy_manifest:
+            conn.execute("UPDATE index_manifest SET component_versions = NULL")
+        python_id = conn.execute("SELECT id FROM files WHERE path = 'main.py'").fetchone()[0]
+
+    out, rc = index_in_process(multilang_project)
+    assert rc == 0, out
+    with _open_db_for(multilang_project) as conn:
+        rows = conn.execute(
+            "SELECT s.extractor_version FROM symbols s JOIN files f ON f.id = s.file_id "
+            "WHERE f.path IN ('app.js', 'util.ts')"
+        ).fetchall()
+        assert rows and {row[0] for row in rows} == {JavaScriptExtractor.VERSION}
+        assert conn.execute("SELECT id FROM files WHERE path = 'main.py'").fetchone()[0] == python_id
+        after_upgrade = list(conn.execute("SELECT id, path FROM files ORDER BY path"))
+
+    out, rc = index_in_process(multilang_project)
+    assert rc == 0, out
+    with _open_db_for(multilang_project) as conn:
+        assert list(conn.execute("SELECT id, path FROM files ORDER BY path")) == after_upgrade
+
+
 def _open_db_for(proj):
     """Open the roam DB for a project (read-only), passing project_root explicitly."""
     from roam.db.connection import open_db

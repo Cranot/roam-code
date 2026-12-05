@@ -1380,7 +1380,9 @@ def _check_index_manifest() -> dict:
     """
     try:
         from roam.db.connection import db_exists, find_project_root, open_db
+        from roam.index.incremental import js_extractor_versions_need_refresh
         from roam.index.manifest import collect_manifest, latest_manifest, manifest_diff
+        from roam.languages.registry import JS_FAMILY_LANGUAGES
     except Exception as exc:
         return {
             "name": "Index manifest",
@@ -1398,27 +1400,31 @@ def _check_index_manifest() -> dict:
     try:
         with open_db(readonly=True) as conn:
             prev = latest_manifest(conn)
+            if prev is None:
+                return {
+                    "name": "Index manifest",
+                    "passed": False,
+                    "detail": "no manifest recorded — run `roam index --force` to refresh",
+                }
+            # Compare the stored schema with the running code's schema, even
+            # while the read connection is still available for scope checks.
+            current = collect_manifest(find_project_root(), profile=prev.get("index_profile") or "all", conn=None)
+            drift = manifest_diff(prev, current)
+            js_extractor_drift = False
+            if "component_versions" in drift and js_extractor_versions_need_refresh(prev):
+                placeholders = ", ".join("?" for _ in JS_FAMILY_LANGUAGES)
+                js_extractor_drift = (
+                    conn.execute(
+                        f"SELECT 1 FROM files WHERE language IN ({placeholders}) LIMIT 1", JS_FAMILY_LANGUAGES
+                    ).fetchone()
+                    is not None
+                )
     except Exception as exc:
         return {
             "name": "Index manifest",
             "passed": False,
-            "detail": f"could not read manifest: {type(exc).__name__}: {exc}",
+            "detail": f"could not compare index manifest: {type(exc).__name__}: {exc}",
         }
-
-    if prev is None:
-        return {
-            "name": "Index manifest",
-            "passed": False,
-            "detail": "no manifest recorded — run `roam index --force` to refresh",
-        }
-
-    # Build a "current state" manifest and diff it. conn=None makes the
-    # schema_version come from the running code's constant, which is the
-    # right reference when checking for drift.
-    project_root = find_project_root()
-    current = collect_manifest(project_root, profile=prev.get("index_profile") or "all", conn=None)
-
-    drift = manifest_diff(prev, current)
 
     age_s = max(0, int(time.time()) - int(prev.get("indexed_at") or 0))
     base = (
@@ -1430,6 +1436,11 @@ def _check_index_manifest() -> dict:
     parser_drift = "parser_versions" in drift or "grammar_versions" in drift
     if parser_drift or "schema_version" in drift or "roam_version" in drift:
         hints.append("WARN: parser version drift since last index — run `roam index --force`")
+
+    if js_extractor_drift:
+        hints.append(
+            "WARN: indexed JavaScript/TypeScript extractor versions are missing or outdated — run `roam index`"
+        )
 
     if "git_head" in drift:
         old_head = drift["git_head"][0]
@@ -1455,7 +1466,13 @@ def _check_index_manifest() -> dict:
 
     if hints:
         detail = base + "; " + "; ".join(hints)
-        passed = not (parser_drift or "schema_version" in drift or "roam_version" in drift or "config_hash" in drift)
+        passed = not (
+            parser_drift
+            or js_extractor_drift
+            or "schema_version" in drift
+            or "roam_version" in drift
+            or "config_hash" in drift
+        )
     else:
         detail = base
         passed = True

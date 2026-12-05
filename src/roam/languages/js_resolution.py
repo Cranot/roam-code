@@ -40,7 +40,7 @@ class ModuleExports:
     symbol-free barrels. Cycles stop at the visited module.
     """
 
-    def __init__(self, root, symbols_by_name):
+    def __init__(self, root, symbols_by_name, *, package_scopes=None):
         from pathlib import Path
 
         self.root = Path(root or ".")
@@ -50,7 +50,9 @@ class ModuleExports:
                 self.by_file.setdefault(symbol.get("file_path"), []).append(symbol)
         self.cache = {}
         self.instances = set()
+        self.class_bases = {}
         self.alias_rules = {}
+        self.package_entries = {PurePosixPath(k): v for k, v in (package_scopes or {}).items()}
 
     def module_path(self, source_file, module):
         import posixpath
@@ -65,6 +67,10 @@ class ModuleExports:
             found = next((p for p in source_path_candidates(base) if (self.root / p).is_file()), None)
             if found:
                 return found
+        if not module.startswith((".", "/")):
+            from roam.languages.js_package_entry import package_self_source
+
+            return package_self_source(self.root, source_file, module, self.package_entries)
         return None
 
     def _aliased(self, source_file, module):
@@ -154,6 +160,10 @@ class ModuleExports:
         except (OSError, ValueError):
             return exports, stars
 
+        from roam.languages.javascript_lang import JavaScriptExtractor
+
+        self.class_bases[path] = JavaScriptExtractor().class_bases(tree.root_node, source)
+
         def text(node):
             return source[node.start_byte : node.end_byte].decode("utf-8", errors="replace") if node is not None else ""
 
@@ -217,6 +227,10 @@ class ModuleExports:
                             if local is not None and local.type == "identifier":
                                 add(text(local), text(local))
         return exports, stars
+
+    def class_base(self, path, owner):
+        self._summary(path)
+        return self.class_bases.get(path, {}).get(owner)
 
     def is_instance_export(self, path, name):
         """True when ``name`` is exported as ``new Class()`` (not the class itself)."""

@@ -780,6 +780,42 @@ class TestDoctorIndexManifestCheck:
         # git_dirty_hash drift is an INFO-level hint, not a blocker.
         assert "uncommitted" in check["detail"].lower() or "dirty" in check["detail"].lower()
 
+    @pytest.mark.parametrize(
+        ("path", "version", "expects_reindex"),
+        [("lib.ts", "old", True), ("lib.ts", "missing", True), ("lib.ts", "current", False), ("lib.py", "old", False)],
+    )
+    def test_javascript_extractor_drift_only_warns_on_affected_indexes(
+        self, project_factory, monkeypatch, path, version, expects_reindex
+    ):
+        from contextlib import closing
+
+        from roam.commands.cmd_doctor import _ADVISORY_CHECK_NAMES, _check_index_manifest
+
+        project = project_factory({path: "export class C {}\n" if path.endswith(".ts") else "class C: pass\n"})
+        monkeypatch.chdir(project)
+        if version != "current":
+            with closing(sqlite3.connect(project / ".roam/index.db")) as db:
+                row, raw = db.execute(
+                    "SELECT id, component_versions FROM index_manifest ORDER BY id DESC LIMIT 1"
+                ).fetchone()
+                components = json.loads(raw)
+                if version == "old":
+                    components["extractors"]["typescript"] = "0.0.0"
+                else:
+                    del components["extractors"]
+                db.execute(
+                    "UPDATE index_manifest SET component_versions = ? WHERE id = ?", (json.dumps(components), row)
+                )
+                db.commit()
+
+        check = _check_index_manifest()
+        assert check["name"] in _ADVISORY_CHECK_NAMES
+        assert check["passed"] is (not expects_reindex), check
+        if expects_reindex:
+            assert "extractor" in check["detail"].lower() and "`roam index`" in check["detail"]
+        else:
+            assert "extractor" not in check["detail"].lower()
+
     def test_manifest_drift_config_hash_warns(self, tmp_path):
         """Config / .roamignore changes since index → WARN + check fails."""
         from roam.commands.cmd_doctor import _check_index_manifest

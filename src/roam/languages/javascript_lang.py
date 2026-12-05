@@ -18,6 +18,8 @@ class _Binding(NamedTuple):
 class JavaScriptExtractor(LanguageExtractor):
     """Full JavaScript symbol and reference extractor."""
 
+    VERSION = "2.0.0"
+
     @property
     def language_name(self) -> str:
         return "javascript"
@@ -36,13 +38,28 @@ class JavaScriptExtractor(LanguageExtractor):
     def extract_references(self, tree, source: bytes, file_path: str) -> list[dict]:
         refs = []
         self._binding_cache = {}
-        self._member_imports = {}
+        self._member_imports = self._module_import_bindings(tree.root_node, source)
         self._dynamic_parameter_imports = {}
         from roam.index.test_conventions import is_test_file
 
         self._is_test_source = is_test_file(file_path)
         self._require_bindings = self._destructured_requires(tree.root_node, source)
-        for statement in tree.root_node.named_children:
+        try:
+            self._walk_refs(tree.root_node, source, refs, scope_name=None)
+        finally:
+            self._binding_cache = {}
+            self._member_imports = {}
+            self._dynamic_parameter_imports = {}
+            self._require_bindings = {}
+        refs.extend(self._extract_dynamic_import_refs(source))
+        # Collect inheritance refs accumulated during extract_symbols
+        refs.extend(getattr(self, "_pending_inherits", []))
+        self._pending_inherits = []
+        return refs
+
+    def _module_import_bindings(self, root, source):
+        imports = {}
+        for statement in root.named_children:
             if statement.type != "import_statement":
                 continue
             require_clause = next((n for n in statement.named_children if n.type == "import_require_clause"), None)
@@ -50,7 +67,7 @@ class JavaScriptExtractor(LanguageExtractor):
                 name = next((n for n in require_clause.named_children if n.type == "identifier"), None)
                 path_node = next((n for n in require_clause.named_children if n.type == "string"), None)
                 if name is not None and path_node is not None:
-                    self._member_imports[self.node_text(name, source)] = (
+                    imports[self.node_text(name, source)] = (
                         self.node_text(path_node, source).strip("'\""),
                         "export=",
                     )
@@ -66,30 +83,35 @@ class JavaScriptExtractor(LanguageExtractor):
                     if binding.type == "namespace_import":
                         for name in binding.named_children:
                             if name.type == "identifier":
-                                self._member_imports[self.node_text(name, source)] = (path, "*")
+                                imports[self.node_text(name, source)] = (path, "*")
                     elif binding.type == "identifier":
-                        self._member_imports[self.node_text(binding, source)] = (path, "default")
+                        imports[self.node_text(binding, source)] = (path, "default")
                     elif binding.type == "named_imports":
                         for spec in binding.named_children:
                             name = spec.child_by_field_name("name")
                             alias = spec.child_by_field_name("alias") or name
                             if name is not None:
-                                self._member_imports[self.node_text(alias, source)] = (
+                                imports[self.node_text(alias, source)] = (
                                     path,
                                     self.node_text(name, source),
                                 )
-        try:
-            self._walk_refs(tree.root_node, source, refs, scope_name=None)
-        finally:
-            self._binding_cache = {}
-            self._member_imports = {}
-            self._dynamic_parameter_imports = {}
-            self._require_bindings = {}
-        refs.extend(self._extract_dynamic_import_refs(source))
-        # Collect inheritance refs accumulated during extract_symbols
-        refs.extend(getattr(self, "_pending_inherits", []))
-        self._pending_inherits = []
-        return refs
+        return imports
+
+    def class_bases(self, root, source):
+        """Map top-level class names to the declared base name and its local import."""
+        imports = self._module_import_bindings(root, source)
+        bases = {}
+        for statement in root.named_children:
+            cls = statement.child_by_field_name("declaration") if statement.type == "export_statement" else statement
+            if cls is None or cls.type not in self._CLASS_NODES:
+                continue
+            name = cls.child_by_field_name("name")
+            base = self._class_base(cls, source)
+            if name is not None and base:
+                module, exported = imports.get(base, (None, base))
+                if exported != "*":
+                    bases[self.node_text(name, source)] = (exported, module)
+        return bases
 
     _FUNCTION_NODES = frozenset(
         {
@@ -483,9 +505,46 @@ class JavaScriptExtractor(LanguageExtractor):
             paths[declaration.id] = self._then_parameter_import_path(declaration, name, source)
         return paths[declaration.id]
 
+    def _class_value_binding(self, node, name, source):
+        """Identify a declared class or a named value import at this lexical use."""
+        binding = self._lexical_binding(node, name, source)
+        if binding is not None:
+            if binding.indexed_owner and binding.declaration.type in self._CLASS_NODES:
+                return name, None
+            return None
+        imported = self._member_imports.get(name)
+        if imported is not None and imported[1] != "*":
+            path, exported = imported
+            return exported, path
+        return None
+
+    def _constructed_member_evidence(self, member, receiver, expression, source):
+        """Start super lookup at its class's base, and new lookup at its constructor."""
+        mode = "instance"
+        if expression.type == "super":
+            cls, mode = self._this_context(member, source)
+            name = self._class_base(cls, source) if cls is not None else None
+            declaration = cls
+        else:
+            ctor = self._unparenthesized(expression.child_by_field_name("constructor"))
+            name = self.node_text(ctor, source) if ctor is not None and ctor.type == "identifier" else None
+            declaration = expression
+        evidence = {"receiver": receiver, "receiver_owner": "?"}
+        owner = self._class_value_binding(declaration, name, source) if name else None
+        if owner is None:
+            return evidence
+        name, path = owner
+        evidence.update(receiver_owner=name, receiver_owner_kind="class", receiver_mode=mode)
+        if path:
+            evidence["receiver_import_path"] = path
+        return evidence
+
     def _member_evidence(self, member, source):
         receiver_node = member.child_by_field_name("object")
         receiver = self.node_text(receiver_node, source) if receiver_node is not None else "?"
+        expression = self._unparenthesized(receiver_node)
+        if expression is not None and expression.type in {"super", "new_expression"}:
+            return self._constructed_member_evidence(member, receiver, expression, source)
         binding = None
         if receiver_node is not None and receiver_node.type == "identifier":
             binding = self._lexical_binding(member, receiver, source)

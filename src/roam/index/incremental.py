@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import hashlib
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from roam.db.connection import find_project_root
 from roam.git_utils import git_status_paths, project_relative_git_paths
-from roam.index.manifest import GitSnapshot
+from roam.index.manifest import GitSnapshot, latest_manifest
+from roam.languages.registry import JS_FAMILY_LANGUAGES
 
 
 def file_hash(path: str | Path) -> str:
@@ -61,12 +62,26 @@ def _git_content_paths(conn, root: Path, snapshot: GitSnapshot) -> set[str] | No
     return project_relative_git_paths(git_status_paths(snapshot.status).union(prior, diff_paths), root, git_root)
 
 
+def js_extractor_versions_need_refresh(manifest: dict | None) -> bool:
+    """Check the extractor stamps used for JS/TS and embedded script blocks."""
+    from roam.languages.javascript_lang import JavaScriptExtractor
+    from roam.languages.typescript_lang import TypeScriptExtractor
+
+    versions = ((manifest or {}).get("component_versions") or {}).get("extractors")
+    return (
+        not isinstance(versions, dict)
+        or versions.get("javascript") != JavaScriptExtractor.VERSION
+        or versions.get("typescript") != TypeScriptExtractor.VERSION
+    )
+
+
 def get_index_changed_files(
     conn,
     file_paths: list[str],
     root: Path,
     *,
     git_snapshot: GitSnapshot | None = None,
+    package_scopes: dict | None = None,
 ) -> tuple[list[str], list[str], list[str]]:
     """Determine which files have been added, modified, or removed.
 
@@ -83,7 +98,7 @@ def get_index_changed_files(
         (added, modified, removed) - three lists of relative file paths.
     """
     # Load stored file state
-    rows = conn.execute("SELECT path, mtime, hash FROM files").fetchall()
+    rows = conn.execute("SELECT path, mtime, hash, language FROM files").fetchall()
     stored = {row["path"]: (row["mtime"], row["hash"]) for row in rows}
 
     current_set = set(file_paths)
@@ -92,13 +107,35 @@ def get_index_changed_files(
     added = sorted(current_set - stored_set)
     removed = sorted(stored_set - current_set)
 
+    # A package upgrade can change call extraction while source bytes stay identical.
+    # Vue and Svelte script blocks can use either extractor, so refresh the family together.
+    family_paths = {row["path"] for row in rows if row["language"] in JS_FAMILY_LANGUAGES}
+    refresh_paths = set()
+    if family_paths:
+        from roam.db.freshness import _manifest_notes
+
+        previous = latest_manifest(conn)
+        old_scopes = _manifest_notes((previous or {}).get("notes")).get("js_package_scopes")
+        if js_extractor_versions_need_refresh(previous) or not isinstance(old_scopes, dict):
+            refresh_paths = family_paths
+        else:
+            if package_scopes is None:
+                from roam.languages.js_package_entry import package_scope_snapshot
+
+                package_scopes = package_scope_snapshot(root, file_paths)
+            changed_dirs = {
+                directory for directory, entry in package_scopes.items() if entry != old_scopes.get(directory)
+            }
+            if changed_dirs:
+                refresh_paths = {path for path in family_paths if PurePosixPath(path).parent.as_posix() in changed_dirs}
+
     modified = []
     content_paths = _git_content_paths(conn, root, git_snapshot) if git_snapshot is not None and stored else set()
     for path in sorted(current_set & stored_set):
         full_path = root / path
         stored_mtime, stored_hash = stored[path]
         try:
-            if not file_matches_index(
+            if path in refresh_paths or not file_matches_index(
                 full_path, stored_mtime, stored_hash, compare_content=content_paths is None or path in content_paths
             ):
                 modified.append(path)

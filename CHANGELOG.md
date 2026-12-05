@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- SQLite query budgets apply per statement, and long index builds can finish populating the full-text search index. Doctor distinguishes interrupted builds from FTS inconsistencies.
+- Python local functions are indexed under their enclosing scopes, so callers and complexity can be attributed to the nested definition.
+- JavaScript and TypeScript call graphs now track `super.method()` and `new Child().method()` when the declaring class and its base can be resolved. After upgrading, run `roam index` to refresh existing JS/TS call edges.
+- Staged preflight and affected-test selection match exact Git paths. Mixed changes keep the indexed results and identify any unindexed paths. Staged-only MCP preparation identifies the checks that need a named symbol.
+- Automatic Verify flags definite increases in required argument count on supported TypeScript exports and reports incomplete comparisons. Run the project's type check to establish whether callers accept a changed signature.
+
 ## [14.3.0rc2] — 2026-11-27
 
 A second pre-release, adding the Rust call-edge change (#136). Install it with `pip install --pre roam-code==14.3.0rc2`; a plain `pip install roam-code` still installs 14.2.3.
