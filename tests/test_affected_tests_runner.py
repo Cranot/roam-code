@@ -55,6 +55,51 @@ def test_affected_tests_json_command_keeps_runner_fields(mixed_tests, cli_runner
     assert [entry["command"] for entry in commands] == ["pytest test_main.py"]
 
 
+def test_static_type_fixture_keeps_graph_evidence_without_a_pytest_command(project_factory, cli_runner):
+    root = project_factory(
+        {
+            "pyproject.toml": '[tool.pytest.ini_options]\ntestpaths=["tests"]\n[tool.mypy]\nfiles=["tests/typing"]\n',
+            "core.py": "class Base:\n    pass\n",
+            "tests/typing/check_value.py": (
+                "from typing import assert_type\nfrom core import Base\n"
+                "class Derived(Base):\n    pass\nassert_type(Derived(), Derived)\n"
+            ),
+        }
+    )
+    path = "tests/typing/check_value.py"
+    result = invoke_cli(cli_runner, ["--json", "affected-tests", "core.py"], cwd=root)
+    assert result.exit_code == 0, result.output
+    data = json.loads(result.stdout)
+    assert path in data["test_files"]
+    assert data["test_commands"] == []
+    assert data["unknown_runner_files"] == [path]
+
+
+@pytest.mark.parametrize(
+    ("source", "extra_config"),
+    [
+        ("def test_real_case():\n    assert True\n", ""),
+        ("import unittest\nclass Case(unittest.TestCase):\n    def test_api(self): pass\n", ""),
+        ("def check_api(): pass\n", 'python_files=["check_*.py"]\npython_functions=["check_*"]\n'),
+        ("def check_api(): pass\n", 'python_functions=["check_*"]\n'),
+    ],
+)
+def test_typecheck_and_pytest_target_keeps_runnable_evidence(tmp_path, source, extra_config):
+    from roam.output.test_commands import affected_test_commands
+
+    (tmp_path / "pyproject.toml").write_text(
+        "[tool.pytest.ini_options]\n" + extra_config + '[tool.pyright]\ninclude=["tests/typing"]\n',
+        encoding="utf-8",
+    )
+    target = "tests/typing/check_value.py"
+    path = tmp_path / target
+    path.parent.mkdir(parents=True)
+    path.write_text("from typing import assert_type\nassert_type(3, int)\n" + source, encoding="utf-8")
+    commands, unknown = affected_test_commands(tmp_path, [target])
+    assert [entry["files"] for entry in commands] == [[target]]
+    assert unknown == []
+
+
 def test_affected_tests_staged_empty_with_explicit_target(mixed_tests, cli_runner):
     result = invoke_cli(cli_runner, ["--json", "affected-tests", "transform", "--staged"])
     assert result.exit_code == 0

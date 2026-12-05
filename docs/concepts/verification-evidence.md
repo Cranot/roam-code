@@ -447,6 +447,13 @@ not a sandbox: tests can still write files, access the network, and exercise
 your account's authority while running. Tests that intentionally leave a
 background service need an explicit lifecycle outside this bounded check.
 
+`categories.tests.unsupported_test_files` lists mapped files that still need
+the project's test runner or type checker. These include non-Python tests and
+recognized static Python typing fixtures. The check is incomplete when that
+list has entries. In a mixed selection, the pytest outcome remains available.
+`tests_total_impacted` counts all identified test files and `tests_targeted`
+counts the files selected for pytest.
+
 Static discovery may report `no_impacted_tests` when it finds no mapped tests;
 that does not mean a test ran. In proof mode, missing executable evidence is
 an incomplete check.

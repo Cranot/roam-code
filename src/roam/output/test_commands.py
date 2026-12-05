@@ -430,6 +430,79 @@ def _configured_runner(base, language):
     return None
 
 
+def _pytest_collection_matches(config, relative, source):
+    def patterns(key):
+        value = config.get(key, [])
+        return value.split() if isinstance(value, str) else value
+
+    if any(
+        matches_glob(relative.name, pattern) or matches_glob(relative.as_posix(), pattern)
+        for pattern in patterns("python_files")
+    ):
+        return True
+    for key, definition in (("python_functions", "def"), ("python_classes", "class")):
+        names = re.findall(rf"\b{definition}\s+(\w+)", source)
+        if any(name.startswith(pattern) or matches_glob(name, pattern) for name in names for pattern in patterns(key)):
+            return True
+    return False
+
+
+def pytest_file_eligible(root: Path, path: str) -> bool:
+    """Keep automatic pytest commands off static type-check inputs with no pytest evidence.
+
+    An explicitly named module can contain runnable tests even if its filename
+    doesn't match normal discovery. Preserve dual-use files and explicit configuration.
+    """
+    file = PurePosixPath(path)
+    if file.name.startswith("test_") or file.name.endswith("_test.py"):
+        return True
+    try:
+        source = (root / file).read_text(encoding="utf-8")
+        # A typing assertion alone is not a pytest item. Err on the side of
+        # retaining a mixed-purpose module, including imported tests and plugins.
+        if not re.search(r"\b(?:assert_type|reveal_type)\s*\(", source) or re.search(
+            r"\b(?:def\s+test\w*|test_\w+|Test[A-Z]\w*|pytest\w*|unittest|doctest|load_tests|__test__)\b", source
+        ):
+            return True
+        typing_input = False
+        for directory in file.parents:
+            relative = file.relative_to(directory)
+            base = root / directory
+            configs = []
+            if (base / "pyproject.toml").is_file():
+                tools = tomllib.loads((base / "pyproject.toml").read_text(encoding="utf-8")).get("tool", {})
+                for checker, key in (("mypy", "files"), ("pyright", "include")):
+                    scope = tools.get(checker, {}).get(key, [])
+                    if isinstance(scope, str):
+                        scope = [item.strip() for item in scope.split(",")]
+                    typing_input |= any(
+                        PurePosixPath(item) in relative.parents or matches_glob(relative.as_posix(), item)
+                        for item in scope
+                    )
+                pytest_config = tools.get("pytest", {})
+                configs.append(pytest_config.get("ini_options", pytest_config))
+            for name in ("pytest.toml", ".pytest.toml"):
+                if (base / name).is_file():
+                    config = tomllib.loads((base / name).read_text(encoding="utf-8")).get("pytest", {})
+                    configs.append(config)
+            for name, section in (
+                ("pytest.ini", "pytest"),
+                (".pytest.ini", "pytest"),
+                ("tox.ini", "pytest"),
+                ("setup.cfg", "tool:pytest"),
+            ):
+                if (base / name).is_file():
+                    config = ConfigParser(interpolation=None)
+                    config.read_string((base / name).read_text(encoding="utf-8"))
+                    if config.has_section(section):
+                        configs.append(config[section])
+            if any(_pytest_collection_matches(config, relative, source) for config in configs):
+                return True
+        return not typing_input
+    except (OSError, UnicodeError, ValueError, TypeError, AttributeError, IniError):
+        return True  # Preserve existing runner evidence when a file or config cannot be read.
+
+
 def affected_test_commands(root: Path, test_files: list[str]) -> tuple[list[dict], list[str]]:
     """Return commands with their test files, plus paths with unknown runners."""
     cache = {}
@@ -445,6 +518,9 @@ def affected_test_commands(root: Path, test_files: list[str]) -> tuple[list[dict
         language = detect_language(path)
         if language in JS_FAMILY_LANGUAGES:
             language = "js"
+        if language == "python" and not pytest_file_eligible(root, path):
+            unknown.append(path)
+            continue
         for directory in file.parents:
             key = (directory, language)
             if key not in cache:

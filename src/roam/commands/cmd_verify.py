@@ -3654,7 +3654,7 @@ def _rank_affected_test_entries(entries) -> list[tuple[int, int, str]]:
     ranked: list[tuple[int, int, str]] = []
     for entry in entries:
         path = entry.get("file")
-        if not (path and path.endswith(".py")):
+        if not path:
             continue
         priority = {"DIRECT": 1, "CLI_INVOKE": 1, "COLOCATED": 2}.get(entry.get("kind"), 3)
         ranked.append((priority, int(entry.get("hops") or 9), path.replace("\\", "/")))
@@ -3662,7 +3662,13 @@ def _rank_affected_test_entries(entries) -> list[tuple[int, int, str]]:
 
 
 def _rank_changed_test_paths(changed_paths: list[str]) -> list[tuple[int, int, str]]:
-    return [(0, 0, path.replace("\\", "/")) for path in changed_paths if is_test_file(path) and path.endswith(".py")]
+    from roam.index.test_conventions import language_for_test
+
+    return [
+        (0, 0, path.replace("\\", "/"))
+        for path in changed_paths
+        if is_test_file(path) and language_for_test(path) != "unknown"
+    ]
 
 
 def _existing_ranked_paths(ranked: list[tuple[int, int, str]], root: Path) -> list[str]:
@@ -3678,7 +3684,7 @@ def _existing_ranked_paths(ranked: list[tuple[int, int, str]], root: Path) -> li
 def _gather_and_rank_tests(conn, sym_ids, src_paths, changed_paths, root):
     """Rank impacted test files by relevance and return ``(ordered, unavailable)``.
 
-    ``ordered`` is the de-duped, existence-checked list of impacted ``.py`` test
+    ``ordered`` is the de-duped, existence-checked list of impacted test
     files, most-relevant first (a changed test > DIRECT caller > colocated).
     ``unavailable`` is None on success, else the ready-to-return result dict
     describing why test discovery could not run.
@@ -3864,7 +3870,38 @@ def _check_tests(
             "no_impacted_tests": True,
             "execution_state": "complete",
         }
-    return _run_impacted_pytest(ordered, root, timeout)
+    from roam.output.test_commands import pytest_file_eligible
+
+    python_tests = []
+    unsupported = []
+    for path in ordered:
+        if path.endswith(".py") and pytest_file_eligible(root, path):
+            python_tests.append(path)
+        else:
+            unsupported.append(path)
+    if not unsupported:
+        return _run_impacted_pytest(python_tests, root, timeout)
+
+    reason = f"{len(unsupported)} of {len(ordered)} impacted test files have no confirmed pytest run"
+    result = (
+        _run_impacted_pytest(python_tests, root, timeout) if python_tests else _verify_check_incomplete("tests", reason)
+    )
+    if not python_tests or result["execution_state"] == "complete":
+        result["execution_state"] = "incomplete"
+    result.update(score=0, partial_success=True, tests_total_impacted=len(ordered), unsupported_test_files=unsupported)
+    result.setdefault("tests_targeted", 0)
+    result["violations"].append(
+        {
+            "category": "tests",
+            "severity": SEVERITY_FAIL,
+            "file": unsupported[0],
+            "line": None,
+            "message": reason,
+            "fix": "Run the listed files with the project's test runner or type checker and inspect the results",
+            "hard_block": True,
+        }
+    )
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -6531,6 +6568,7 @@ def _category_summary(categories: dict) -> dict:
             "capped",
             "test_environment",
             "test_execution",
+            "unsupported_test_files",
         ):
             if qualifier in cat_result:
                 entry[qualifier] = cat_result[qualifier]
