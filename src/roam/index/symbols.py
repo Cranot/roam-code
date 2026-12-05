@@ -140,6 +140,7 @@ def _normalize_reference(ref: dict) -> dict | None:
         "receiver_base_import_path",
         "binding_import_path",
         "binding_export",
+        "python_base_module",
     ):
         if key in ref:
             result[key] = ref[key]

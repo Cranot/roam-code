@@ -53,7 +53,9 @@ from roam.quality.health_score import (
 # locals from global callbacks and records actual callback alias assignments.
 # The graph changes on unchanged source; comparing v2 snapshots to v3 metrics
 # would misreport a definition change as a code-quality improvement/regression.
-SNAPSHOT_METRICS_VERSION = 3
+# Version 4: lexical Python method calls and local class inheritance add edges
+# on unchanged source. Existing snapshots retain their original definition.
+SNAPSHOT_METRICS_VERSION = 4
 
 # Rows written before the column existed carry NULL. Every consumer resolves
 # NULL to this value rather than guessing, so "no stamp" is a definite old

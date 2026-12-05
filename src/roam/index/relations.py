@@ -918,9 +918,11 @@ def resolve_references(
     visible_symbols = {}
     for name, candidates in symbols_by_name.items():
         for sym in candidates:
-            if sym.get("is_python_local"):
+            if sym.get("is_python_local") or (
+                sym.get("kind") == "method" and sym["file_path"].endswith((".py", ".pyi"))
+            ):
                 local_targets[sym["file_path"], sym.get("line_start"), name] = sym
-            else:
+            if not sym.get("is_python_local"):
                 visible_symbols.setdefault(name, []).append(sym)
     symbols_by_name = visible_symbols
 
@@ -950,6 +952,7 @@ def resolve_references(
     )
 
     from roam.languages.js_resolution import ModuleExports
+    from roam.languages.python_class_exports import PythonClassExports
 
     modules = ModuleExports(project_root, symbols_by_name, package_scopes=package_scopes)
     if module_imports_out is not None:
@@ -970,6 +973,7 @@ def resolve_references(
         import_map,
         local_targets,
         modules,
+        PythonClassExports(project_root, files_by_path, symbols_by_name, module_imports_out),
     )
 
     edges = _edges_for_references_preserving_context_precision(
@@ -1226,6 +1230,7 @@ def _standard_target_key(ref: dict, source_parent: str) -> _StandardTargetKey:
         ref.get("binding_import_path"),
         ref.get("binding_export"),
         ref.get("local_target_line"),
+        ref.get("python_base_module"),
     )
 
 
@@ -1423,6 +1428,7 @@ def _precompute_standard_targets_for_precise_reuse(
     import_map: dict[tuple[str, str], str],
     local_targets: dict[tuple[str, int, str], dict],
     modules,
+    python_classes,
 ) -> dict[_StandardTargetKey, dict | None]:
     """Resolve each distinct standard target once while preserving context precision.
 
@@ -1446,6 +1452,11 @@ def _precompute_standard_targets_for_precise_reuse(
         if std_key in hoisted_standard_targets:
             continue
         local_line = ref.get("local_target_line")
+        if "python_base_module" in ref:
+            hoisted_standard_targets[std_key] = python_classes.resolve(
+                source_file, ref["python_base_module"], target_name
+            )
+            continue
         if local_line is not None:
             hoisted_standard_targets[std_key] = local_targets.get((source_file, local_line, target_name))
             continue

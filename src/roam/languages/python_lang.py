@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from .base import LanguageExtractor
+from .python_receivers import PythonMethodTargets
 
 # Builtin type names that don't create real reference edges
 _BUILTIN_TYPES = frozenset(
@@ -45,7 +46,7 @@ _COMPREHENSION_NODES = frozenset(
 )
 
 
-def nested_function_definitions(body):
+def nested_function_definitions(body, *, include_classes=False):
     """Yield direct local definitions, crossing statement blocks but stopping at scope boundaries."""
     if body is None:
         return
@@ -55,7 +56,7 @@ def nested_function_definitions(body):
         definition = node.child_by_field_name("definition") if node.type == "decorated_definition" else node
         if definition is None:
             continue
-        if definition.type == "function_definition":
+        if definition.type == "function_definition" or (include_classes and definition.type == "class_definition"):
             yield definition, node
         elif definition.type in _DEFINITION_CONTAINERS:
             pending.extend(reversed(node.named_children))
@@ -64,7 +65,7 @@ def nested_function_definitions(body):
 class PythonExtractor(LanguageExtractor):
     """Full Python symbol and reference extractor."""
 
-    VERSION = "2.0.0"
+    VERSION = "3.0.0"
 
     @property
     def language_name(self) -> str:
@@ -77,6 +78,7 @@ class PythonExtractor(LanguageExtractor):
     def extract_symbols(self, tree, source: bytes, file_path: str) -> list[dict]:
         symbols = []
         self._pending_inherits = []
+        self.local_class_lines = set()
         dunder_all = self._find_dunder_all(tree.root_node, source)
         self._walk_node(tree.root_node, source, file_path, symbols, parent_name=None, dunder_all=dunder_all)
         return symbols
@@ -86,17 +88,24 @@ class PythonExtractor(LanguageExtractor):
         # Bindings are file-generation-local; reuse one body walk per scope.
         self._reference_bindings = {}
         self._local_functions = {}
+        self._method_targets = PythonMethodTargets(tree.root_node)
         self._walk_refs(tree.root_node, source, file_path, refs, scope_name=None)
         # Add inheritance references collected during symbol extraction
         for info in getattr(self, "_pending_inherits", []):
-            refs.append(
-                self._make_reference(
-                    target_name=info["base_name"],
-                    kind="inherits",
-                    line=info["line"],
-                    source_name=info["class_name"],
-                )
+            ref = self._make_reference(
+                target_name=info["base_name"],
+                kind="inherits",
+                line=info["line"],
+                source_name=info["class_name"],
             )
+            if (base := info.get("local_base")) is not None:
+                # Imported bases of local classes must not bind to a same-named decoy.
+                binding = self._method_targets.imported_class_base(base)
+                if binding is None:
+                    continue
+                ref["python_base_module"], ref["target_name"] = binding
+                refs.append({**ref, "kind": "type_ref"})
+            refs.append(ref)
         return refs
 
     def get_docstring(self, node, source: bytes) -> str | None:
@@ -216,14 +225,16 @@ class PythonExtractor(LanguageExtractor):
     def _walk_node(self, node, source, file_path, symbols, parent_name, dunder_all):
         for child in node.children:
             if child.type == "function_definition":
-                self._extract_function(child, source, symbols, parent_name, dunder_all)
+                self._extract_function(child, source, file_path, symbols, parent_name, dunder_all)
             elif child.type == "class_definition":
                 self._extract_class(child, source, file_path, symbols, parent_name, dunder_all)
             elif child.type == "decorated_definition":
                 # The actual definition is a child of the decorated_definition
                 for sub in child.children:
                     if sub.type == "function_definition":
-                        self._extract_function(sub, source, symbols, parent_name, dunder_all, decorator_node=child)
+                        self._extract_function(
+                            sub, source, file_path, symbols, parent_name, dunder_all, decorator_node=child
+                        )
                     elif sub.type == "class_definition":
                         self._extract_class(
                             sub,
@@ -265,7 +276,9 @@ class PythonExtractor(LanguageExtractor):
                         else:
                             self._extract_class_property(sub, source, symbols, parent_name)
 
-    def _extract_function(self, node, source, symbols, parent_name, dunder_all, decorator_node=None, *, local=False):
+    def _extract_function(
+        self, node, source, file_path, symbols, parent_name, dunder_all, decorator_node=None, *, local=False
+    ):
         name_node = node.child_by_field_name("name")
         if name_node is None:
             return
@@ -334,10 +347,12 @@ class PythonExtractor(LanguageExtractor):
                     self_name,
                 )
 
-        for definition, wrapper in nested_function_definitions(body):
-            self._extract_function(
+        for definition, wrapper in nested_function_definitions(body, include_classes=True):
+            extract = self._extract_class if definition.type == "class_definition" else self._extract_function
+            extract(
                 definition,
                 source,
+                file_path,
                 symbols,
                 qualified,
                 dunder_all,
@@ -345,11 +360,15 @@ class PythonExtractor(LanguageExtractor):
                 local=True,
             )
 
-    def _extract_class(self, node, source, file_path, symbols, parent_name, dunder_all, decorator_node=None):
+    def _extract_class(
+        self, node, source, file_path, symbols, parent_name, dunder_all, decorator_node=None, *, local=False
+    ):
         name_node = node.child_by_field_name("name")
         if name_node is None:
             return
         name = self.node_text(name_node, source)
+        if local:
+            self.local_class_lines.add(node.start_point.row + 1)
 
         # Build signature with bases
         bases = node.child_by_field_name("superclasses")
@@ -399,8 +418,8 @@ class PythonExtractor(LanguageExtractor):
                     break
 
         qualified = f"{parent_name}.{name}" if parent_name else name
-        vis = self._visibility(name)
-        is_exported = self._is_exported(name, dunder_all)
+        vis = "private" if local else self._visibility(name)
+        is_exported = not local and self._is_exported(name, dunder_all)
 
         outer = decorator_node or node
         symbols.append(
@@ -430,6 +449,7 @@ class PythonExtractor(LanguageExtractor):
                             {
                                 "class_name": qualified,
                                 "base_name": base_name,
+                                "local_base": child if local else None,
                                 "line": node.start_point[0] + 1,
                             }
                         )
@@ -442,6 +462,7 @@ class PythonExtractor(LanguageExtractor):
                             {
                                 "class_name": qualified,
                                 "base_name": short_name,
+                                "local_base": child if local else None,
                                 "line": node.start_point[0] + 1,
                             }
                         )
@@ -449,7 +470,9 @@ class PythonExtractor(LanguageExtractor):
         # Walk class body for methods and nested classes
         body = node.child_by_field_name("body")
         if body:
-            self._walk_node(body, source, file_path, symbols, parent_name=qualified, dunder_all=dunder_all)
+            self._walk_node(
+                body, source, file_path, symbols, parent_name=qualified, dunder_all=set() if local else dunder_all
+            )
 
     def _extract_assignment(self, node, source, symbols, dunder_all):
         left = node.child_by_field_name("left")
@@ -792,7 +815,8 @@ class PythonExtractor(LanguageExtractor):
                     # Generic base type args: class C(Generic[MyItem]) — walk subscript args
                     if child.type == "class_definition":
                         self._extract_class_base_type_args(child, source, refs, new_scope)
-                        self._extract_class_base_identifier_type_refs(child, source, refs, new_scope)
+                        if self._enclosing_function(child) is None:
+                            self._extract_class_base_identifier_type_refs(child, source, refs, new_scope)
                 if child.type == "function_definition" and self._enclosing_function(child) is not None:
                     body = child.child_by_field_name("body")
                     # Defaults run while the enclosing function defines this local.
@@ -1297,6 +1321,11 @@ class PythonExtractor(LanguageExtractor):
             target_line = self._local_function_line(func_node, source, name)
             if target_line is not None:
                 ref["local_target_line"] = target_line
+        elif func_node.type == "attribute":
+            target_line = self._method_targets.target(func_node)
+            if target_line is not None:
+                ref["target_name"] = self.node_text(func_node.child_by_field_name("attribute"), source)
+                ref["local_target_line"] = target_line
         refs.append(ref)
 
         # Recurse into call arguments for nested calls
@@ -1428,7 +1457,7 @@ class PythonExtractor(LanguageExtractor):
                 definitions = {}
                 body = scope.child_by_field_name("body")
                 if scope.type == "function_definition":
-                    for definition, wrapper in nested_function_definitions(body):
+                    for definition, wrapper in nested_function_definitions(body, include_classes=True):
                         name_node = definition.child_by_field_name("name")
                         if name_node is not None:
                             definitions.setdefault(self.node_text(name_node, source), []).append((definition, wrapper))

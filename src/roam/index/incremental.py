@@ -75,6 +75,26 @@ def js_extractor_versions_need_refresh(manifest: dict | None) -> bool:
     )
 
 
+def python_extractor_refresh_paths(conn, manifest: dict | None) -> set[str]:
+    """Keep current Python rows in a legacy index with no component manifest."""
+    from roam.languages.python_lang import PythonExtractor
+
+    versions = ((manifest or {}).get("component_versions") or {}).get("extractors")
+    version = versions.get("python") if isinstance(versions, dict) else None
+    if version == PythonExtractor.VERSION:
+        return set()
+    if version is not None:
+        return {row[0] for row in conn.execute("SELECT path FROM files WHERE language='python'")}
+    return {
+        row[0]
+        for row in conn.execute(
+            "SELECT f.path FROM files f LEFT JOIN symbols s ON s.file_id=f.id WHERE f.language='python' "
+            "GROUP BY f.id HAVING COUNT(s.id)=0 OR MAX(s.extractor_version IS NOT ?)",
+            (PythonExtractor.VERSION,),
+        )
+    }
+
+
 def get_index_changed_files(
     conn,
     file_paths: list[str],
@@ -110,11 +130,12 @@ def get_index_changed_files(
     # A package upgrade can change call extraction while source bytes stay identical.
     # Vue and Svelte script blocks can use either extractor, so refresh the family together.
     family_paths = {row["path"] for row in rows if row["language"] in JS_FAMILY_LANGUAGES}
+    has_python = any(row["language"] == "python" for row in rows)
+    previous = latest_manifest(conn) if family_paths or has_python else None
     refresh_paths = set()
     if family_paths:
         from roam.db.freshness import _manifest_notes
 
-        previous = latest_manifest(conn)
         old_scopes = _manifest_notes((previous or {}).get("notes")).get("js_package_scopes")
         if js_extractor_versions_need_refresh(previous) or not isinstance(old_scopes, dict):
             refresh_paths = family_paths
@@ -128,6 +149,8 @@ def get_index_changed_files(
             }
             if changed_dirs:
                 refresh_paths = {path for path in family_paths if PurePosixPath(path).parent.as_posix() in changed_dirs}
+    if has_python:
+        refresh_paths.update(python_extractor_refresh_paths(conn, previous))
 
     modified = []
     content_paths = _git_content_paths(conn, root, git_snapshot) if git_snapshot is not None and stored else set()

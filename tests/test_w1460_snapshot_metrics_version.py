@@ -66,6 +66,12 @@ from roam.commands.metrics_history import (
     snapshot_metrics_version,
 )
 
+
+def test_snapshot_before_python_method_and_inheritance_edges_is_incomparable():
+    assert not is_current_metrics_version({"metrics_version": 3})
+    assert is_current_metrics_version({"metrics_version": SNAPSHOT_METRICS_VERSION})
+
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------

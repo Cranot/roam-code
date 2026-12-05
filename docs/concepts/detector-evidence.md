@@ -151,13 +151,20 @@ scans are cached only during that file's extraction.
 This is a narrow bare-value reference guard, not complete Python name resolution
 or alias/dataflow analysis. Loop targets, context-manager and exception bindings,
 comprehensions, assignment expressions, imports, and dynamic dispatch have
-additional scope rules outside this guard. Direct-call resolution is unchanged.
+additional scope rules outside this guard.
 Static impacted-test selection still needs corroboration from real tests.
-Rebuild an existing index with `roam index --force` to refresh previously saved
-reference edges after an extractor change.
-This changes graph-derived metrics even on unchanged source. Snapshot metrics
-definition 3 distinguishes these results from definition 2; baseline consumers
-must report the version mismatch, not interpret it as an improvement or regression.
+For method calls, Roam can identify the lexical target of `self.method()`
+in an ordinary instance method or a closure that captures that receiver.
+It can follow zero-argument `super()` through a single, directly named
+base class in the same file. A runtime subclass may override a method.
+Decorators, multiple inheritance and receivers without an established type
+can leave a call unresolved.
+
+Affected tests can reach a base class through a function-local subclass,
+including through an unambiguous explicit package re-export. Run `roam index`
+after upgrading to refresh Python files with the earlier extractor.
+Snapshot metrics definition 4 covers the changed graph. Historical snapshots
+keep their definition, so cross-version deltas are withheld.
 
 ## TypeScript and browser projects
 
@@ -276,6 +283,13 @@ package-manager resolution proof. `orphan-imports` treats bare package
 specifiers as external. These commands answer different questions; identical
 finding totals are not an invariant. A genuinely absent relative module must
 still be reported after extension substitution.
+
+For TypeScript path aliases, `verify-imports` checks the importing file against
+local project scopes and follows supported project references and relative
+config inheritance. An alias must lead to a file under the repository.
+Conflicting project mappings stay unresolved. For a project that declares Vite,
+explicit `?raw` and `?url` imports require the named file on disk. A project's
+bundler can supply additional aliases outside the TypeScript configuration.
 
 Database classifications require database-specific evidence for ambiguous
 JavaScript methods. A sprite's `destroy()`, canvas `save()`, application `run()`,

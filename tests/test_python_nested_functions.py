@@ -99,8 +99,13 @@ def test_callers_use_the_innermost_named_function(cli_runner, nested_project):
         "Worker.method.registered",
         "Worker.method.unused",
         "other.callback",
-        "class_factory",
+        "run",
     }
+    assert _rows(
+        nested_project,
+        "SELECT s.qualified_name FROM edges e JOIN symbols s ON s.id=e.source_id "
+        "JOIN symbols t ON t.id=e.target_id WHERE t.qualified_name='Target' AND s.name='run' AND e.kind='call'",
+    ) == [("class_factory.Local.run",)]
 
 
 def test_local_consumers_keep_nested_functions_referenced(cli_runner, nested_project):
@@ -169,7 +174,12 @@ def test_nested_functions_are_resolvable_and_have_skeleton_depth(cli_runner, nes
     assert symbols["Worker.method.decorated"]["depth"] == 2
     assert symbols["outer"]["line_end"] == SOURCE.splitlines().index("        return middle") + 1
     assert skeleton["line_count"] == len(SOURCE.splitlines())
-    assert "Local" not in symbols
+    assert symbols["Local"]["depth"] == 1
+    assert _rows(
+        nested_project,
+        "SELECT s.qualified_name, p.qualified_name, s.is_exported FROM symbols s "
+        "JOIN symbols p ON p.id=s.parent_id WHERE s.name='Local'",
+    ) == [("class_factory.Local", "class_factory", 0)]
 
 
 def test_incremental_index_adds_and_removes_nested_functions(cli_runner, nested_project):

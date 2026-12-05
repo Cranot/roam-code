@@ -1237,7 +1237,11 @@ def _store_symbols(conn, file_id, rel_path, symbols, all_symbol_rows, extractor_
     is_python = rel_path.endswith((".py", ".pyi"))
     for sym, sym_id in zip(symbols, symbol_ids):
         parent_name = sym.get("parent_name")
-        parent_id = (preceding_owners if js_owners else parent_ids_by_name).get(parent_name) if parent_name else None
+        parent_id = (
+            (preceding_owners if js_owners or is_python else parent_ids_by_name).get(parent_name)
+            if parent_name
+            else None
+        )
         if (
             parent_name in hoisted_functions
             and sym["kind"] == "function"
@@ -1979,7 +1983,11 @@ class Indexer:
             try:
                 generic = GenericExtractor(language=language)
                 generic_refs = generic.extract_references(tree, parsed_source, rel_path)
+                local_classes = getattr(extractor, "local_class_lines", ())
                 for ref in generic_refs:
+                    # The Python extractor has already resolved or rejected this lexical base.
+                    if ref.get("kind") == "inherits" and ref.get("line") in local_classes:
+                        continue
                     if ref.get("kind") in ("inherits", "implements", "uses_trait"):
                         ref["source_file"] = rel_path
                         all_references.append(ref)
@@ -2330,6 +2338,17 @@ class Indexer:
         symbols_by_name: dict[str, list[dict]] = {}
         modules = {}
         for sym in all_symbol_rows.values():
+            if sym.get("parent_id") and sym["file_path"].endswith((".py", ".pyi")):
+                # Declarations under a function, including members of its local classes,
+                # cannot be the target of an unrelated file's bare-name fallback.
+                owner = all_symbol_rows.get(sym["parent_id"])
+                visited = set()
+                while owner is not None and owner["id"] not in visited:
+                    visited.add(owner["id"])
+                    if owner["kind"] in {"function", "method", "property", "validator"}:
+                        sym["is_python_local"] = True
+                        break
+                    owner = all_symbol_rows.get(owner.get("parent_id"))
             if sym["kind"] == "module" and sym["name"] == "<module>":
                 modules[sym["file_path"]] = sym
             else:
@@ -3119,6 +3138,20 @@ class Indexer:
                 # the third-party callers must be re-extracted to point at the new
                 # symbol id. Gating on `modified` truthiness skipped that path.
                 affected_file_ids = self._find_affected_neighbor_files(conn, changed_file_ids)
+
+            if not force and any(path.endswith(".py") for path in added + removed):
+                # New or removed modules can change a previously missing or ambiguous
+                # re-export. Such lookups have no complete prior dependency edge.
+                affected_file_ids.update(
+                    row[0]
+                    for row in conn.execute(
+                        "SELECT DISTINCT s.file_id FROM symbols s JOIN symbols p ON s.parent_id=p.id "
+                        "JOIN files f ON f.id=s.file_id WHERE f.language='python' "
+                        "AND s.kind IN ('class','protocol','typeddict','namedtuple','dataclass') "
+                        "AND p.kind IN ('function','method','property','validator') AND s.signature LIKE '%(%'"
+                    )
+                )
+                affected_file_ids.difference_update(changed_file_ids)
 
             _delete_changed_files(conn, changed_paths)
 
