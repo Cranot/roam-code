@@ -54,27 +54,36 @@ from roam.output.metric_definitions import CALLER_METRIC_RAW
 from roam.output.source_context import read_source_line as _read_call_line
 
 
-def _test_text_consumers(conn, name: str, existing_files: set[str]) -> list[dict]:
+def _test_text_consumers(conn, name: str, existing_files: set[str], target_ids: list[int]) -> list[dict]:
     """Find test-file mentions when no symbol edge could be created.
 
     JS/Vitest tests often contain only top-level imports and test callbacks,
     leaving the resolver without a concrete source symbol for an edge. This
-    fallback is deliberately scoped to test files and exact identifier matches.
+    fallback looks for an identifier in code in tests with a file edge to
+    a defining module. Literals and comments do not count as uses.
     """
     import re
 
+    from roam.catalog.js_idioms import _strip_js_strings_and_comments
+
     project_root = find_project_root()
     pattern = re.compile(rf"\b{re.escape(name)}\b")
+    importers = batched_in(
+        conn,
+        "SELECT DISTINCT source.path FROM symbols s "
+        "JOIN file_edges fe ON fe.target_file_id = s.file_id "
+        "JOIN files source ON source.id = fe.source_file_id WHERE s.id IN ({ph})",
+        target_ids,
+    )
     consumers: list[dict] = []
-    for f in conn.execute("SELECT path FROM files").fetchall():
-        path = f["path"]
+    for path in sorted({row["path"] for row in importers}):
         if path in existing_files or not is_test_file(path):
             continue
         try:
             source = (project_root / path).read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
-        match = pattern.search(source)
+        match = pattern.search(_strip_js_strings_and_comments(source))
         if not match:
             continue
         line = source.count("\n", 0, match.start()) + 1
@@ -371,6 +380,7 @@ def uses(ctx, name, full):
                     conn,
                     name,
                     {r["path"] for r in rows if is_test_file(r["path"])},
+                    target_ids,
                     default=[],
                 )
                 or []

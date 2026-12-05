@@ -38,6 +38,9 @@ class JavaScriptExtractor(LanguageExtractor):
         self._binding_cache = {}
         self._member_imports = {}
         self._dynamic_parameter_imports = {}
+        from roam.index.test_conventions import is_test_file
+
+        self._is_test_source = is_test_file(file_path)
         self._require_bindings = self._destructured_requires(tree.root_node, source)
         for statement in tree.root_node.named_children:
             if statement.type != "import_statement":
@@ -472,7 +475,8 @@ class JavaScriptExtractor(LanguageExtractor):
             kind = declaration.parent.child_by_field_name("kind")
             pattern = declaration.child_by_field_name("name")
             if kind is not None and kind.type == "const" and pattern is not None and pattern.type == "identifier":
-                return self._awaited_import_path(declaration.child_by_field_name("value"), source)
+                value = declaration.child_by_field_name("value")
+                return self._awaited_import_path(value, source) or self._static_require_path(value, source)
             return None
         paths = self._dynamic_parameter_imports
         if declaration.id not in paths:
@@ -1282,7 +1286,7 @@ class JavaScriptExtractor(LanguageExtractor):
                 name
                 and name.type == "identifier"
                 and value
-                and (value.type in self._FUNCTION_NODES or value.type in ("class", "object"))
+                and (value.type in self._FUNCTION_NODES or value.type in ("class", "object", "new_expression"))
             ):
                 text = self.node_text(name, source)
                 return f"{scope_name}.{text}" if scope_name else text
@@ -1388,6 +1392,9 @@ class JavaScriptExtractor(LanguageExtractor):
                 if frags:
                     from_path = self.node_text(frags[0], source)
                 break
+
+        if from_path:
+            self._record_module_dependency(export_stmt, from_path, refs)
 
         # Named export clause: export { X } or export { X } from '...'
         for ch in export_stmt.children:
@@ -1567,6 +1574,12 @@ class JavaScriptExtractor(LanguageExtractor):
         """Extract ESM import statements."""
         source_node = node.child_by_field_name("source")
         if source_node is None:
+            # TypeScript import-equals uses a clause instead of an ESM source field.
+            clause = next((child for child in node.named_children if child.type == "import_require_clause"), None)
+            if clause is not None:
+                source_node = next((child for child in clause.named_children if child.type == "string"), None)
+                if source_node is not None:
+                    self._record_module_dependency(node, self.node_text(source_node, source)[1:-1], refs)
             return
         path = self.node_text(source_node, source).strip("'\"")
 
@@ -1585,6 +1598,7 @@ class JavaScriptExtractor(LanguageExtractor):
             )
             return
 
+        self._record_module_dependency(node, path, refs)
         names = self._collect_import_names(node, source)
         if names:
             for name in names:
@@ -1608,6 +1622,21 @@ class JavaScriptExtractor(LanguageExtractor):
                 )
             )
 
+    def _record_module_dependency(self, node, path, refs):
+        # A module can have no target symbol (for example a barrel or a side-effect import).
+        refs.append(
+            self._make_reference(target_name=path, kind="module_import", line=node.start_point[0] + 1, import_path=path)
+        )
+
+    def _is_unbound_test_block(self, node, name, source):
+        if not self._is_test_source or name not in {"describe", "it", "test", "suite", "context", "specify"}:
+            return False
+        if name in self._member_imports or self._lexical_binding(node, name, source) is not None:
+            return False
+        args = node.child_by_field_name("arguments")
+        values = [child for child in args.named_children if child.type != "comment"] if args else []
+        return len(values) >= 2 and values[0].type == "string" and values[1].type in self._FUNCTION_NODES
+
     def _extract_call(self, node, source, refs, scope_name):
         func_node = node.child_by_field_name("function")
         if func_node is None:
@@ -1616,6 +1645,8 @@ class JavaScriptExtractor(LanguageExtractor):
         evidence = {}
         # Handle method calls: obj.method() -> extract "method"
         if func_node.type == "member_expression":
+            # A receiver expression can contain calls of its own: expect(fn()).toBe(...).
+            self._walk_refs(func_node, source, refs, scope_name)
             evidence = self._member_evidence(func_node, source)
             prop = func_node.child_by_field_name("property")
             if prop:
@@ -1625,13 +1656,22 @@ class JavaScriptExtractor(LanguageExtractor):
         else:
             name = self.node_text(func_node, source)
 
-        # Special handling for require() - use module name as target
-        if name == "require" and self._record_static_require_import_for_dependency_precision(
-            node, source, refs, scope_name
-        ):
+        if func_node.type == "import":
+            path = self._dynamic_import_path(node, source)
+            if path:
+                self._record_module_dependency(node, path, refs)
             return
 
-        if func_node.type == "identifier" and self._is_local_value(node, name, source):
+        # A static CommonJS load carries both module and legacy symbol evidence.
+        path = self._static_require_path(node, source) if name == "require" else None
+        if path:
+            self._record_module_dependency(node, path, refs)
+            self._record_static_require_import_for_dependency_precision(node, path, refs, scope_name)
+            return
+
+        if func_node.type == "identifier" and (
+            self._is_local_value(node, name, source) or self._is_unbound_test_block(node, name, source)
+        ):
             args = node.child_by_field_name("arguments")
             if args is not None:
                 self._walk_refs(args, source, refs, scope_name)
@@ -1645,7 +1685,7 @@ class JavaScriptExtractor(LanguageExtractor):
         )
         if not evidence and name in self._member_imports and self._lexical_binding(node, name, source) is None:
             path, exported = self._member_imports[name]
-            if exported in {"default", "export="}:
+            if exported != "*":
                 evidence = {"binding_import_path": path, "binding_export": exported}
         elif not evidence and func_node.type == "identifier" and name in getattr(self, "_require_bindings", {}):
             path, exported, declarator_id = self._require_bindings[name]
@@ -1660,33 +1700,35 @@ class JavaScriptExtractor(LanguageExtractor):
         if args:
             self._walk_refs(args, source, refs, scope_name)
 
-    def _record_static_require_import_for_dependency_precision(self, node, source, refs, scope_name):
-        """Return True when require("path") is emitted as a dependency edge."""
-        args = node.child_by_field_name("arguments")
-        if args is None:
-            return False
-        for arg_child in args.children:
-            if arg_child.type != "string":
-                continue
-            path = self.node_text(arg_child, source).strip("'\"")
-            # Use last path segment as target name
-            target = path.rsplit("/", 1)[-1] if "/" in path else path
-            # Strip .js/.json extension
-            for ext in (".js", ".json", ".mjs", ".cjs"):
-                if target.endswith(ext):
-                    target = target[: -len(ext)]
-                    break
-            refs.append(
-                self._make_reference(
-                    target_name=target,
-                    kind="import",
-                    line=node.start_point[0] + 1,
-                    source_name=scope_name,
-                    import_path=path,
-                )
+    def _static_require_path(self, expression, source):
+        call = self._unparenthesized(expression)
+        if call is None or call.type != "call_expression":
+            return None
+        callee = call.child_by_field_name("function")
+        if callee is None or callee.type != "identifier" or self.node_text(callee, source) != "require":
+            return None
+        if "require" in self._member_imports or self._lexical_binding(callee, "require", source) is not None:
+            return None
+        args = call.child_by_field_name("arguments")
+        values = [child for child in args.named_children if child.type != "comment"] if args else []
+        return self.node_text(values[0], source)[1:-1] if len(values) == 1 and values[0].type == "string" else None
+
+    def _record_static_require_import_for_dependency_precision(self, node, path, refs, scope_name):
+        """Carry the legacy CommonJS symbol reference alongside the module dependency."""
+        target = path.rsplit("/", 1)[-1]
+        for ext in (".js", ".json", ".mjs", ".cjs"):
+            if target.endswith(ext):
+                target = target[: -len(ext)]
+                break
+        refs.append(
+            self._make_reference(
+                target_name=target,
+                kind="import",
+                line=node.start_point[0] + 1,
+                source_name=scope_name,
+                import_path=path,
             )
-            return True
-        return False
+        )
 
     def _extract_new(self, node, source, refs, scope_name):
         """Extract new expressions: new Foo(), new module.Foo()."""

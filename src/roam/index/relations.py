@@ -511,7 +511,7 @@ def _call_source(source_name, source_file, line, file_symbols, symbols_by_qualif
             sym
             for sym in candidates
             if sym.get("file_path") == source_file
-            and callable_scope(sym)
+            and (callable_scope(sym) or (js and sym.get("kind") in {"variable", "constant"}))
             and (contains(sym) or line is None or sym.get("line_end") is None)
         )
 
@@ -774,6 +774,9 @@ def _edge_record_preserving_import_verification_metadata(
         "line": ref.get("line"),
         "source_file_id": files_by_path.get(source_file),
     }
+    module = ref.get("binding_import_path") or ref.get("receiver_import_path") or ref.get("import_path")
+    if module and source_file.lower().endswith(_JS_SOURCE_SUFFIXES):
+        edge_record["_module_specifier"] = module
     if kind == "import":
         # Stash the pre-resolution target name and source path on the
         # edge so the W167 verification pass can text-check them
@@ -877,6 +880,7 @@ def resolve_references(
     drop_stats: dict[str, int] | None = None,
     *,
     module_source: Callable[[str], dict | None] | None = None,
+    module_imports_out: dict[tuple[str, str], str] | None = None,
 ) -> list[dict]:
     """Resolve references to concrete symbol edges.
 
@@ -896,10 +900,15 @@ def resolve_references(
             indexing-time diagnostics; pass ``None`` to discard them.
         module_source: Supply a persistent file symbol for calls at module scope
             when the language extractor does not provide one.
+        module_imports_out: Collect statically resolved JS/TS module dependencies for file aggregation.
 
     Returns:
         List of edge dicts with source_id, target_id, kind, line, source_file_id.
     """
+    module_refs = [ref for ref in references if ref.get("kind") == "module_import"]
+    if module_refs:
+        references = [ref for ref in references if ref.get("kind") != "module_import"]
+
     # Python closures participate in caller attribution, but they may only
     # be targets when the extractor found their lexical declaration.
     _file_symbols = _build_file_symbols_for_scope_fallback(symbols_by_name)
@@ -939,6 +948,18 @@ def resolve_references(
         sf_file_priority,
     )
 
+    from roam.languages.js_resolution import ModuleExports
+
+    modules = ModuleExports(project_root, symbols_by_name)
+    if module_imports_out is not None:
+        for ref in module_refs:
+            source_file, module = ref["source_file"], ref["import_path"]
+            key = (source_file, module)
+            if key not in module_imports_out:
+                target = modules.module_path(source_file, module)
+                if target in files_by_path:
+                    module_imports_out[key] = target
+
     hoisted_standard_targets = _precompute_standard_targets_for_precise_reuse(
         references,
         hoisted_source_contexts,
@@ -947,7 +968,7 @@ def resolve_references(
         symbols_by_name_lower,
         import_map,
         local_targets,
-        project_root,
+        modules,
     )
 
     edges = _edges_for_references_preserving_context_precision(
@@ -967,6 +988,9 @@ def resolve_references(
     imported_names_by_file = _precompute_imported_names_for_precise_reuse(edges, project_root)
     counter: dict[str, int] = drop_stats if drop_stats is not None else {}
     edges = _verify_import_edges(edges, imported_names_by_file, counter)
+    if module_imports_out is None:
+        for edge in edges:
+            edge.pop("_module_specifier", None)
 
     return edges
 
@@ -1377,7 +1401,7 @@ def _precompute_standard_targets_for_precise_reuse(
     symbols_by_name_lower: dict[str, list[dict]],
     import_map: dict[tuple[str, str], str],
     local_targets: dict[tuple[str, int, str], dict],
-    project_root=None,
+    modules,
 ) -> dict[_StandardTargetKey, dict | None]:
     """Resolve each distinct standard target once while preserving context precision.
 
@@ -1385,9 +1409,6 @@ def _precompute_standard_targets_for_precise_reuse(
     with the same target name and source context reuse one
     ``_resolve_standard`` call instead of resolving per iteration.
     """
-    from roam.languages.js_resolution import ModuleExports
-
-    modules = ModuleExports(project_root, symbols_by_name)
     hoisted_standard_targets: dict[_StandardTargetKey, dict | None] = {}
     for ref in references:
         target_name = ref.get("target_name", "")
@@ -1710,17 +1731,22 @@ def _closest_symbol(
 def build_file_edges(
     symbol_edges: list[dict],
     symbols: dict[int, dict],
+    module_imports: dict[tuple[str, str], str] | None = None,
+    file_ids_by_path: dict[str, int] | None = None,
 ) -> list[dict]:
-    """Aggregate symbol-level edges into file-level edges.
+    """Aggregate symbol edges and concrete module dependencies into file-level edges.
 
     Args:
         symbol_edges: List of edge dicts with source_id, target_id.
         symbols: Mapping from symbol_id -> symbol dict (with 'file_id').
+        module_imports: Literal JS/TS imports, keyed by source file and written specifier.
+        file_ids_by_path: Indexed paths, for module dependencies that have no symbol edges.
 
     Returns:
         List of file edge dicts with source_file_id, target_file_id, kind, symbol_count.
     """
     file_edge_counts: dict[tuple[int, int], int] = {}
+    module_imports = module_imports or {}
 
     for edge in symbol_edges:
         src_sym = symbols.get(edge["source_id"])
@@ -1733,8 +1759,20 @@ def build_file_edges(
         if src_fid == tgt_fid:
             continue
 
+        module = edge.get("_module_specifier")
+        written_target = module_imports.get((src_sym.get("file_path"), module)) if module else None
+        if written_target is not None and written_target != tgt_sym.get("file_path"):
+            # A symbol can come through a barrel. The file imports that barrel,
+            # while the symbol edge still points to the underlying definition.
+            continue
         key = (src_fid, tgt_fid)
         file_edge_counts[key] = file_edge_counts.get(key, 0) + 1
+
+    if file_ids_by_path is not None:
+        for (source_file, _module), target_file in module_imports.items():
+            src_fid, tgt_fid = file_ids_by_path[source_file], file_ids_by_path[target_file]
+            if src_fid != tgt_fid:
+                file_edge_counts.setdefault((src_fid, tgt_fid), 0)
 
     return [
         {

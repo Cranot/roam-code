@@ -2219,6 +2219,13 @@ class Indexer:
             ).fetchall()
             affected = {r[0] for r in rows}
 
+        # Side-effect imports and symbol-free barrels have file edges only.
+        module_importers = batched_in(
+            conn,
+            "SELECT DISTINCT source_file_id FROM file_edges WHERE target_file_id IN ({ph}) AND symbol_count = 0",
+            changed_file_ids,
+        )
+        affected.update(row[0] for row in module_importers)
         return affected - changed_set
 
     def _re_extract_affected(self, conn, affected_file_ids, get_extractor, all_references, verbose):
@@ -2353,8 +2360,14 @@ class Indexer:
                 all_symbol_rows[symbol["id"]] = symbol
             return modules[path]
 
+        module_imports: dict[tuple[str, str], str] = {}
         symbol_edges = resolve_references(
-            all_references, symbols_by_name, file_id_by_path, project_root=self.root, module_source=module_source
+            all_references,
+            symbols_by_name,
+            file_id_by_path,
+            project_root=self.root,
+            module_source=module_source,
+            module_imports_out=module_imports,
         )
         conn.executemany(
             "INSERT INTO edges (source_id, target_id, kind, line, source_file_id) VALUES (?, ?, ?, ?, ?)",
@@ -2363,7 +2376,7 @@ class Indexer:
         self._log(f"  {_format_count(len(symbol_edges))} symbol edges")
 
         self._log("Building file-level edges...")
-        file_edges = build_file_edges(symbol_edges, all_symbol_rows)
+        file_edges = build_file_edges(symbol_edges, all_symbol_rows, module_imports, file_id_by_path)
         conn.executemany(
             "INSERT INTO file_edges (source_file_id, target_file_id, kind, symbol_count) VALUES (?, ?, ?, ?)",
             [(fe["source_file_id"], fe["target_file_id"], fe["kind"], fe["symbol_count"]) for fe in file_edges],

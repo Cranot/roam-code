@@ -201,7 +201,15 @@ the owner name.
 Dynamic imports with a string literal specifier use the same module exports as
 a static namespace import. This covers member calls on an awaited import, a
 direct `const` binding to it, and the first parameter of an inline `.then`
-fulfillment callback when that parameter has no writes.
+fulfillment callback when that parameter has no writes. Unshadowed named
+imports, including aliases, resolve bare calls through the named export.
+An immutable namespace binding to a literal CommonJS `require` can resolve
+members of an explicit `module.exports` object.
+
+The file dependency graph records written, resolved module paths, including
+side-effect imports and re-exports through barrels with no symbols of their
+own. A symbol edge through a barrel can point to the underlying definition
+while the direct file import points to the barrel.
 
 Unknown receivers produce no edge. Coverage still omits factory returns,
 arbitrary aliases, inherited-member lookup, destructured option callbacks,
@@ -231,7 +239,7 @@ An external bare import can still match an unrelated same-language interface
 property. The owner rules do not establish complete module/type inference.
 
 - JSX and decorators can bypass lexical and receiver evidence, so a local `Card` used in `<Card />`, a local `@decor`, and an unimported `<Layout.Header />` can bind to unrelated indexed declarations.
-- Bare-call fallback can choose one of two equally plausible `helper()` targets, bind imported `format()` to a same-directory decoy, or bind `go()` to an unrelated `go` when the import is `run as go`.
+- Bare-call fallback without an evidenced import can choose one of two equally plausible `helper()` targets.
 - Unqualified `run()` and `make()` can falsely target the instance method `Svc.run` and the static method `Svc.make`, respectively.
 - For a class `Foo`, the index treats `Foo.bar = function () {}` as an instance member and links `foo.bar()` to it after `const foo = new Foo()`.
 
