@@ -7,14 +7,13 @@ hand to a buyer.
 
 Three tiers, all share the same engine:
 
-* ``--tier sample`` — DIY 5-PR sample. Free, self-serve, no founder
-  involvement. Watermarked so it's clear what the buyer is looking at.
-* ``--tier team`` — Team report. 30 commits.
-* ``--tier deep`` — Deep report. 90 commits.
+* ``--tier sample`` — free self-serve sample, default range ``HEAD~5..HEAD``.
+* ``--tier team`` — Team report, default range ``HEAD~30..HEAD``.
+* ``--tier deep`` — Deep report, default range ``HEAD~90..HEAD``.
 
-Pricing for the paid tiers lives at https://roam-code.com/#audit. The
-command does the *analysis*; the *purchase* and *founder review window*
-happen out-of-band (Stripe + a 30 / 90-minute call).
+The report counts commits reachable in the chosen Git range, including
+side-branch commits from merges. Current service availability and terms
+are listed at https://roam-code.com/audit.
 
 Usage:
 
@@ -73,34 +72,22 @@ _T = TypeVar("_T")
 _TIERS: dict[str, dict] = {
     "sample": {
         "default_count": 5,
-        "label": "DIY 5-PR sample",
-        "purpose_line": (
-            "Five-PR self-serve sample. Designed so a prospective buyer "
-            "can run it locally and see the kind of report a paid PR "
-            "Replay engagement produces, just on a tighter window."
-        ),
+        "label": "DIY sample",
+        "purpose_line": "This self-serve report applies the current detectors to your selected Git range.",
         "watermark": True,
         "max_per_pr_findings_listed": 3,
     },
     "team": {
         "default_count": 30,
-        "label": "Team — 30 PRs",
-        "purpose_line": (
-            "Thirty most-recent merged PRs on the target branch, scored "
-            "against the current Roam detector set. Includes founder "
-            "review of the top findings on a 30-minute call."
-        ),
+        "label": "Team",
+        "purpose_line": "The Team report groups findings by detector and identifies commits for review.",
         "watermark": False,
         "max_per_pr_findings_listed": 5,
     },
     "deep": {
         "default_count": 90,
-        "label": "Deep — 90 PRs",
-        "purpose_line": (
-            "Ninety merged PRs covering the full quarter, scored against "
-            "the current Roam detector set, with a per-detector breakdown "
-            "and a 90-minute founder walk-through of recommended CI gates."
-        ),
+        "label": "Deep",
+        "purpose_line": "The Deep report also groups individual commits under each detector with findings.",
         "watermark": False,
         "max_per_pr_findings_listed": 10,
     },
@@ -497,7 +484,7 @@ def _build_review_suggestions(
         "suggested_ci_gates": _review_ci_gates(recurring),
         "what_review_would_have_blocked": _blocked_review_commits(commits),
         "upgrade_pitch": (
-            "Roam Review enforces these gates on every PR automatically. See https://roam-code.com/compare."
+            "See https://roam-code.com/pricing for the planned Roam Review service and current availability."
         ),
     }
     # Only include the YAML preview when we actually matched a template —
@@ -2662,7 +2649,7 @@ def _append_recurring_risk_classes(out: list[str], recurring: list[dict]) -> Non
     if not recurring:
         out.append("_None recurred across this window._")
     else:
-        out.append("| Class | Total findings | PRs with this finding |")
+        out.append("| Class | Total findings | Commits with this finding |")
         out.append("|---|---:|---:|")
         for row in recurring[:5]:
             safe_class = _escape_cell_code(row["class"])
@@ -3239,10 +3226,8 @@ def _append_report_header(
     out.append("")
     if tier_meta["watermark"]:
         out.append(
-            "> **Sample report.** Five PRs only, no founder review. "
-            "For a Team report (30 PRs + 30-minute walk-through) or "
-            "Deep report (90 PRs + 90-minute walk-through), see "
-            "https://roam-code.com/#audit."
+            "> **Sample report.** Generated locally by the free CLI. "
+            "See <https://roam-code.com/audit> for the scope of the service and its current availability."
         )
         out.append("")
     out.append(tier_meta["purpose_line"])
@@ -3266,18 +3251,17 @@ def _append_executive_summary(out: list[str], *, summary: dict, commits: list[di
     total_medium = summary.get("total_medium", 0)
     if commits_with == 0:
         out.append(
-            f"**Verdict:** Clean window. None of the {commits_scanned} PRs replayed would "
-            f"have been flagged by the current detector set."
+            f"**Verdict:** Clean window. The current detector set returned no findings across {commits_scanned} commits."
         )
     else:
         block_word = "block-eligible" if total_high > 0 else "review-eligible"
         out.append(
-            f"**Verdict:** {commits_with} of {commits_scanned} PRs ({commits_with * 100 // max(commits_scanned, 1)}%) "
-            f"would have surfaced findings — {total_high} {block_word} (high), {total_medium} review-required (medium)."
+            f"**Verdict:** {commits_with} of {commits_scanned} commits ({commits_with * 100 // max(commits_scanned, 1)}%) "
+            f"had findings, including {total_high} {block_word} (high) and {total_medium} review-required (medium)."
         )
     out.append("")
-    out.append(f"- PRs replayed: **{commits_scanned}**")
-    out.append(f"- PRs Roam would have flagged pre-merge: **{commits_with}**")
+    out.append(f"- Commits replayed: **{commits_scanned}**")
+    out.append(f"- Commits with findings: **{commits_with}**")
     out.append(f"- High-severity findings (would block CI): **{total_high}**")
     out.append(f"- Medium-severity findings (would gate review): **{total_medium}**")
     out.append("")
@@ -3288,7 +3272,7 @@ def _append_evidence_coverage(out: list[str]) -> None:
     out.append("## Evidence coverage")
     out.append("")
     out.append(
-        "PR Replay is a merged-history replay, not a continuous approval system. "
+        "PR Replay analyzes commits in the selected Git history. "
         "The companion evidence bundle answers all eight evidence questions "
         "fully or partially when `--evidence-bundle` is used; the buyer-facing "
         "coverage floor is:"
@@ -3314,7 +3298,7 @@ def _append_detector_breakdown(out: list[str], *, by_detector: list[dict], commi
         out.append("_No detector hits across this window._")
         out.append("")
         return
-    out.append("| Detector | Total findings | PRs with this finding |")
+    out.append("| Detector | Total findings | Commits with this finding |")
     out.append("|---|---:|---:|")
     for row in by_detector:
         out.append(
@@ -3325,7 +3309,7 @@ def _append_detector_breakdown(out: list[str], *, by_detector: list[dict], commi
     out.append(
         f"The highest-impact class on this window was "
         f"**`{top['detector']}`** ({top['total_findings']} findings across "
-        f"{top['commits_with_finding']} PRs). Wiring a CI gate against this class is "
+        f"{top['commits_with_finding']} commits). Wiring a CI gate against this class is "
         f"the single highest-leverage move surfacing from this replay."
     )
     out.append("")
@@ -3338,23 +3322,16 @@ def _append_per_pr_breakdown(
     tier_meta: dict,
     commits: list[dict],
 ) -> None:
-    out.append("## Per-PR breakdown")
+    out.append("## Per-commit breakdown")
     out.append("")
     flagged = [c for c in commits if (c.get("high", 0) + c.get("medium", 0)) > 0]
     if not flagged:
-        out.append("_No PRs in this window would have been flagged by current detectors._")
-        out.append("")
-        out.append(
-            "That can mean three things: (1) the codebase has been clean over this "
-            "window, (2) the detector set doesn't yet cover the kinds of bugs your "
-            "team has been shipping, or (3) the window is too small to be representative. "
-            "Run a Deep report (90 PRs) for the strongest signal."
-        )
+        out.append("_The current detectors returned no high- or medium-severity findings in this range._")
         out.append("")
         return
     cap = tier_meta["max_per_pr_findings_listed"] * 3
     listed = flagged[:cap] if tier == "sample" else flagged
-    out.append(f"Top {len(listed)} PRs ranked by severity (high → medium → total).")
+    out.append(f"Top {len(listed)} commits ranked by severity (high → medium → total).")
     out.append("")
     out.append("| Date | SHA | Subject | High | Medium | Top hits |")
     out.append("|---|---|---|---:|---:|---|")
@@ -3385,7 +3362,7 @@ def _append_deep_detector_breakdown(
     out.append("## Per-detector deep-dive")
     out.append("")
     out.append(
-        "For each detector class with hits across this window, the PRs that "
+        "For each detector class with hits across this window, the commits that "
         "surfaced findings of that class. Use this to triage which detector "
         "warrants its own CI gate vs. lighter-touch enforcement."
     )
@@ -3405,7 +3382,7 @@ def _append_deep_detector_breakdown(
         out.append("")
 
 
-def _append_recommended_next_steps(out: list[str], *, tier: str, by_detector: list[dict]) -> None:
+def _append_recommended_next_steps(out: list[str], *, by_detector: list[dict]) -> None:
     out.append("## Recommended next steps")
     out.append("")
     if not by_detector:
@@ -3413,12 +3390,6 @@ def _append_recommended_next_steps(out: list[str], *, tier: str, by_detector: li
             "- No detector hits surfaced. Pick a longer window or a higher-traffic "
             "branch for a more representative replay."
         )
-        if tier == "sample":
-            out.append(
-                "- A Team report (30 PRs) or Deep report (90 PRs) covers a longer "
-                "window and adds founder review of the patterns that surface: "
-                "<https://roam-code.com/#audit>."
-            )
         out.append("")
         return
     top_three = by_detector[:3]
@@ -3433,39 +3404,23 @@ def _append_recommended_next_steps(out: list[str], *, tier: str, by_detector: li
         "The blast radius doesn't show up in the diff; it shows up in the graph."
     )
     out.append(
-        "- **Add `roam clones --persist` to your indexing pipeline.** Then "
-        "`roam critique` picks up clone-not-edited cases on every PR — the "
-        "single most common AI-shaped bug across replays in similar codebases."
+        "- **Run `roam clones --persist` when indexing the project.** "
+        "Then use `roam critique` to check changes that edit only one member of a recorded clone pair."
     )
-    if tier == "sample":
-        out.append(
-            "- **Upgrade to a paid Team or Deep report** for a founder walk-"
-            "through tailored to your codebase and a written 90-day "
-            "remediation plan: <https://roam-code.com/#audit>."
-        )
-    elif tier == "team":
-        out.append(
-            "- **Consider the Deep tier** if the patterns above warrant a "
-            "90-PR window, per-detector deep-dive, and a 90-minute walk-"
-            "through with a written remediation plan: <https://roam-code.com/#audit>."
-        )
     out.append("")
 
 
 def _append_subscription_credit(out: list[str], *, tier: str) -> None:
     if tier not in ("team", "deep"):
         return
-    out.append("## Apply this fee toward Roam Review")
+    out.append("## Roam Review credit for existing orders")
     out.append("")
     credit_amount = "$1,250" if tier == "team" else "$3,000"
     out.append(
-        f"50% of the engagement fee — **{credit_amount}** — credits toward your "
-        f"first year of [Roam Review](https://roam-code.com/pricing) if you "
-        f"subscribe within **60 days** of report delivery. Roam Review runs the "
-        f"same detectors on every pull request automatically, with a sticky PR "
-        f"comment, BLOCK / REVIEW / APPROVE verdict, and exit-code-5 CI gating. "
-        f"Mention this report when subscribing and we apply the credit to the "
-        f"first invoice."
+        f"Your signed agreement governs any credit. Under the current published terms, "
+        f"50% of the engagement fee (**{credit_amount}**) can apply to the first year of Roam Review "
+        "if you subscribe within **60 calendar days after general availability**. "
+        "Roam Review has no confirmed launch date. [Credit details](https://roam-code.com/audit#credit)."
     )
     out.append("")
 
@@ -3490,9 +3445,8 @@ def _append_out_of_scope(out: list[str], *, tier: str) -> None:
         "(when runtime telemetry is wired), but this isn't a benchmark run."
     )
     out.append(
-        "- **Code review of in-flight PRs.** This report covers *merged* "
-        "history. For pre-merge gating, install the free CLI plus, when it "
-        "ships, the Roam Review GitHub App."
+        "- **Code review of in-flight PRs.** This report covers the selected Git history. "
+        "Use the free CLI in your CI workflow to check proposed changes."
     )
     out.append("")
 
@@ -3501,10 +3455,9 @@ def _append_methodology(out: list[str], *, tier: str, generated_at: str) -> None
     out.append("## Methodology")
     out.append("")
     out.append(
-        "Roam replays the current detector set against each commit's outgoing diff "
-        "as if it were a PR — no historical re-indexing. Findings reflect what Roam "
-        "catches today on those PRs, not what an earlier Roam version would have. "
-        "The detector set is stable across Team (30 PRs) and Deep (90 PRs) windows."
+        "Roam evaluates each commit diff in the selected Git range against the current index. "
+        "A merge can bring additional side-branch commits into that range. "
+        "Counting the contributing pull requests separately requires pull-request metadata."
     )
     out.append("")
     out.append(
@@ -3552,7 +3505,7 @@ def _render_report(
     _append_deep_detector_breakdown(out, tier=tier, by_detector=by_detector, commits=commits)
 
     # -- What to do with this ----------------------------------------------
-    _append_recommended_next_steps(out, tier=tier, by_detector=by_detector)
+    _append_recommended_next_steps(out, by_detector=by_detector)
 
     # -- Subscription credit (paid tiers only) -----------------------------
     _append_subscription_credit(out, tier=tier)
@@ -4178,7 +4131,7 @@ def _emit_pr_replay_json_output(
 
 @roam_capability(
     category="review",
-    summary="Generate a PR Replay report — what current detectors would have caught on past PRs.",
+    summary="Generate a PR Replay report from detector findings over a Git commit range.",
     inputs=["tier_or_range"],
     outputs=["narrative_report", "by_detector", "per_pr"],
     examples=[
@@ -4199,8 +4152,8 @@ def _emit_pr_replay_json_output(
     default="sample",
     show_default=True,
     help=(
-        "Report tier. ``sample`` is the free 5-PR DIY sample; "
-        "``team`` is the paid 30-PR report; ``deep`` is the paid 90-PR report."
+        "Report format. The default Git ranges are HEAD~5..HEAD (sample), "
+        "HEAD~30..HEAD (team), and HEAD~90..HEAD (deep)."
     ),
 )
 @click.option(
@@ -4209,8 +4162,7 @@ def _emit_pr_replay_json_output(
     default=None,
     help=(
         "Explicit git commit range (e.g. ``HEAD~30..HEAD``, ``v1.0..main``). "
-        "Overrides the commit count implied by --tier. The tier still controls "
-        "report shape (watermark, founder-review framing, recommended-actions block)."
+        "Overrides the default Git range. The tier still controls the report format."
     ),
 )
 @click.option(

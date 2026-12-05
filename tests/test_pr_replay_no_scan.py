@@ -100,6 +100,40 @@ def test_sample_with_nonempty_clean_range_succeeds(tmp_path, monkeypatch):
     assert "Clean window" in data["report_markdown"]
 
 
+def test_sample_counts_all_commits_in_a_merge_range(tmp_path, monkeypatch):
+    root = tmp_path / "repo"
+    root.mkdir()
+    monkeypatch.chdir(root)
+    monkeypatch.setenv("ROAM_DB_DIR", str(tmp_path / "db"))
+    (root / "app.py").write_text("def run():\n    return 1\n", encoding="utf-8")
+    git_init(root)
+
+    def git(*args):
+        return subprocess.check_output(["git", *args], cwd=root, text=True, timeout=15).strip()
+
+    main = git("branch", "--show-current")
+    git("checkout", "-qb", "side")
+    (root / "change.py").write_text("VALUE = 1\n", encoding="utf-8")
+    git_commit(root)
+    git("checkout", "-q", main)
+    git("-c", "user.name=Trial", "-c", "user.email=t@example.invalid", "merge", "--no-ff", "--no-edit", "side")
+    revision = "HEAD~1..HEAD"
+    assert git("rev-list", "--count", revision) == "2"
+    assert git("rev-list", "--first-parent", "--count", revision) == "1"
+    out, rc = index_in_process(root)
+    assert rc == 0, out
+    result = CliRunner().invoke(cli, ["--json", "pr-replay", "--tier", "sample", "--range", revision])
+    assert result.exit_code == 0, result.output
+    data = json.loads(result.stdout)
+    assert data["summary"]["commits_scanned"] == len(data["commits"]) == 2
+    report = data["report_markdown"]
+    assert "Commits replayed: **2**" in report
+    assert "Per-commit breakdown" in report
+    assert "PRs replayed" not in report
+    assert "Five PRs only" not in report
+    assert "Upgrade to a paid" not in report
+
+
 def test_no_scan_withholds_requested_deliverables(history):
     output = history / "report.md"
     result = CliRunner().invoke(cli, ["--json", "pr-replay", "--tier", "sample", "--output", str(output)])

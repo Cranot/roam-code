@@ -1,10 +1,7 @@
 """Tests for ``roam pr-replay`` — the productised PR Replay command.
 
-PR Replay is the paid audit deliverable Roam sells before a Review
-subscription: $0 DIY 5-PR sample, $2,500 Team (30 PR) report,
-$6,000 Deep (90 PR) report. It wraps ``roam postmortem`` with
-buyer-facing framing, an aggregated detector-class breakdown, and a
-markdown narrative.
+PR Replay wraps ``roam postmortem`` with a detector-class breakdown and
+a Markdown report for a Git commit range.
 
 Tests focus on:
 * Each tier renders a distinct, well-formed report.
@@ -67,10 +64,11 @@ def test_sample_tier_runs_and_emits_watermarked_report():
     assert code == 0, f"non-zero exit: {out[:200]}"
     # Header
     assert "# PR Replay Report" in out
-    assert "DIY 5-PR sample" in out
+    assert "**Tier:** DIY sample" in out
     # Watermark — the line that tells the reader this is the free version
     assert "Sample report." in out
-    assert "https://roam-code.com/#audit" in out
+    assert "https://roam-code.com/audit" in out
+    assert "Upgrade to a paid" not in out
     # No client header (sample never carries one)
     assert "PR Replay Report — " not in out
     # Methodology block always present
@@ -81,7 +79,9 @@ def test_team_tier_runs_without_watermark():
     """Team tier doesn't carry the sample watermark."""
     code, out = _invoke("--tier", "team")
     assert code == 0
-    assert "Team — 30 PRs" in out
+    assert "**Tier:** Team" in out
+    assert "60 calendar days after general availability" in out
+    assert "$1,250" in out
     assert "Sample report." not in out
     assert "## Evidence coverage" in out
     assert "**supports evidence for**" in out
@@ -95,7 +95,8 @@ def test_deep_tier_runs_without_watermark():
     """Deep tier doesn't carry the sample watermark either."""
     code, out = _invoke("--tier", "deep")
     assert code == 0
-    assert "Deep — 90 PRs" in out
+    assert "**Tier:** Deep" in out
+    assert "$3,000" in out
     assert "Sample report." not in out
 
 
@@ -213,7 +214,7 @@ def test_output_writes_markdown_to_file(tmp_path):
     assert target.exists(), "output file was not written"
     body = target.read_text(encoding="utf-8")
     assert body.startswith("# PR Replay Report")
-    assert "Team — 30 PRs" in body
+    assert "**Tier:** Team" in body
     # Stdout in --output mode should mention the bytes written
     assert "Wrote" in out
     assert str(target) in out
