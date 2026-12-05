@@ -8,10 +8,10 @@ import sqlite3
 import subprocess
 import sys
 from contextlib import closing
-from pathlib import Path
 
 import pytest
 
+from tests._helpers.repo_root import repo_root
 from tests.conftest import index_in_process
 
 
@@ -107,7 +107,7 @@ Indexer().run(quiet=True)
     result = subprocess.run(
         [sys.executable, "-c", writer],
         cwd=project,
-        env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")},
+        env={**os.environ, "PYTHONPATH": str(repo_root() / "src")},
         capture_output=True,
         text=True,
         timeout=30,
