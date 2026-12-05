@@ -418,7 +418,10 @@ def _install_query_timeout(
     timeout_str: str,
     warnings_out: WarningsOut,
 ) -> None:
-    """Optionally install a progress-handler query timeout from ROAM_QUERY_TIMEOUT_S.
+    """Optionally enforce a per-statement budget from ROAM_QUERY_TIMEOUT_S.
+
+    Arm the deadline when a statement starts so idle time and earlier queries
+    do not consume its budget.
 
     W603: ``roam_query_timeout_parse_failed`` is appended to ``warnings_out``
     when the env var is set but unparseable so callers can detect the
@@ -437,10 +440,15 @@ def _install_query_timeout(
 
         deadline = _time.monotonic() + timeout_s
 
+        def _arm(_statement: str) -> None:
+            nonlocal deadline
+            deadline = _time.monotonic() + timeout_s
+
         def _interrupter() -> int:
             # Returning non-zero from the progress handler aborts the query.
             return 1 if _time.monotonic() > deadline else 0
 
+        conn.set_trace_callback(_arm)
         conn.set_progress_handler(_interrupter, 1000)  # check every 1 000 vops
 
 
@@ -449,6 +457,7 @@ def get_connection(
     readonly: bool = False,
     *,
     warnings_out: WarningsOut = None,
+    apply_query_timeout: bool = True,
 ) -> sqlite3.Connection:
     """Get a SQLite connection with optimized settings.
 
@@ -477,7 +486,8 @@ def get_connection(
     conn.row_factory = sqlite3.Row
     _apply_journal_and_checkpoint(conn, db_path, readonly)
     _apply_base_pragmas(conn)
-    _install_query_timeout(conn, os.environ.get("ROAM_QUERY_TIMEOUT_S", "").strip(), warnings_out)
+    if apply_query_timeout:
+        _install_query_timeout(conn, os.environ.get("ROAM_QUERY_TIMEOUT_S", "").strip(), warnings_out)
     return conn
 
 
@@ -1107,12 +1117,16 @@ def _open_validated_connection(
     db_path: Path,
     readonly: bool,
     warnings_out: WarningsOut,
+    *,
+    apply_query_timeout: bool,
 ) -> sqlite3.Connection:
     """Open the raw connection and convert DatabaseError → ClickException."""
     import click
 
     try:
-        return get_connection(db_path, readonly=readonly, warnings_out=warnings_out)
+        return get_connection(
+            db_path, readonly=readonly, warnings_out=warnings_out, apply_query_timeout=apply_query_timeout
+        )
     except sqlite3.DatabaseError as exc:
         raise click.ClickException(
             f"Database error: {exc}\n"
@@ -1243,6 +1257,7 @@ def open_db(
     *,
     warnings_out: WarningsOut = None,
     disclose_freshness: bool = True,
+    apply_query_timeout: bool = True,
 ) -> "Iterator[sqlite3.Connection]":
     """Context manager for database access. Creates schema if needed.
 
@@ -1273,11 +1288,12 @@ def open_db(
 
     ``warnings_out=None`` (default) preserves the legacy silent-pass
     behaviour for every existing caller (~200+ commands import open_db).
-    Index builders pass ``disclose_freshness=False`` while writing a generation.
+    Index builders pass ``disclose_freshness=False`` while writing a generation
+    and ``apply_query_timeout=False`` to keep interactive query budgets off the build connection.
     """
     root = project_root if project_root is not None else find_project_root()
     db_path = get_db_path(root)
-    conn = _open_validated_connection(db_path, readonly, warnings_out)
+    conn = _open_validated_connection(db_path, readonly, warnings_out, apply_query_timeout=apply_query_timeout)
     try:
         if not readonly:
             _setup_schema_or_raise(conn, warnings_out)

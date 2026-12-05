@@ -2835,6 +2835,7 @@ class Indexer:
                 self._log(f"  {advice}")
         except Exception as e:
             self._log(f"  Search index build failed (non-fatal): {e}")
+            self._record_step("search_indexes", f"failed:{type(e).__name__}", error=str(e))
 
     def parse_issue_details(self, *, verbose: bool = False) -> dict:
         """Return this run's affected paths and the command for a full recheck."""
@@ -3021,7 +3022,7 @@ class Indexer:
 
         saved_annotations = self._reset_index_for_force(force)
 
-        with open_db(project_root=self.root, disclose_freshness=False) as conn:
+        with open_db(project_root=self.root, disclose_freshness=False, apply_query_timeout=False) as conn:
             if force:
                 added = all_files
                 modified = []

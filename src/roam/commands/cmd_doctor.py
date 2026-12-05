@@ -835,11 +835,13 @@ def _check_search_index_sync(db_path_str: str | None) -> dict:
             "_state": "no_data",
         }
     try:
+        from roam.commands.resolve import _existing_index_recovery_state
         from roam.db.connection import open_db
         from roam.search.index_embeddings import fts_sync_state
 
         with open_db(readonly=True) as conn:
             state = fts_sync_state(conn)
+        build_state = _existing_index_recovery_state() if state["verified"] and not state["in_sync"] else None
     except Exception as exc:  # noqa: BLE001 — a doctor check must never crash the run
         return {
             "name": name,
@@ -860,6 +862,24 @@ def _check_search_index_sync(db_path_str: str | None) -> dict:
             "name": name,
             "passed": True,
             "detail": f"{state['symbols']} symbols fully covered by symbol_fts",
+            "_fts_sync": state,
+        }
+    if build_state == "active":
+        return {
+            "name": name,
+            "passed": True,
+            "detail": "index build in progress — FTS coverage can be checked once it completes",
+            "_state": "no_data",
+            "_fts_sync": state,
+        }
+    if build_state == "incomplete":
+        return {
+            "name": name,
+            "passed": False,
+            "detail": (
+                f"the last index build was interrupted "
+                f"({state['missing_from_fts']} symbols have no FTS row) — run `roam index` to finish it"
+            ),
             "_fts_sync": state,
         }
     total = state["symbols"] or 1
