@@ -692,7 +692,12 @@ def _is_plugin_example_command_surface(path: str) -> bool:
 
 
 def _is_import_resolution_source_path(path: str) -> bool:
-    return Path(path.replace("\\", "/")).suffix.lower() in _IMPORT_RESOLUTION_SOURCE_EXTS
+    from roam.index.parser import detect_language
+    from roam.languages.registry import JS_FAMILY_LANGUAGES
+
+    return Path(path.replace("\\", "/")).suffix.lower() in _IMPORT_RESOLUTION_SOURCE_EXTS or (
+        detect_language(path) in JS_FAMILY_LANGUAGES
+    )
 
 
 def _is_claim_surface(path: str) -> bool:
@@ -1013,13 +1018,6 @@ def _import_resolution_score(resolution: list[dict]) -> int:
     return max(0, 100 - 25 * fails - 10 * warns)
 
 
-def _merge_import_results(style_score: int, style_violations: list[dict], resolution: list[dict]) -> dict:
-    return {
-        "score": min(style_score, _import_resolution_score(resolution)),
-        "violations": style_violations + resolution,
-    }
-
-
 def _all_import_edges(conn):
     return conn.execute("""
         SELECT fe.source_file_id, sf.path as source_path, tf.path as target_path
@@ -1112,7 +1110,7 @@ def _check_imports(conn, file_ids: list[int]) -> dict:
     # import passed clean (found by the planted-recall eval). Computed before
     # the style analysis because every style early-return below (no edges /
     # no imports / mixed style) must still surface resolution failures.
-    resolution = _unresolved_import_violations(conn, file_ids)
+    resolution, unverifiable = _unresolved_import_violations(conn, file_ids)
 
     # Call-resolution pass — the sibling firewall to the import one above.
     # An import can resolve while a *call* in the same file targets a name that
@@ -1122,23 +1120,35 @@ def _check_imports(conn, file_ids: list[int]) -> dict:
     if _verify_env_flag("ROAM_VERIFY_UNRESOLVED", True):
         resolution = resolution + _unresolved_call_violations(conn, file_ids)
 
-    # 1. Determine the codebase import style from ALL file_edges
+    score, style = _check_import_style(conn, file_ids)
+    result = {"score": min(score, _import_resolution_score(resolution)), "violations": style + resolution}
+    if unverifiable:
+        reason = f"Could not fully inspect imports in {len(unverifiable)} changed file(s), including {unverifiable[0]}"
+        result.update(
+            score=0,
+            available=False,
+            partial_success=True,
+            execution_state="incomplete",
+            unavailable_reason=reason,
+            unverifiable_files=unverifiable,
+        )
+    return result
+
+
+def _check_import_style(conn, file_ids: list[int]) -> tuple[int, list[dict]]:
+    # Determine the codebase import style from all file edges.
     all_edges = _all_import_edges(conn)
 
     if not all_edges:
-        return _merge_import_results(100, [], resolution)
+        return 100, []
 
     # Classify each import edge
     absolute_count, relative_count = _import_style_counts(all_edges)
 
-    total_imports = absolute_count + relative_count
-    if total_imports == 0:
-        return _merge_import_results(100, [], resolution)
-
     dominant_style, dominant_pct = _dominant_import_style(absolute_count, relative_count)
 
     if dominant_style == "mixed":
-        return _merge_import_results(100, [], resolution)
+        return 100, []
 
     # 2. Check changed files' import edges
     changed_edges = _changed_import_edges(conn, file_ids)
@@ -1151,10 +1161,10 @@ def _check_imports(conn, file_ids: list[int]) -> dict:
         if violation:
             violations.append(violation)
 
-    return _merge_import_results(_import_style_score(checked, violations), violations, resolution)
+    return _import_style_score(checked, violations), violations
 
 
-def _unresolved_import_violations(conn, file_ids: list[int]) -> list[dict]:
+def _unresolved_import_violations(conn, file_ids: list[int]) -> tuple[list[dict], list[str]]:
     """Run import RESOLUTION over the changed files; map unresolved imports
     to violations. No-suggestion misses are the canonical hallucination
     signal (FAIL); near-miss names with fuzzy candidates are WARN.
@@ -1168,13 +1178,15 @@ def _unresolved_import_violations(conn, file_ids: list[int]) -> list[dict]:
         _build_file_path_index,
         _declared_dependency_modules,
         _scan_file_imports,
+        reset_import_scan_caches,
     )
     from roam.db.connection import batched_in, find_project_root
 
     rows = batched_in(conn, "SELECT id, path, file_role FROM files WHERE id IN ({ph})", file_ids)
     paths = [r["path"] for r in rows if r["file_role"] != "test" and _is_import_resolution_source_path(r["path"])]
     if not paths:
-        return []
+        return [], []
+    reset_import_scan_caches()
     project_root = str(find_project_root())
     symbol_names: set[str] = set()
     symbol_qnames: set[str] = set()
@@ -1186,6 +1198,7 @@ def _unresolved_import_violations(conn, file_ids: list[int]) -> list[dict]:
     file_index = _build_file_path_index(conn)
     declared = _declared_dependency_modules(project_root)
     out: list[dict] = []
+    unverifiable: set[str] = set()
     for path in paths:
         for imp in _scan_file_imports(
             conn,
@@ -1195,10 +1208,12 @@ def _unresolved_import_violations(conn, file_ids: list[int]) -> list[dict]:
             symbol_qnames=symbol_qnames,
             file_index=file_index,
             declared_deps=declared,
+            unreadable=unverifiable,
+            unparsed=unverifiable,
         ):
             if imp.get("status") == "unresolved":
                 out.append(_unresolved_violation(imp))
-    return out
+    return out, sorted(unverifiable)
 
 
 def _unresolved_violation(imp: dict) -> dict:
@@ -6569,6 +6584,7 @@ def _category_summary(categories: dict) -> dict:
             "test_environment",
             "test_execution",
             "unsupported_test_files",
+            "unverifiable_files",
         ):
             if qualifier in cat_result:
                 entry[qualifier] = cat_result[qualifier]

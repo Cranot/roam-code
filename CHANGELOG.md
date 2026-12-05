@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Verify lists impacted tests that still need a native runner or type checker. Its report preserves any pytest failures or passes from the same change.
 - Python call graphs track supported calls through `self`, closures and zero-argument `super()`. Affected-test selection can follow a local subclass to a base class explicitly re-exported by a package. Run `roam index` after upgrading to refresh existing Python edges.
 - Import verification uses the importing TypeScript project's path aliases. For projects that declare Vite it also checks the physical files named by `?raw` and `?url` imports.
+- JavaScript and TypeScript import checks distinguish module specifiers from examples in strings, comments and component markup. Verify reports incomplete source scans and reloads package and path aliases between checks.
 - PR Replay reports the Git range and commit count across merges. Its report links to current service availability and describes the existing agreement's credit window.
 
 - SQLite query budgets apply per statement, and long index builds can finish populating the full-text search index. Doctor distinguishes interrupted builds from FTS inconsistencies.

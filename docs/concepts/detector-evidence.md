@@ -291,6 +291,14 @@ Conflicting project mappings stay unresolved. For a project that declares Vite,
 explicit `?raw` and `?url` imports require the named file on disk. A project's
 bundler can supply additional aliases outside the TypeScript configuration.
 
+`verify-imports` and `orphan-imports` read literal JS and TS module
+specifiers from source. In Vue and Svelte they inspect executable script
+regions. A quoted example or comment can name a real module without creating
+a dependency. `verify-imports` skips explicit `import type` and `export type`
+declarations. `orphan-imports` also checks those local paths. A missing parser or unsupported script
+region leaves the scan incomplete. The imports category in `roam verify`
+also identifies the changed files whose imports it could not fully examine.
+
 Database classifications require database-specific evidence for ambiguous
 JavaScript methods. A sprite's `destroy()`, canvas `save()`, application `run()`,
 or array `find()` alone is not a database operation. Browser storage, DOM changes,

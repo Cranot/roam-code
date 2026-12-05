@@ -421,15 +421,13 @@ class JavaScriptExtractor(LanguageExtractor):
         return node
 
     def _dynamic_import_path(self, expression, source):
+        from .js_imports import literal_module_call
+
         call = self._unparenthesized(expression)
         if call is None or call.type != "call_expression":
             return None
-        callee = call.child_by_field_name("function")
-        args = call.child_by_field_name("arguments")
-        if callee is None or callee.type != "import" or args is None:
-            return None
-        specifier = next((child for child in args.named_children if child.type != "comment"), None)
-        if specifier is not None and specifier.type == "string":
+        specifier, form = literal_module_call(call)
+        if form == "dynamic_import" and specifier.type == "string":
             return self.node_text(specifier, source)[1:-1]
         return None
 

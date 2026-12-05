@@ -8,8 +8,7 @@ quick lint that catches:
   module is ``roam.commands.cmd_foo``).
 
 extended to JS / TS (``import 'x'``) and Go (``import "x"``).
-Each language gets its own ``_indexed_modules`` accumulator and import
-regex; the resolution rules differ per language.
+Each language scans source imports and resolves them against its own module index.
 """
 
 from __future__ import annotations
@@ -260,13 +259,6 @@ def _mask_python_strings_and_comments(text: str) -> str:
     return masked
 
 
-# JS/TS — capture the bare module specifier in any of the four shapes:
-#   import x from 'pkg';        import 'pkg';          import * as a from "pkg";
-#   import {a, b} from "@scope/pkg/sub";   const x = require("pkg");
-_JS_IMPORT_RE = re.compile(
-    r"""(?:^|[\s;])(?:import\s+(?:[^'"]+\s+from\s+)?|require\s*\()\s*['"]([^'"]+)['"]""",
-    re.MULTILINE,
-)
 # Go — `import "pkg"` and grouped imports inside `import ( ... )`.
 _GO_IMPORT_LINE_RE = re.compile(r'^\s*(?:_\s+|[\w]+\s+)?"([^"]+)"', re.MULTILINE)
 _GO_IMPORT_BLOCK_RE = re.compile(r"^\s*import\s*\(([^)]*)\)", re.MULTILINE | re.DOTALL)
@@ -1278,7 +1270,8 @@ def _scan_python(conn) -> tuple[list[dict], int]:
     return orphans, files_scanned
 
 
-def _scan_javascript(conn) -> tuple[list[dict], int]:
+def _scan_javascript(conn) -> tuple[list[dict], int, list[str]]:
+    from roam.languages.js_imports import JsImportSyntaxUnavailable, js_module_specifiers
     from roam.languages.js_resolution import source_path_candidates
 
     indexed = _indexed_js_modules(conn)
@@ -1289,24 +1282,24 @@ def _scan_javascript(conn) -> tuple[list[dict], int]:
     ).fetchall()
     orphans: list[dict] = []
     files_scanned = 0
+    unverified = []
     for r in rows:
         rel_path = (r[0] or "").replace("\\", "/")
         full = Path(rel_path)
-        if not full.is_file():
-            continue
         try:
-            text = full.read_text(encoding="utf-8")
-        except OSError:
+            imports = js_module_specifiers(full.read_text(encoding="utf-8"), r[1])
+        except JsImportSyntaxUnavailable as exc:
+            unverified.append(f"{rel_path}: {exc}")
+            imports = exc.records
+        except (OSError, UnicodeError) as exc:
+            unverified.append(f"{rel_path}: {exc}")
             continue
-        files_scanned += 1
+        else:
+            files_scanned += 1
         # Build the file's directory once for relative resolution.
         importer_dir = "/".join(rel_path.split("/")[:-1])
-        for m in _JS_IMPORT_RE.finditer(text):
-            spec = m.group(1)
-            if not spec:
-                continue
-            line_start = m.start()
-            line_no = text.count("\n", 0, line_start) + 1
+        # A registry finding is identified by file, opening line, and module.
+        for line_no, spec in dict.fromkeys((line, module) for line, module, _ in imports):
             if _is_external_js_package(spec):
                 continue  # bare specifier = npm package; trust resolver
             # Relative path resolve.
@@ -1340,7 +1333,7 @@ def _scan_javascript(conn) -> tuple[list[dict], int]:
                     "hint": f"resolved path '{target}' not in indexed JS/TS files",
                 }
             )
-    return orphans, files_scanned
+    return orphans, files_scanned, unverified
 
 
 def _scan_go(conn) -> tuple[list[dict], int]:
@@ -1444,6 +1437,7 @@ def orphan_imports(ctx, lang, persist) -> None:
     all_orphans: list[dict] = []
     optional_unresolved: list[dict] = []
     files_scanned = 0
+    unverified_js = []
 
     # W607-CR -- substrate-boundary plumbing for cmd_orphan_imports.
     # ``_run_check_cr`` wraps each substrate helper so an uncaught raise
@@ -1499,7 +1493,12 @@ def orphan_imports(ctx, lang, persist) -> None:
             result = _run_check_cr(phase, scanner, conn, default=([], 0))
             if result is None:
                 result = ([], 0)
-            orphans, n = result
+            orphans, n = result[:2]
+            if len(result) == 3:
+                unverified_js = result[2]
+                _w607cr_warnings_out.extend(
+                    f"orphan_imports_javascript_unverified:{issue}" for issue in unverified_js[:20]
+                )
             all_orphans.extend(orphans)
             files_scanned += n
 
@@ -1539,6 +1538,12 @@ def orphan_imports(ctx, lang, persist) -> None:
         if not all_orphans
         else f"{len(all_orphans)} orphan import(s) across {files_scanned} file(s)"
     )
+    if unverified_js or any(warning.startswith("orphan_imports_scan_") for warning in _w607cr_warnings_out):
+        verdict = (
+            f"Incomplete import scan: {len(all_orphans)} orphan import(s) found, {files_scanned} fully scanned file(s)"
+        )
+        if unverified_js:
+            verdict += f", {len(unverified_js)} unverified JS/TS file(s)"
     if optional_unresolved:
         verdict += f"; {len(optional_unresolved)} optional-unresolved import(s)"
 
@@ -1612,6 +1617,8 @@ def orphan_imports(ctx, lang, persist) -> None:
             "orphans": orphan_triples,
             "optional_unresolved": optional_unresolved[:200],
         }
+        if unverified_js:
+            summary_block["unverified_js_files"] = len(unverified_js)
         if _w607cr_warnings_out:
             summary_block["warnings_out"] = list(_w607cr_warnings_out)
             summary_block["partial_success"] = True

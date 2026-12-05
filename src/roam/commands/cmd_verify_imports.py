@@ -1528,6 +1528,7 @@ def _scan_file_imports(
     declared_deps: frozenset[str] | None = None,
     optional_or_self_deps: frozenset[str] | None = None,
     unreadable: set[str] | None = None,
+    unparsed: set[str] | None = None,
 ) -> list[dict]:
     """Scan a source file for import statements and validate each one.
 
@@ -1588,37 +1589,54 @@ def _scan_file_imports(
     joiner: _ImportStatementJoiner | None = None
     if is_py or lang_lower in _PY_SNIPPET_CONFIG_HOSTS:
         joiner = _ImportStatementJoiner("py")
-    elif is_js_like:
-        joiner = _ImportStatementJoiner("js")
+
+    def _emit_name(stmt_line: int, name: str, spelling: str | None = None) -> None:
+        key = (name, stmt_line)
+        if key in seen:
+            return
+        seen.add(key)
+        results.append(
+            _scan_import_entry(
+                conn,
+                file_path,
+                stmt_line,
+                name,
+                project_root=project_root,
+                is_py=is_py,
+                stdlib_scope=stdlib_scope,
+                unverifiable_scope=unverifiable_scope,
+                js_deps=js_deps,
+                js_aliases=js_aliases,
+                symbol_names=symbol_names,
+                symbol_qnames=symbol_qnames,
+                file_index=file_index,
+                declared_deps=declared_deps,
+                optional_or_self_deps=optional_or_self_deps,
+            )
+        )
+        if spelling is not None:
+            results[-1].update(name=spelling, resolved_specifier=name)
 
     def _emit_statement(stmt_line: int, stmt_text: str) -> None:
         for name in _extract_import_names_from_line(stmt_text, language):
-            key = (name, stmt_line)
-            if key in seen:
-                continue
-            seen.add(key)
-            results.append(
-                _scan_import_entry(
-                    conn,
-                    file_path,
-                    stmt_line,
-                    name,
-                    project_root=project_root,
-                    is_py=is_py,
-                    stdlib_scope=stdlib_scope,
-                    unverifiable_scope=unverifiable_scope,
-                    js_deps=js_deps,
-                    js_aliases=js_aliases,
-                    symbol_names=symbol_names,
-                    symbol_qnames=symbol_qnames,
-                    file_index=file_index,
-                    declared_deps=declared_deps,
-                    optional_or_self_deps=optional_or_self_deps,
-                )
-            )
+            _emit_name(stmt_line, name)
 
     try:
         with open(full_path, "r", encoding="utf-8", errors="replace") as f:
+            if is_js_like:
+                from roam.languages.js_imports import JsImportSyntaxUnavailable, js_module_specifiers
+
+                spellings = {}
+                try:
+                    imports = js_module_specifiers(f.read(), lang_lower, spellings=spellings)
+                except JsImportSyntaxUnavailable as exc:
+                    if unparsed is not None:
+                        unparsed.add(file_path)
+                    imports = exc.records
+                for stmt_line, name, form in imports:
+                    if form not in ("import_type", "export_type"):
+                        _emit_name(stmt_line, name, spellings.get((stmt_line, name)))
+                return results
             prev_stripped = ""
             in_triple: str | None = None
             optional_import_indent: int | None = None
@@ -1683,6 +1701,16 @@ def _scan_file_imports(
     return results
 
 
+def reset_import_scan_caches() -> None:
+    """Keep package and tsconfig reads within the current scan in long-lived clients."""
+    _tsconfig_data.cache_clear()
+    _ts_project.cache_clear()
+    _nearest_js_config.cache_clear()
+    _dependency_packages_from_package_json.cache_clear()
+    _workspace_root_development_packages.cache_clear()
+    _declared_js_dependency_packages.cache_clear()
+
+
 def verify_imports_for_connection(
     conn: sqlite3.Connection,
     project_root: str,
@@ -1716,14 +1744,7 @@ def verify_imports_for_connection(
     not run. A caller that reports only ``files_checked`` publishes a cap as
     if it were a total and cannot distinguish "clean" from "never looked".
     """
-    # MCP/in-process clients can edit manifests between calls. Cache repeated
-    # per-file reads within this scan, not across independent verification runs.
-    _tsconfig_data.cache_clear()
-    _ts_project.cache_clear()
-    _nearest_js_config.cache_clear()
-    _dependency_packages_from_package_json.cache_clear()
-    _workspace_root_development_packages.cache_clear()
-    _declared_js_dependency_packages.cache_clear()
+    reset_import_scan_caches()
     # 1. Determine which files to check
     if file_filter:
         # Normalize the filter path
@@ -1775,6 +1796,7 @@ def verify_imports_for_connection(
     all_imports: list[dict] = []
     files_checked: set[str] = set()
     files_unreadable: set[str] = set()
+    syntax_unavailable: set[str] = set()
 
     for fp in file_paths:
         file_imports = _scan_file_imports(
@@ -1788,6 +1810,7 @@ def verify_imports_for_connection(
             declared_deps=declared_deps,
             optional_or_self_deps=optional_or_self_deps,
             unreadable=files_unreadable,
+            unparsed=syntax_unavailable,
         )
         if file_imports:
             files_checked.add(fp)
@@ -1816,6 +1839,10 @@ def verify_imports_for_connection(
 
         # Skip Python stdlib modules in edge-based imports too
         edge_lang = _get_file_language(conn, fp, lang_by_path=lang_by_path)
+        # JS graph edges name resolved bindings. Only the source specifier is
+        # evidence of a module import. A stale binding cannot fill a failed scan.
+        if edge_lang in ("javascript", "typescript", "tsx", "jsx", "vue", "svelte"):
+            continue
         if _is_python_file(edge_lang, fp) and _is_stdlib_module(target_name):
             all_imports.append(
                 {
@@ -1895,6 +1922,7 @@ def verify_imports_for_connection(
         "files_checked": len(files_checked),
         "files_in_scope": len(file_paths),
         "files_unreadable": sorted(files_unreadable),
+        "files_syntax_unavailable": sorted(syntax_unavailable),
     }
 
 
@@ -1978,7 +2006,7 @@ def verify_imports_cmd(ctx, file_path, include_docs):
             # a stale index turns every hidden unresolved import into zero
             # SARIF results and a code-scanning gate goes green on a scan
             # that never ran.
-            for missing in result.get("files_unreadable", []):
+            for missing in [*result.get("files_unreadable", []), *result.get("files_syntax_unavailable", [])]:
                 sarif_findings.append(
                     {
                         "file": missing,
@@ -1986,6 +2014,9 @@ def verify_imports_cmd(ctx, file_path, include_docs):
                         "name": missing,
                         "status": "unverifiable",
                         "subject": "file",
+                        "reason": "syntax_unavailable"
+                        if missing in result.get("files_syntax_unavailable", [])
+                        else "unreadable",
                         "language": _get_file_language(conn, missing) or "",
                         "suggestions": [],
                     }
@@ -2019,7 +2050,9 @@ def verify_imports_cmd(ctx, file_path, include_docs):
     unresolved = result["unresolved"]
     files_checked = result["files_checked"]
     files_in_scope = result.get("files_in_scope", files_checked)
-    unverifiable_files = list(result.get("files_unreadable", []))
+    syntax_unavailable = result.get("files_syntax_unavailable", [])
+    unreadable_files = result.get("files_unreadable", [])
+    unverifiable_files = sorted([*unreadable_files, *syntax_unavailable])
     unverifiable = len(unverifiable_files)
     unverifiable_imports = result.get("unverifiable_imports", 0)
     optional_unresolved_imports = result.get("optional_unresolved_imports", 0)
@@ -2045,7 +2078,12 @@ def verify_imports_cmd(ctx, file_path, include_docs):
     # UNKNOWN, not to PASS.
     stale_hint = "index may be stale — run `roam index`"
     if unverifiable:
-        if unresolved:
+        if syntax_unavailable:
+            details = [f"source syntax unavailable in {len(syntax_unavailable)} files"]
+            if unreadable_files:
+                details.append(f"{len(unreadable_files)} files could not be read")
+            verdict = f"UNKNOWN: {unresolved} unresolved imports among {total} checked; " + ", ".join(details)
+        elif unresolved:
             verdict = (
                 f"{unresolved} unresolved imports out of {total} in {files_checked} files; "
                 f"{unverifiable} of {files_in_scope} files UNVERIFIABLE (unreadable; {stale_hint})"
@@ -2089,6 +2127,8 @@ def verify_imports_cmd(ctx, file_path, include_docs):
             }
             if i["suggestions"]:
                 rec["suggestions"] = i["suggestions"]
+            if "resolved_specifier" in i:
+                rec["resolved_specifier"] = i["resolved_specifier"]
             import_records.append(rec)
 
         summary = {
@@ -2113,6 +2153,8 @@ def verify_imports_cmd(ctx, file_path, include_docs):
         payload: dict = {"imports": import_records}
         if unverifiable:
             payload["unverifiable_files"] = unverifiable_files
+        if syntax_unavailable:
+            payload["syntax_unavailable_files"] = syntax_unavailable
         envelope = json_envelope(
             "verify-imports",
             summary=summary,
@@ -2173,13 +2215,19 @@ def verify_imports_cmd(ctx, file_path, include_docs):
         if len(shown) > 10:
             click.echo(f"    ... and {len(shown) - 10} more")
 
-    if unverifiable:
+    if syntax_unavailable:
         click.echo()
-        click.echo(f"  UNVERIFIABLE: {unverifiable} of {files_in_scope} files could not be read.")
-        click.echo("  Their imports were NOT checked — this run cannot certify them clean.")
-        for missing in unverifiable_files[:10]:
+        click.echo(f"  UNVERIFIABLE: source syntax unavailable in {len(syntax_unavailable)} of {files_in_scope} files.")
+        click.echo("  Check script language support and restore the required parser before re-running.")
+        for missing in syntax_unavailable[:10]:
             click.echo(f"    - {missing}")
-        if unverifiable > 10:
-            click.echo(f"    ... and {unverifiable - 10} more")
+    if unreadable_files:
+        click.echo()
+        click.echo(f"  UNVERIFIABLE: {len(unreadable_files)} of {files_in_scope} files could not be read.")
+        click.echo("  Their imports were NOT checked — this run cannot certify them clean.")
+        for missing in unreadable_files[:10]:
+            click.echo(f"    - {missing}")
+        if len(unreadable_files) > 10:
+            click.echo(f"    ... and {len(unreadable_files) - 10} more")
         click.echo()
         click.echo("  Fix: run `roam index` to refresh the index, then re-run.")

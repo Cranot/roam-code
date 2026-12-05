@@ -6612,11 +6612,7 @@ def verify_imports_to_sarif(findings: list[dict]) -> dict:
         ),
         _rule_entry(
             id="unverifiable-file",
-            short_desc=(
-                "A file the scan was asked to check could not be read — "
-                "its imports were never examined, so a zero-finding run "
-                "cannot be read as clean; refresh the index and re-run"
-            ),
+            short_desc=("The scanner could not read or parse a source file. Some imports could not be verified."),
             help_uri=_HELP_BASE + "verify-imports",
             default_level="warning",
         ),
@@ -6697,7 +6693,9 @@ def verify_imports_to_sarif(findings: list[dict]) -> dict:
         # joined suggestions list. Order matches the producer-side
         # text output so SARIF consumers and JSON consumers see a
         # parallel triage path.
-        if kind == "unverifiable-file":
+        if kind == "unverifiable-file" and f.get("reason") == "syntax_unavailable":
+            rationale = "source syntax unavailable; check script language support and restore the required parser"
+        elif kind == "unverifiable-file":
             rationale = (
                 "file is in the index but could not be read — its imports "
                 "were never checked; refresh the index and re-run"
