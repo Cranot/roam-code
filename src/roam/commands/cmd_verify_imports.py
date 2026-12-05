@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import functools
 import os
+import posixpath
 import re
 import sqlite3
 import sys
@@ -520,63 +521,150 @@ def _strip_jsonc(text: str) -> str:
     return re.sub(r",\s*([}\]])", r"\1", "".join(out))
 
 
-# Per-process cache keyed on project_root (same rationale as
-# _declared_js_dependency_packages: computed once per scan, not once per file).
-@functools.lru_cache(maxsize=8)
-def _js_path_aliases(project_root: str) -> dict[str, list[str]]:
-    """``compilerOptions.paths`` aliases from tsconfig.json, else jsconfig.json
-    (first file found wins). Returns ``{"@/*": ["./src/*"], ...}``. Best-effort:
-    JSONC comments and trailing commas are stripped before parsing; a broken
-    config logs and yields ``{}``. Treat the returned dict as read-only — it is
-    a shared lru_cache entry."""
-    for fname in ("tsconfig.json", "jsconfig.json"):
-        cfg = os.path.join(project_root, fname)
-        if os.path.isfile(cfg):
-            # First file found wins — a broken tsconfig yields {} rather
-            # than falling through to jsconfig (matching tsc's behavior).
-            return _paths_from_config(cfg)
-    return {}
-
-
-def _paths_from_config(cfg: str) -> dict[str, list[str]]:
-    """``compilerOptions.paths`` from one tsconfig/jsconfig file; a broken
-    config logs and yields ``{}``."""
-    import json as _json
+@functools.lru_cache(maxsize=256)
+def _tsconfig_data(path: str) -> dict:
+    import json
 
     try:
-        with open(cfg, encoding="utf-8", errors="replace") as fh:
-            data = _json.loads(_strip_jsonc(fh.read()))
-        paths = (data.get("compilerOptions") or {}).get("paths") or {}
-        return {
-            str(key): [t for t in targets if isinstance(t, str)]
-            for key, targets in paths.items()
-            if isinstance(targets, list)
-        }
-    except (OSError, ValueError, AttributeError) as exc:
+        with open(path, encoding="utf-8-sig") as fh:
+            data = json.loads(_strip_jsonc(fh.read()))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError) as exc:
         from roam.observability import log_swallowed
 
         log_swallowed("verify_imports.js_path_aliases", exc)
         return {}
 
 
-def _rewrite_js_alias(specifier: str, aliases: dict[str, list[str]]) -> list[str]:
-    """Rewrite *specifier* through tsconfig-style path aliases.
+@functools.lru_cache(maxsize=1024)
+def _nearest_js_config(root: str, directory: str) -> str:
+    for name in ("tsconfig.json", "jsconfig.json"):
+        path = posixpath.join(directory, name)
+        if os.path.isfile(os.path.join(root, path)):
+            return path
+    return _nearest_js_config(root, posixpath.dirname(directory)) if directory else ""
 
-    ``@/components/Modal.vue`` + ``{"@/*": ["./src/*"]}`` ->
-    ``["./src/components/Modal.vue"]``. Exact (non-``*``) keys must match the
-    whole specifier. Returns every mapped target; empty when no alias key
-    matches."""
-    out: list[str] = []
+
+def _local_tsconfig(root: str, directory: str, referenced: str) -> str:
+    path = posixpath.normpath(posixpath.join(directory, referenced))
+    if os.path.isabs(path) or path == ".." or path.startswith("../"):
+        return ""
+    if os.path.isdir(os.path.join(root, path)):
+        return posixpath.join(path, "tsconfig.json")
+    return path if path.endswith(".json") else path + ".json"
+
+
+@functools.lru_cache(maxsize=256)
+def _ts_project(root: str, config: str, ancestors: frozenset[str] = frozenset()) -> dict:
+    """Load local configuration, preserving each option's declaring directory."""
+    if not config or config in ancestors:
+        return {}
+    data = _tsconfig_data(os.path.join(root, config))
+    if not data:
+        return {}
+    here = posixpath.dirname(config)
+    result = {}
+    parent = data.get("extends")
+    if isinstance(parent, str) and parent.startswith("."):
+        inherited = _ts_project(root, _local_tsconfig(root, here, parent), ancestors | {config})
+        # References are never inherited.
+        result.update({k: v for k, v in inherited.items() if k != "references"})
+    for key in ("include", "exclude", "files"):
+        if isinstance(data.get(key), list):
+            result[key] = [posixpath.normpath(posixpath.join(here, x)) for x in data[key] if isinstance(x, str)]
+    options = data.get("compilerOptions")
+    if isinstance(options, dict):
+        if isinstance(options.get("baseUrl"), str):
+            result["base"] = posixpath.normpath(posixpath.join(here, options["baseUrl"]))
+        if isinstance(options.get("paths"), dict):
+            result["paths"] = options["paths"]
+            result["paths_base"] = here
+    result["directory"] = here
+    refs = data.get("references")
+    if isinstance(refs, list):
+        result["references"] = [
+            _local_tsconfig(root, here, ref["path"])
+            for ref in refs
+            if isinstance(ref, dict) and isinstance(ref.get("path"), str)
+        ]
+    return result
+
+
+@functools.lru_cache(maxsize=512)
+def _ts_scope_pattern(pattern: str) -> re.Pattern:
+    from roam._glob_match import _regex_preserving_doublestar_segments
+
+    # TS treats a directory literal as recursively including its contents.
+    if pattern == ".":
+        pattern = "**/*"
+    elif not re.search(r"[*?.]", posixpath.basename(pattern)):
+        pattern = posixpath.join(pattern, "**", "*")
+    return re.compile(_regex_preserving_doublestar_segments(pattern))
+
+
+def _ts_project_owns(project: dict, file: str) -> bool:
+    if file in project.get("files", ()):
+        return True
+    includes = project.get("include", [] if "files" in project else [posixpath.join(project["directory"], "**/*")])
+    return any(_ts_scope_pattern(p).fullmatch(file) for p in includes) and not any(
+        _ts_scope_pattern(p).fullmatch(file) for p in project.get("exclude", ())
+    )
+
+
+def _js_path_aliases(project_root: str, file_path: str = "") -> dict[str, list[str]]:
+    """Use only the configs that include this importer; ambiguous mappings stay unresolved."""
+    file_path = file_path.replace("\\", "/")
+    pending = [_nearest_js_config(project_root, posixpath.dirname(file_path))]
+    seen = set()
+    applicable = []
+    while pending:
+        config = pending.pop()
+        if not config or config in seen:
+            continue
+        seen.add(config)
+        project = _ts_project(project_root, config)
+        if not project:
+            continue
+        pending.extend(project.get("references", ()))
+        if file_path and not _ts_project_owns(project, file_path):
+            continue
+        base = project.get("base", project.get("paths_base", ""))
+        rules = {}
+        for key, targets in project.get("paths", {}).items():
+            if isinstance(targets, list):
+                rules[key] = [
+                    "./" + posixpath.normpath(posixpath.join(base, target))
+                    for target in targets
+                    if isinstance(target, str) and not os.path.isabs(target)
+                ]
+        applicable.append(rules)
+    if not applicable:
+        return {}
+    if len(applicable) == 1:
+        return applicable[0]
+    # Keep agreed mappings and reserve conflicting patterns with no targets:
+    # dropping one would silently allow a broader wildcard to win.
+    combined = {}
+    for key in dict.fromkeys(key for rules in applicable for key in rules):
+        targets = applicable[0].get(key, [])
+        combined[key] = targets if all(rules.get(key) == targets for rules in applicable) else []
+    return combined
+
+
+def _rewrite_js_alias(specifier: str, aliases: dict[str, list[str]]) -> list[str]:
+    """An exact mapping wins, otherwise try substitutions of the longest matching prefix."""
+    if specifier in aliases:
+        return aliases[specifier]
+    longest, candidates = -1, []
     for key, targets in aliases.items():
-        if key.endswith("*"):
-            prefix = key[:-1]
-            if not specifier.startswith(prefix):
-                continue
-            rest = specifier[len(prefix) :]
-            out.extend((t[:-1] + rest) if t.endswith("*") else t for t in targets)
-        elif specifier == key:
-            out.extend(targets)
-    return out
+        prefix, star, suffix = key.partition("*")
+        if not star or "*" in suffix or len(prefix) <= longest:
+            continue
+        if specifier.startswith(prefix) and specifier.endswith(suffix) and len(specifier) >= len(prefix) + len(suffix):
+            middle = specifier[len(prefix) : len(specifier) - len(suffix)]
+            longest = len(prefix)
+            candidates = [target.replace("*", middle, 1) for target in targets]
+    return candidates
 
 
 def _js_module_is_declared(module_path: str, js_deps: frozenset[str]) -> bool:
@@ -1285,23 +1373,30 @@ def _import_scan_entry(file_path: str, line_num: int, name: str, *, resolved: bo
     }
 
 
-def _js_relative_import_resolves(project_root: str, file_path: str, specifier: str) -> bool:
+def _js_relative_import_resolves(project_root: str, file_path: str, specifier: str, *, asset: bool = False) -> bool:
     """Resolve a relative JS/TS specifier from the importing file's directory."""
-    from roam.languages.js_resolution import source_path_candidates
-
     if not specifier.startswith(("./", "../")):
         return False
 
     root = os.path.abspath(project_root)
     importer_dir = os.path.dirname(os.path.abspath(os.path.join(root, file_path)))
-    base = os.path.normpath(os.path.join(importer_dir, specifier))
+    return _js_source_path_exists(root, os.path.join(importer_dir, specifier), asset=asset)
+
+
+def _js_source_path_exists(root: str, target: str, *, asset: bool = False) -> bool:
+    from roam.languages.js_resolution import source_path_candidates
+
+    root = os.path.abspath(root)
+    base = os.path.abspath(target)
     try:
         if os.path.commonpath((root, base)) != root:
             return False
     except ValueError:
         return False
 
-    return any(os.path.isfile(candidate) for candidate in source_path_candidates(base))
+    return (
+        os.path.isfile(base) if asset else any(os.path.isfile(candidate) for candidate in source_path_candidates(base))
+    )
 
 
 def _js_directory_import_resolves(conn: sqlite3.Connection, probe: str) -> bool:
@@ -1313,31 +1408,6 @@ def _js_directory_import_resolves(conn: sqlite3.Connection, probe: str) -> bool:
         ).fetchone()
         is not None
     )
-
-
-def _js_alias_import_resolves(
-    conn: sqlite3.Connection,
-    name: str,
-    aliases: dict[str, list[str]],
-    *,
-    symbol_names: set[str] | None,
-    symbol_qnames: set[str] | None,
-    file_index: _FilePathIndex | None,
-) -> bool:
-    """Resolve a JS/TS import through tsconfig/jsconfig path aliases."""
-    for target in _rewrite_js_alias(name, aliases):
-        probe = target.split("/")[-1].rsplit(".", 1)[0] or target
-        if _check_name_exists(
-            conn,
-            probe,
-            symbol_names=symbol_names,
-            symbol_qnames=symbol_qnames,
-            file_index=file_index,
-        ):
-            return True
-        if _js_directory_import_resolves(conn, probe):
-            return True
-    return False
 
 
 def _probe_name_for_import(name: str, js_deps: frozenset[str] | None) -> str:
@@ -1376,8 +1446,13 @@ def _scan_import_entry(
     if (stdlib_scope or is_py) and _is_stdlib_module(name):
         return _import_scan_entry(file_path, line_num, name, resolved=True)
 
-    if js_deps is not None and name.startswith(("./", "../")):
-        resolved = _js_relative_import_resolves(project_root, file_path, name)
+    # Vite loads the physical asset named before these explicit query suffixes.
+    # Keep the original specifier in the evidence and use exact file identity.
+    resource, _, query = name.partition("?")
+    asset = js_deps is not None and "vite" in js_deps and query in ("raw", "url")
+    specifier = resource if asset else name
+    if js_deps is not None and specifier.startswith(("./", "../")):
+        resolved = _js_relative_import_resolves(project_root, file_path, specifier, asset=asset)
         entry = _import_scan_entry(file_path, line_num, name, resolved=resolved)
         if not resolved:
             entry["suggestions"] = _fts_suggestions(conn, name)
@@ -1386,13 +1461,9 @@ def _scan_import_entry(
     if js_deps is not None and (_is_node_builtin(name) or _js_module_is_declared(name, js_deps)):
         return _import_scan_entry(file_path, line_num, name, resolved=True)
 
-    if js_aliases and _js_alias_import_resolves(
-        conn,
-        name,
-        js_aliases,
-        symbol_names=symbol_names,
-        symbol_qnames=symbol_qnames,
-        file_index=file_index,
+    if any(
+        _js_source_path_exists(project_root, os.path.join(project_root, target), asset=asset)
+        for target in _rewrite_js_alias(specifier, js_aliases)
     ):
         return _import_scan_entry(file_path, line_num, name, resolved=True)
 
@@ -1488,7 +1559,7 @@ def _scan_file_imports(
     is_js_like = lang_lower in ("javascript", "typescript", "tsx", "jsx", "vue", "svelte")
     # Manifest contents and path aliases are cached across scanned JS files.
     js_deps = _nearest_js_dependency_packages(project_root, file_path) if is_js_like else None
-    js_aliases = _js_path_aliases(project_root) if is_js_like else {}
+    js_aliases = _js_path_aliases(project_root, file_path) if is_js_like else {}
     results: list[dict] = []
     seen: set[tuple[str, int]] = set()
 
@@ -1647,6 +1718,9 @@ def verify_imports_for_connection(
     """
     # MCP/in-process clients can edit manifests between calls. Cache repeated
     # per-file reads within this scan, not across independent verification runs.
+    _tsconfig_data.cache_clear()
+    _ts_project.cache_clear()
+    _nearest_js_config.cache_clear()
     _dependency_packages_from_package_json.cache_clear()
     _workspace_root_development_packages.cache_clear()
     _declared_js_dependency_packages.cache_clear()
