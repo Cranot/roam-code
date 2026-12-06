@@ -60,11 +60,7 @@ def _call_target(node):
     return callee.text, members, invoked_builders
 
 
-def _matches_registration(members, invoked_builders, *, namespace, playwright):
-    if namespace:
-        if not members or members[-1] not in ({b"test"} if playwright else _REGISTRARS):
-            return False
-        members = members[:-1]
+def _matches_registration(members, invoked_builders, *, playwright):
     modifiers = {b"describe", b"only", b"skip", b"fixme", b"fail", b"serial", b"parallel"} if playwright else _MODIFIERS
     if not playwright and sum(m in {b"each", b"for", b"skipIf", b"runIf"} for m in members) > invoked_builders:
         return False
@@ -161,13 +157,18 @@ def _registration(statements):
     for statement in statements:
         for local, members, builders in _module_calls(statement):
             for module, name in imports.get(local, ()):
-                namespace = name == b"*"
-                if module == b"vitest" and (namespace or name in _REGISTRARS):
-                    if _matches_registration(members, builders, namespace=namespace, playwright=False):
+                modifiers = members
+                if name == b"*":
+                    if not members:
+                        continue
+                    # The innermost member names the export actually called.
+                    name, modifiers = members[-1], members[:-1]
+                if module == b"vitest" and name in _REGISTRARS:
+                    if _matches_registration(modifiers, builders, playwright=False):
                         result.vitest = True
-                if _matches_registration(members, builders, namespace=namespace, playwright=True):
+                if _matches_registration(modifiers, builders, playwright=True):
                     if module in _PLAYWRIGHT:
-                        result.playwright |= namespace or name == b"test"
+                        result.playwright |= name == b"test"
                     else:
                         result.fixtures.add((module.decode("utf-8"), name))
     return result
@@ -404,8 +405,7 @@ class VitestOwnership:
                 continue
             if target not in self._fixture_exports:
                 self._fixture_exports[target] = _fixture_test_exports(self._read(target), self._languages[target])
-            exports = self._fixture_exports[target]
-            registration.playwright = bool(exports) if name == b"*" else name in exports
+            registration.playwright = name in self._fixture_exports[target]
         registration.fixtures.clear()
         return registration.playwright
 

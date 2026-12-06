@@ -94,6 +94,30 @@ def test_playwright_probes_only_imports_used_for_registration(tmp_path, monkeypa
     assert probes == ["./fixture"]
 
 
+def test_playwright_namespace_uses_the_called_fixture_export(tmp_path):
+    _write(
+        tmp_path,
+        {
+            "package.json": '{"devDependencies":{"@playwright/test":"1"}}',
+            "fixture.ts": "export {test as check} from '@playwright/test'; export function test() {}",
+            "renamed.spec.ts": "import * as fx from './fixture'; fx.check.only('real',()=>{});",
+            "ordinary.spec.ts": "import * as fx from './fixture'; fx.test();",
+            "direct.spec.ts": "import * as pw from '@playwright/test'; pw.test.only('real',()=>{});",
+            "assertion.spec.ts": "import * as pw from '@playwright/test'; pw.expect(1);",
+            "unsupported.spec.ts": "import * as fx from './fixture'; fx.check.extend({});",
+        },
+    )
+    scope = _scope(tmp_path, [])
+    entries = ["renamed", "ordinary", "direct", "assertion", "unsupported"]
+    assert {name: scope.playwright_status(f"{name}.spec.ts") for name in entries} == {
+        "renamed": "confirmed",
+        "ordinary": None,
+        "direct": "confirmed",
+        "assertion": None,
+        "unsupported": None,
+    }
+
+
 def test_shared_vite_probe_keeps_physical_and_indexed_targets_distinct(tmp_path, monkeypatch):
     from roam.languages import vitest_ownership
 
