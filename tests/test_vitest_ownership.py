@@ -36,6 +36,131 @@ def _scope(root, configs):
     return VitestOwnership(root, (p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file()), configs)
 
 
+def test_full_scan_shares_entry_parse_without_changing_source_records(tmp_path, monkeypatch):
+    from roam.languages import js_imports, vitest_ownership
+
+    source = "import {it} from 'vitest'; import {value} from './local'; it('x',()=>value);\n"
+    (tmp_path / "unit.test.ts").write_bytes(source.replace("\n", "\r\n").encode())
+    config = Config("vite.config.ts", ("unit.test.ts",))
+    scope = vitest_ownership.VitestOwnership(tmp_path, ["unit.test.ts"], [config], full_scan=True)
+    parse_modules = js_imports.js_module_specifiers
+    expected_uses = {}
+    expected = parse_modules(source, "typescript", module_uses=expected_uses)
+    calls = []
+
+    def scan(*args, **kwargs):
+        calls.append(args[0])
+        return parse_modules(*args, **kwargs)
+
+    def unexpected_reparse(*args):
+        raise AssertionError("entry registration should use the module scanner's tree")
+
+    monkeypatch.setattr(js_imports, "js_module_specifiers", scan)
+    monkeypatch.setattr(vitest_ownership, "_syntax", unexpected_reparse)
+    assert scope.owners_for("unit.test.ts") == (config,)
+    uses = {}
+    actual = scope.scan_modules("unit.test.ts", source, "typescript", spellings={}, module_uses=uses)
+    assert actual == expected and uses == expected_uses
+    assert calls == [source]
+    # A different snapshot (e.g. BOM-preserving verifier input) must not reuse
+    # the module positions that were computed from the normalized runner input.
+    bom = "\ufeff" + source
+    assert scope.scan_modules("unit.test.ts", bom, "typescript", spellings={}, module_uses={}) == parse_modules(
+        bom, "typescript"
+    )
+    assert calls == [source, bom]
+
+
+def test_playwright_probes_only_imports_used_for_registration(tmp_path, monkeypatch):
+    _write(
+        tmp_path,
+        {
+            "package.json": '{"devDependencies":{"@playwright/test":"1"}}',
+            "browser.spec.ts": "import {value} from './ordinary'; import * as suite from './fixture'; suite.test('x',()=>value());",
+            "ordinary.ts": "export const value = () => true;",
+            "fixture.ts": "export {test} from '@playwright/test';",
+        },
+    )
+    scope = _scope(tmp_path, [])
+    original = scope._target
+    probes = []
+
+    def target(file, spec, config):
+        probes.append(spec)
+        return original(file, spec, config)
+
+    monkeypatch.setattr(scope, "_target", target)
+    assert scope.playwright_status("browser.spec.ts") == "confirmed"
+    assert probes == ["./fixture"]
+
+
+def test_shared_vite_probe_keeps_physical_and_indexed_targets_distinct(tmp_path, monkeypatch):
+    from roam.languages import vitest_ownership
+
+    _write(tmp_path, {"lib/local.ts": "export const value=1;", "lib/asset.svg": "<svg/>"})
+    scope = vitest_ownership.VitestOwnership(tmp_path, ["lib/local.ts"])
+    config = Config("vite.config.ts", ())
+    resolve = vitest_ownership.vite_alias_target
+    probes = []
+
+    def find(root, path, *, asset=False):
+        probes.append((path, asset))
+        return resolve(root, path, asset=asset)
+
+    monkeypatch.setattr(vitest_ownership, "vite_alias_target", find)
+    assert scope.alias_target("lib/local") == scope._target("entry.ts", "@/local", config) == "lib/local.ts"
+    assert scope.alias_target("lib/local", asset=True) is None
+    assert scope._target("entry.ts", "@/asset.svg", config) is None
+    assert scope.alias_target("lib/asset.svg") == "lib/asset.svg"
+    assert probes == [("lib/local", False), ("lib/local", True), ("lib/asset.svg", False)]
+
+
+def test_cached_source_paths_keep_external_helpers_out_of_runner_graph(tmp_path, monkeypatch):
+    import os
+    from pathlib import Path
+
+    from roam.languages.vitest_ownership import VitestOwnership
+
+    root = tmp_path / "project"
+    external = tmp_path / "outside"
+    _write(root, {"lib/leaf.ts": "export const n = 1;"})
+    outside_source = "import '../lib/leaf';"
+    _write(external, {"setup.ts": outside_source})
+    for link, target in [(root / "inside", root / "lib"), (root / "external", external)]:
+        if os.name == "nt":
+            from _winapi import CreateJunction
+
+            CreateJunction(str(target), str(link))
+        else:
+            link.symlink_to(target, target_is_directory=True)
+
+    paths = ["lib/leaf.ts", "inside/leaf.ts", "external/setup.ts", "missing.ts"]
+    config = Config("vite.config.ts", (), setup_files=("external/setup.ts",))
+    scope = VitestOwnership(root, paths, [config], full_scan=True)
+    filtered = VitestOwnership(root, paths, [config])
+    canonical = (root / "lib/leaf.ts").resolve()
+    resolve = Path.resolve
+    resolutions = []
+
+    def observe(path, *args, **kwargs):
+        resolutions.append(path)
+        return resolve(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", observe)
+    assert scope.canonical_source("inside/leaf.ts") == canonical
+    assert scope._read("inside/leaf.ts") == "export const n = 1;"
+    assert resolutions == [root / "inside/leaf.ts"]
+    assert scope.canonical_source("external/setup.ts") is None
+    assert scope._read("external/setup.ts") == ""
+    assert scope.canonical_source("missing.ts") is None
+    assert scope._read("missing.ts") == ""
+    assert resolutions == [root / p for p in ("inside/leaf.ts", "external/setup.ts", "missing.ts")]
+    # A full verifier may already have scanned a file via a directory link.
+    # Its external imports must not grant ownership to local helpers.
+    scope.scan_modules("external/setup.ts", outside_source, "typescript", spellings=None, module_uses=None)
+    assert scope.owners_for("lib/leaf.ts") == filtered.owners_for("lib/leaf.ts") == ()
+
+
 def test_direct_authorship_and_runtime_helper_ancestry(tmp_path):
     config = Config(
         "vite.config.ts", ("suite.test.ts", "browser.test.ts", "example.test.ts", "shadow.test.ts", "builder.test.ts")

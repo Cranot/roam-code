@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import posixpath
 from collections import deque
+from dataclasses import dataclass
 from functools import cached_property
 from pathlib import Path
 
@@ -31,14 +32,14 @@ _MODIFIERS = {b"only", b"skip", b"todo", b"fails", b"concurrent", b"sequential",
 _VALUE_USES = {"value_import", "dynamic_import", "side_effect_import", "value_reexport"}
 
 
-def _registration_call(node, names, namespaces, *, playwright):
-    """Recognize a module-level it(), viTest.describe(), or test.each(...)(...)."""
+def _call_target(node):
+    """Return the base binding, member chain (outside in) and number of builder calls."""
     while node.type in ("parenthesized_expression", "await_expression"):
         node = next((child for child in node.named_children if child.type != "comment"), None)
         if node is None:
-            return False
+            return None
     if node.type != "call_expression":
-        return False
+        return None
     callee = node.child_by_field_name("function")
     members = []
     invoked_builders = 0
@@ -49,30 +50,34 @@ def _registration_call(node, names, namespaces, *, playwright):
         elif callee.type == "member_expression":
             field = callee.child_by_field_name("property")
             if field is None:
-                return False
+                return None
             members.append(field.text)
             callee = callee.child_by_field_name("object")
         else:
             break
     if callee is None or callee.type != "identifier":
-        return False
-    if callee.text in namespaces and members and members[-1] in ({b"test"} if playwright else _REGISTRARS):
-        members.pop()
-    elif callee.text not in names:
-        return False
+        return None
+    return callee.text, members, invoked_builders
+
+
+def _matches_registration(members, invoked_builders, *, namespace, playwright):
+    if namespace:
+        if not members or members[-1] not in ({b"test"} if playwright else _REGISTRARS):
+            return False
+        members = members[:-1]
     modifiers = {b"describe", b"only", b"skip", b"fixme", b"fail", b"serial", b"parallel"} if playwright else _MODIFIERS
     if not playwright and sum(m in {b"each", b"for", b"skipIf", b"runIf"} for m in members) > invoked_builders:
         return False
     return all(member in modifiers for member in members)
 
 
-def _registers(statement, names, namespaces, playwright):
+def _module_calls(statement, shadowed=frozenset()):
     if statement.type == "expression_statement":
-        return any(
-            _registration_call(expr, names, namespaces, playwright=playwright)
-            for expr in statement.named_children
-            if expr.type != "comment"
-        )
+        for expr in statement.named_children:
+            target = _call_target(expr)
+            if target is not None and target[0] not in shadowed:
+                yield target
+        return
     if statement.type not in {
         "for_in_statement",
         "for_statement",
@@ -82,7 +87,7 @@ def _registers(statement, names, namespaces, playwright):
         "while_statement",
         "do_statement",
     }:
-        return False
+        return
     # These blocks execute in module scope, but loop and block declarations
     # can introduce a different local binding under the same test/it spelling.
     shadows = {n.text for n in _pattern_names(statement.child_by_field_name("left"))}
@@ -92,9 +97,9 @@ def _registers(statement, names, namespaces, playwright):
                 shadows.update(n.text for n in _pattern_names(var.child_by_field_name("name")))
         elif child.type in {"function_declaration", "class_declaration"}:
             shadows.update(n.text for n in _pattern_names(child.child_by_field_name("name")))
-    return any(
-        _registers(child, names - shadows, namespaces - shadows, playwright) for child in statement.named_children
-    )
+    shadowed = shadowed | shadows
+    for child in statement.named_children:
+        yield from _module_calls(child, shadowed)
 
 
 def _bindings(statement):
@@ -131,12 +136,16 @@ def _syntax(source, language):
 _PLAYWRIGHT = {b"playwright/test", b"@playwright/test"}
 
 
-def _authored_entry(source, language, *, fixture=None):
-    playwright = fixture is not None
-    if not playwright and "vitest" not in source:
-        return False
-    statements = _syntax(source, language)
-    names, namespaces = set(), set()
+@dataclass
+class _Registration:
+    vitest: bool
+    playwright: bool
+    fixtures: set[tuple[str, bytes]]
+
+
+def _registration(statements):
+    """Classify both runners from one AST, retaining only potentially called fixture exports."""
+    imports = {}
     for stmt in statements:
         if stmt.type != "import_statement" or any(c.type == "type" for c in stmt.children):
             continue
@@ -144,25 +153,24 @@ def _authored_entry(source, language, *, fixture=None):
         if spec is None:
             continue
         module = spec.text[1:-1]
-        if playwright and module in _PLAYWRIGHT:
-            registrars = {b"test"}
-        elif not playwright and module == b"vitest":
-            registrars = _REGISTRARS
-        elif playwright:
-            bindings = list(_bindings(stmt))
-            if not bindings:
-                continue
-            registrars = fixture(module.decode("utf-8"))
-        else:
-            continue
         for name, local in _bindings(stmt):
-            if name in registrars:
-                names.add(local)
-            elif name == b"*" and registrars:
-                namespaces.add(local)
-    if not (names or namespaces):
-        return False
-    return any(_registers(statement, names, namespaces, playwright) for statement in statements)
+            imports.setdefault(local, []).append((module, name))
+    result = _Registration(False, False, set())
+    if not imports:
+        return result
+    for statement in statements:
+        for local, members, builders in _module_calls(statement):
+            for module, name in imports.get(local, ()):
+                namespace = name == b"*"
+                if module == b"vitest" and (namespace or name in _REGISTRARS):
+                    if _matches_registration(members, builders, namespace=namespace, playwright=False):
+                        result.vitest = True
+                if _matches_registration(members, builders, namespace=namespace, playwright=True):
+                    if module in _PLAYWRIGHT:
+                        result.playwright |= namespace or name == b"test"
+                    else:
+                        result.fixtures.add((module.decode("utf-8"), name))
+    return result
 
 
 def _fixture_test_exports(source, language):
@@ -248,16 +256,18 @@ def _named_exports(source, language):
 class VitestOwnership:
     """Lazy, per-scan ownership from the complete index, including on filtered verifications."""
 
-    def __init__(self, root, indexed_paths, configs=None):
+    def __init__(self, root, indexed_paths, configs=None, *, full_scan=False):
         self.root = Path(root).resolve()
         self.files = frozenset(indexed_paths)
         self._configs = None if configs is None else tuple(configs)
+        self._full_scan = full_scan
         self._registrations = {}
         self._reachable = {}
         self._syntax_cache = {}
         self._exports = {}
         self._fixture_exports = {}
         self._resolved = {}
+        self._source_paths: dict[str, Path | None] = {}
 
     @cached_property
     def configs(self):
@@ -275,14 +285,28 @@ class VitestOwnership:
             if (ext := posixpath.splitext(f)[1].lower()) in _LANGUAGES and not f.endswith((".d.ts", ".d.mts", ".d.cts"))
         }
 
+    def canonical_source(self, file: str) -> Path | None:
+        """Resolve an existing indexed source inside the project once per verification."""
+        if file not in self._source_paths:
+            try:
+                path = (self.root / file).resolve(strict=True)
+            except (OSError, RuntimeError, ValueError):
+                path = None
+            self._source_paths[file] = path if path is not None and path.is_relative_to(self.root) else None
+        return self._source_paths[file]
+
     def _read(self, file):
+        path = self.canonical_source(file)
+        if path is None:
+            return ""
         try:
-            full = (self.root / file).resolve()
-            return full.read_text(encoding="utf-8-sig", errors="replace") if full.is_relative_to(self.root) else ""
+            return path.read_text(encoding="utf-8-sig", errors="replace")
         except (OSError, RuntimeError, ValueError):
             return ""
 
-    def scan_modules(self, file, source, language, *, spellings, module_uses, declaration_file=False):
+    def scan_modules(
+        self, file, source, language, *, spellings, module_uses, declaration_file=False, observe_tree=None
+    ):
         """Share scanner evidence with traversals, retaining partial results and original spellings."""
         from roam.languages.js_imports import js_module_specifiers
 
@@ -292,6 +316,8 @@ class VitestOwnership:
             original, uses, error = {}, {}, None
             try:
                 options = {"declaration_file": True} if declaration_file else {}
+                if observe_tree is not None:
+                    options["observe_tree"] = observe_tree
                 records = js_module_specifiers(source, language, spellings=original, module_uses=uses, **options)
             except JsImportSyntaxUnavailable as exc:
                 records, error = exc.records, str(exc)
@@ -304,6 +330,13 @@ class VitestOwnership:
         if error is not None:
             raise JsImportSyntaxUnavailable(error, records)
         return records
+
+    def alias_target(self, replacement, *, asset=False):
+        """Share physical Vite probes between verification and helper reachability for this scan."""
+        key = ("vite", replacement, asset)
+        if key not in self._resolved:
+            self._resolved[key] = vite_alias_target(self.root, replacement, asset=asset)
+        return self._resolved[key]
 
     def _target(self, file, specifier, config):
         if "?" in specifier or "#" in specifier or "\x00" in specifier:
@@ -323,11 +356,12 @@ class VitestOwnership:
             return self._resolved[key]
         if stem is None or stem.startswith("../"):
             return None
-        key = (config is not None, stem)
+        if config is not None:
+            target = self.alias_target(stem)
+            return target if target in self._languages else None
+        key = (False, stem)
         if key not in self._resolved:
-            if config is not None:
-                target = vite_alias_target(self.root, stem)
-            elif stem in self.files:
+            if stem in self.files:
                 target = stem
             else:
                 candidates = [p for p in source_path_candidates(stem) if p in self._languages]
@@ -344,23 +378,40 @@ class VitestOwnership:
             return True
         elif not (config.matches_entry(file) if config.scope_known else config.potential_entry(file)):
             return False
-        key = (file, playwright)
-        if key not in self._registrations:
+        if file not in self._registrations:
+            source = self._read(file)
+            language = self._languages[file]
+            if self._full_scan and file not in self._syntax_cache and language in {"javascript", "typescript", "tsx"}:
+                # The outer verifier will need this file's module uses too. Keep
+                # the compact summaries from this parse, never the tree itself.
+                def observe(_tree, root):
+                    self._registrations[file] = _registration(root.named_children)
 
-            def fixture(spec):
-                target = self._target(file, spec, None)
-                if target is None:
-                    return ()
-                if target not in self._fixture_exports:
-                    self._fixture_exports[target] = _fixture_test_exports(self._read(target), self._languages[target])
-                return self._fixture_exports[target]
-
-            self._registrations[key] = _authored_entry(
-                self._read(file), self._languages[file], fixture=fixture if playwright else None
-            )
-        return self._registrations[key]
+                try:
+                    self.scan_modules(file, source, language, spellings=None, module_uses=None, observe_tree=observe)
+                except JsImportSyntaxUnavailable:
+                    pass  # The verifier still reports the cached syntax failure.
+            if file not in self._registrations:
+                self._registrations[file] = _registration(_syntax(source, language))
+        registration = self._registrations[file]
+        if not playwright:
+            return registration.vitest
+        for spec, name in registration.fixtures:
+            if registration.playwright:
+                break
+            target = self._target(file, spec, None)
+            if target is None:
+                continue
+            if target not in self._fixture_exports:
+                self._fixture_exports[target] = _fixture_test_exports(self._read(target), self._languages[target])
+            exports = self._fixture_exports[target]
+            registration.playwright = bool(exports) if name == b"*" else name in exports
+        registration.fixtures.clear()
+        return registration.playwright
 
     def _neighbors(self, file, config):
+        if self.canonical_source(file) is None:
+            return  # The outer verifier can cache syntax from an external file link.
         cached = self._syntax_cache.get(file)
         if cached is None:
             try:

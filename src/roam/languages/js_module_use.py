@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections import defaultdict
 
 from roam.parser_pack import get_parser
@@ -15,9 +16,11 @@ def _has_type_modifier(node):
     return any(child.type == "type" for child in node.children)
 
 
-def _type_context(node):
+def _type_context(node, *, skip_imports=False):
     while node.parent is not None:
         parent = node.parent
+        if skip_imports and parent.type == "import_statement":
+            return True
         if parent.type in {
             "type_annotation",
             "type_query",
@@ -118,7 +121,7 @@ def _shadow_binding(node):
 
 def _reference_kind(node):
     parent = node.parent
-    if _type_context(node):
+    if _type_context(node, skip_imports=True):
         return None
     if parent.type == "export_specifier":
         statement = parent.parent.parent
@@ -137,33 +140,64 @@ def _reference_kind(node):
     return "value_import"
 
 
+def _binding_scope(name):
+    """Find a declaration binding this exact identifier, including nested patterns."""
+    pattern = name
+    parent = pattern.parent
+    while parent is not None:
+        if parent.type == "pair_pattern":
+            if parent.child_by_field_name("value") != pattern:
+                return None
+        elif parent.type in {"assignment_pattern", "object_assignment_pattern"}:
+            if parent.child_by_field_name("left") != pattern:
+                return None
+        elif parent.type not in {"object_pattern", "array_pattern", "rest_pattern"}:
+            break
+        pattern = parent
+        parent = pattern.parent
+    if parent is None:
+        return None
+    owner = pattern if parent.type == "formal_parameters" else parent
+    declared, scope = _shadow_binding(owner)
+    return scope if declared == pattern else None
+
+
 def _binding_uses(root, names, source):
     """Resolve local references to this region's imported names, respecting nested bindings."""
     refs = defaultdict(list)
     shadows = defaultdict(list)
     binding_positions = set()
     jsx = False
-    pending = [root]
-    while pending:
-        node = pending.pop()
-        if node.type == "import_statement":
+    # Locate spellings in bytes, then prove their syntactic role on the tree.
+    # A name inside a string, property or longer identifier cannot qualify.
+    # Longer alternatives first also handles non-ASCII names with shared prefixes.
+    words = b"|".join(re.escape(name) for name in sorted(names, key=len, reverse=True))
+    tokens = re.compile(rb"(?<![\w$])(?:" + words + rb")(?![\w$])|<")
+    for match in tokens.finditer(source):
+        start, end = match.span()
+        if jsx and source[start:end] == b"<":
             continue
-        jsx |= node.type in {"jsx_opening_element", "jsx_self_closing_element", "jsx_fragment"}
-        pattern, scope = _shadow_binding(node)
-        if pattern is not None:
-            for local in _pattern_names(pattern):
-                if local.text in names:
-                    shadows[local.text].append(scope)
-                    binding_positions.add(local.start_byte)
-        if (
-            node.type in {"identifier", "shorthand_property_identifier"}
-            and node.text in names
-            and node.text == source[node.start_byte : node.end_byte]
-        ):
+        node = root.descendant_for_byte_range(start, end)
+        if node is None:
+            continue
+        if source[start:end] == b"<":
+            while node is not None and node.start_byte == start:
+                if node.type in {"jsx_opening_element", "jsx_self_closing_element", "jsx_fragment"}:
+                    jsx = True
+                    break
+                node = node.parent
+            continue
+        if node.start_byte != start or node.end_byte != end or node.text != source[start:end]:
+            continue
+        if node.type in {"identifier", "type_identifier", "shorthand_property_identifier_pattern"}:
+            scope = _binding_scope(node)
+            if scope is not None:
+                shadows[node.text].append(scope)
+                binding_positions.add(start)
+        if node.type in {"identifier", "shorthand_property_identifier"}:
             kind = _reference_kind(node)
             if kind:
-                refs[node.text].append((node.start_byte, kind))
-        pending.extend(node.named_children)
+                refs[node.text].append((start, kind))
     used = {}
     for name, sites in refs.items():
         kinds = {
@@ -210,17 +244,14 @@ def module_use_tree(content, grammar, tree, *, sites=None):
     if grammar not in {"typescript", "tsx"} or b"import" not in content:
         return tree
     if sites is None:
-        from roam.languages.js_imports import _recover_imports, literal_module_call
+        from roam.languages.js_imports import _module_nodes, _recover_imports, literal_module_call
 
         candidates = []
-        pending = [tree.root_node]
-        while pending:
-            node = pending.pop()
+        for node in _module_nodes(content, tree.root_node):
             if node.type == "call_expression":
                 _, form = literal_module_call(node)
                 if form == "dynamic_import":
                     candidates.append((None, form, node, (node.start_byte, node.end_byte)))
-            pending.extend(node.named_children)
         if tree.root_node.has_error:
             candidates.extend((None, form, None, span) for _, _, form, _, span in _recover_imports(content, tree, 0))
         sites = candidates
@@ -249,10 +280,9 @@ def module_use_tree(content, grammar, tree, *, sites=None):
     return get_parser(grammar).parse(bytes(substitute))
 
 
-def region_module_uses(content, grammar, sfc, tree, sites):
+def region_module_uses(content, grammar, sfc, root, sites):
     """Annotate already-discovered sites; never extend the scanner's row population."""
     typed = grammar in {"typescript", "tsx"}
-    root = module_use_tree(content, grammar, tree, sites=sites).root_node
     resolved_sites = []
     for key, form, node, span in sites:
         if node is None and span and form == "import":

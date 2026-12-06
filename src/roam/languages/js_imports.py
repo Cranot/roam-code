@@ -105,6 +105,7 @@ def _literal_value(raw):
 
 
 _RECOVERY_KEYWORD = re.compile(r"(?<![\w$.])\b(?:import|require)\b")
+_MODULE_KEYWORD = re.compile(rb"\b(?:import|export|require)\b")
 _RECOVERY_CALL = re.compile(r"""(?:import|require)\s*\(\s*(['"])([^'"\n]+)\1\s*\)""")
 _RECOVERY_DECL = re.compile(r"""import\s+(?:\{[^{};]*\}|[\w$]+)\s+from\s*(['"])([^'"\n]+)\1""")
 
@@ -146,8 +147,36 @@ def _recover_imports(source, tree, line_offset):
         yield line + line_offset + 1, match[2], form, (spec_line + line_offset + 1, spec_col), span
 
 
+def _module_nodes(content, root):
+    """Visit module declarations and calls in source order without walking every expression."""
+    if root.has_error:
+        # A recovered declaration can contain missing keywords or split tokens.
+        pending = [root]
+        while pending:
+            node = pending.pop()
+            if node.type in {"import_statement", "export_statement", "call_expression"}:
+                yield node
+            pending.extend(reversed(node.named_children))
+        return
+    for match in _MODULE_KEYWORD.finditer(content):
+        start, end = match.span()
+        token = root.descendant_for_byte_range(start, end)
+        if token is None or token.start_byte != start or token.end_byte != end:
+            continue
+        # Some grammars wrap the anonymous import keyword in a named import
+        # node with the same span. Quotes, comments and properties must never
+        # manufacture a declaration or call.
+        while token is not None and token.start_byte == start and token.end_byte == end:
+            parent = token.parent
+            if parent is not None and parent.type in {"import_statement", "export_statement", "call_expression"}:
+                if parent.start_byte == start or (parent.type == "export_statement" and token.type == "export"):
+                    yield parent
+                break
+            token = parent
+
+
 def js_module_specifiers(
-    source: str, language: str, *, spellings=None, module_uses=None, declaration_file=False
+    source: str, language: str, *, spellings=None, module_uses=None, declaration_file=False, observe_tree=None
 ) -> list[tuple[int, str, str]]:
     """Return original (line, specifier, form) records; optionally annotate their module use."""
     found = {}
@@ -183,11 +212,9 @@ def js_module_specifiers(
             except (DownloadError, LanguageNotFoundError, RuntimeError, LookupError, ValueError) as exc:
                 incomplete.append(str(exc))
                 continue
-            pending = [tree.root_node]
             located = set()
             sites = []
-            while pending:
-                node = pending.pop()
+            for node in _module_nodes(content, tree.root_node):
                 spec = None
                 if node.type in ("import_statement", "export_statement"):
                     spec = _declaration_specifier(node)
@@ -201,18 +228,23 @@ def js_module_specifiers(
                     if module_uses is not None:
                         sites.append((key, form, node, (node.start_byte, node.end_byte)))
                     located.add((spec.start_point.row + offset + 1, spec.start_point.column))
-                pending.extend(reversed(node.named_children))
             if tree.root_node.has_error:
                 for line, raw, form, location, span in _recover_imports(content, tree, offset):
                     if location not in located:
                         key = record(line, raw, form)
                         if module_uses is not None:
                             sites.append((key, form, None, span))
-            if module_uses is not None:
-                from roam.languages.js_module_use import region_module_uses
+            if module_uses is not None or observe_tree is not None:
+                from roam.languages.js_module_use import module_use_tree, region_module_uses
 
-                for key, use in region_module_uses(content, grammar, language in {"vue", "svelte"}, tree, sites):
-                    annotate(key, use)
+                root = module_use_tree(
+                    content, grammar, tree, sites=sites if module_uses is not None else None
+                ).root_node
+                if observe_tree is not None and language not in {"vue", "svelte"}:
+                    observe_tree(tree, root if tree.root_node.has_error else tree.root_node)
+                if module_uses is not None:
+                    for key, use in region_module_uses(content, grammar, language in {"vue", "svelte"}, root, sites):
+                        annotate(key, use)
     except (DownloadError, LanguageNotFoundError, RuntimeError, LookupError, ValueError) as exc:
         incomplete.append(str(exc))
     records = sorted(found, key=lambda row: row[0])

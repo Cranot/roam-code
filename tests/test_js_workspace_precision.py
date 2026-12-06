@@ -59,6 +59,28 @@ def test_workspace_patterns_cannot_escape_project(tmp_path):
     assert vi._declared_js_dependency_packages(str(root)) == frozenset()
 
 
+def test_linked_importer_uses_its_physical_package(tmp_path):
+    from roam.languages.vitest_ownership import VitestOwnership
+
+    root = tmp_path / "workspace"
+    _manifest(root, ".", {"dependencies": {"root-only": "1"}})
+    _manifest(root, "nested", {"dependencies": {"nested-only": "1"}})
+    inside = root / "nested/source.ts"
+    outside = tmp_path / "outside.ts"
+    inside.touch()
+    outside.touch()
+    try:
+        (root / "inside.ts").symlink_to(inside)
+        (root / "outside.ts").symlink_to(outside)
+    except OSError as exc:
+        pytest.skip(f"file symlinks unavailable: {exc}")
+
+    ownership = VitestOwnership(root, ["inside.ts", "outside.ts"])
+    for path, expected in (("inside.ts", {"nested-only"}), ("outside.ts", set())):
+        assert vi._nearest_js_dependency_packages(str(root), path, ownership) == expected
+        assert vi._nearest_js_dependency_packages(str(root), path) == expected
+
+
 def test_repeated_real_scan_refreshes_manifests(project_factory):
     from roam.db.connection import open_db
 

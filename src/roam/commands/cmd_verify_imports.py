@@ -444,15 +444,24 @@ def _workspace_root_development_packages(project_root: str) -> tuple[frozenset[s
     return members, frozenset(development)
 
 
-def _nearest_js_dependency_packages(project_root: str, file_path: str) -> frozenset[str]:
+def _nearest_js_dependency_packages(
+    project_root: str, file_path: str, ownership: VitestOwnership | None = None
+) -> frozenset[str]:
     """Return nearest-package dependencies plus declared workspace root tooling."""
-    root = os.path.realpath(project_root)
-    directory = os.path.dirname(os.path.realpath(os.path.join(root, file_path)))
-    try:
-        if os.path.commonpath((root, directory)) != root:
+    if ownership is not None:
+        # Runner ownership and package membership both follow the physical importer.
+        source = ownership.canonical_source(file_path)
+        if source is None:
             return frozenset()
-    except ValueError:
-        return frozenset()
+        root, directory = str(ownership.root), str(source.parent)
+    else:
+        root = os.path.realpath(project_root)
+        directory = os.path.dirname(os.path.realpath(os.path.join(root, file_path)))
+        try:
+            if os.path.commonpath((root, directory)) != root:
+                return frozenset()
+        except ValueError:
+            return frozenset()
 
     while True:
         package_json = os.path.join(directory, "package.json")
@@ -1430,8 +1439,6 @@ def _probe_name_for_import(name: str, js_deps: frozenset[str] | None) -> str:
 
 def _vitest_alias_entry(ownership: VitestOwnership, file: str, line: int, name: str) -> dict | None:
     """Bind the spelling to an owning runner before probing the mapped file."""
-    from roam.languages.js_resolution import vite_alias_target
-
     specifier, query_mark, query = name.partition("?")
     if not any(config.rewrite(specifier) is not None for config in ownership.configs):
         return None
@@ -1454,7 +1461,7 @@ def _vitest_alias_entry(ownership: VitestOwnership, file: str, line: int, name: 
     owner = owners[0]
     target = None
     if "#" not in specifier and (not query_mark or query in ("raw", "url")):
-        target = vite_alias_target(ownership.root, owner.rewrite(specifier), asset=bool(query_mark))
+        target = ownership.alias_target(owner.rewrite(specifier), asset=bool(query_mark))
     entry = _import_scan_entry(file, line, name, resolved=target is not None)
     entry.update(runner_config=owner.path, runner_resolution=entry["status"], resolution_basis="vitest")
     if target is not None:
@@ -1630,7 +1637,7 @@ def _scan_file_imports(
     lang_lower = (language or "").lower()
     is_js_like = lang_lower in ("javascript", "typescript", "tsx", "jsx", "vue", "svelte")
     # Manifest contents and path aliases are cached across scanned JS files.
-    js_deps = _nearest_js_dependency_packages(project_root, file_path) if is_js_like else None
+    js_deps = _nearest_js_dependency_packages(project_root, file_path, runner_ownership) if is_js_like else None
     js_aliases = _js_path_aliases(project_root, file_path) if is_js_like else {}
     results: list[dict] = []
     seen: set[tuple[str, int]] = set()
@@ -1890,7 +1897,7 @@ def verify_imports_for_connection(
     file_index = _build_file_path_index(conn)
     from roam.languages.vitest_ownership import VitestOwnership
 
-    runner_ownership = VitestOwnership(Path(project_root).resolve(), file_index.paths)
+    runner_ownership = VitestOwnership(Path(project_root).resolve(), file_index.paths, full_scan=not file_filter)
     declared_deps = _declared_dependency_modules(project_root)
     optional_or_self_deps = _optional_or_self_dependency_modules(project_root)
 

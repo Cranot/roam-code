@@ -125,3 +125,31 @@ def test_import_uses_preserve_same_key_collisions_and_generic_call_with_argument
         "./unused-dollar": "elision_dependent",
         "./x": "type_query",
     }
+
+
+def test_module_keywords_and_binding_spellings_require_their_exact_ast_roles():
+    source = """
+import {run} from './prefix'; import {runner} from './longer';
+import {$, café, 重 as 計} from './unicode'; import {shadow} from './bound';
+const story = "require('./quoted') and export from './text'";
+const fake = {require: loader}; fake.require('./member');
+function calc({real: [shadow = 0]}) { return shadow }
+export const result = () => runner() + café + $ + 計;
+export {helper} from './bridge'; const next = import('./dynamic');
+"""
+    assert uses(source) == {
+        "./prefix": "elision_dependent",
+        "./longer": "value_import",
+        "./unicode": "value_import",
+        "./bound": "elision_dependent",
+        "./bridge": "unknown",
+        "./dynamic": "dynamic_import",
+    }
+
+
+def test_scanner_observer_reuses_the_parsed_tree_and_omits_component_regions():
+    seen = []
+    uses("import {x} from './x'; x();", observe_tree=lambda tree, root: seen.append((tree.root_node, root)))
+    assert len(seen) == 1 and seen[0][0] == seen[0][1]
+    uses("<script>import './x'</script>", "vue", observe_tree=lambda *args: seen.append(args))
+    assert len(seen) == 1
