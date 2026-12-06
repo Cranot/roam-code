@@ -21,6 +21,8 @@ import re
 import sqlite3
 import sys
 from collections import defaultdict
+from pathlib import Path
+from typing import TYPE_CHECKING
 
 import click
 
@@ -29,6 +31,9 @@ from roam.commands.resolve import ensure_index
 from roam.db.connection import find_project_root, open_db
 from roam.db.edge_kinds import import_in_clause
 from roam.output.formatter import format_table, json_envelope, to_json
+
+if TYPE_CHECKING:
+    from roam.languages.vitest_ownership import VitestOwnership
 
 # ---------------------------------------------------------------------------
 # Python stdlib module names (for filtering false positives)
@@ -611,12 +616,11 @@ def _ts_project_owns(project: dict, file: str) -> bool:
     )
 
 
-def _js_path_aliases(project_root: str, file_path: str = "") -> dict[str, list[str]]:
-    """Use only the configs that include this importer; ambiguous mappings stay unresolved."""
+def _applicable_js_projects(project_root: str, file_path: str):
+    """Yield the supported project scopes that include the importer."""
     file_path = file_path.replace("\\", "/")
     pending = [_nearest_js_config(project_root, posixpath.dirname(file_path))]
     seen = set()
-    applicable = []
     while pending:
         config = pending.pop()
         if not config or config in seen:
@@ -628,6 +632,13 @@ def _js_path_aliases(project_root: str, file_path: str = "") -> dict[str, list[s
         pending.extend(project.get("references", ()))
         if file_path and not _ts_project_owns(project, file_path):
             continue
+        yield project
+
+
+def _js_path_aliases(project_root: str, file_path: str = "") -> dict[str, list[str]]:
+    """Use only the configs that include this importer; ambiguous mappings stay unresolved."""
+    applicable = []
+    for project in _applicable_js_projects(project_root, file_path):
         base = project.get("base", project.get("paths_base", ""))
         rules = {}
         for key, targets in project.get("paths", {}).items():
@@ -1108,7 +1119,7 @@ class _FilePathIndex:
                 start = j + 1
         self._seg_stems = seg_stems
         self._basenames = basenames
-        self._exact = exact
+        self.paths = exact
         self._seg_stems_by_len: dict[int, list[str]] = defaultdict(list)
         for s in seg_stems:
             self._seg_stems_by_len[len(s)].append(s)
@@ -1139,7 +1150,7 @@ class _FilePathIndex:
         if self._like_set_match(name.lower(), self._basenames, self._basenames_by_len):
             return True
         # path = ? is exact case-sensitive equality.
-        return name in self._exact
+        return name in self.paths
 
     def package_module_match(self, name: str) -> bool:
         """Return True when *name* maps to a package ``__init__.py`` path."""
@@ -1417,6 +1428,56 @@ def _probe_name_for_import(name: str, js_deps: frozenset[str] | None) -> str:
     return name
 
 
+def _vitest_alias_entry(ownership: VitestOwnership, file: str, line: int, name: str) -> dict | None:
+    """Bind the spelling to an owning runner before probing the mapped file."""
+    from roam.languages.js_resolution import vite_alias_target
+
+    specifier, query_mark, query = name.partition("?")
+    if not any(config.rewrite(specifier) is not None for config in ownership.configs):
+        return None
+    owners = ownership.owners_for(file)
+    if not any(config.rewrite(specifier) is not None for config in owners):
+        return None
+    playwright = ownership.playwright_status(file)
+    if len(owners) != 1 or playwright:
+        entry = _import_scan_entry(file, line, name, resolved=False, status="unverifiable")
+        entry.update(
+            reason="ambiguous_runner_config",
+            runner_resolution="ambiguous",
+            runner_configs=sorted(c.path for c in owners),
+        )
+        if playwright == "confirmed":
+            entry["competing_runners"] = ["vitest", "playwright"]
+        elif playwright == "possible":
+            entry["possible_runners"] = ["playwright"]
+        return entry
+    owner = owners[0]
+    target = None
+    if "#" not in specifier and (not query_mark or query in ("raw", "url")):
+        target = vite_alias_target(ownership.root, owner.rewrite(specifier), asset=bool(query_mark))
+    entry = _import_scan_entry(file, line, name, resolved=target is not None)
+    entry.update(runner_config=owner.path, runner_resolution=entry["status"], resolution_basis="vitest")
+    if target is not None:
+        entry["target_path"] = target
+    return entry
+
+
+def _check_project_for_runner_row(row: dict, root: str, aliases: dict, deps: frozenset[str] | None, type_only: bool):
+    """Keep the independent TS project lookup when runner scope cannot settle the import."""
+    name = row["name"]
+    if any(_js_source_path_exists(root, os.path.join(root, target)) for target in _rewrite_js_alias(name, aliases)):
+        row.update(status="resolved", resolution_basis="typescript_project")
+        row.pop("reason", None)
+    elif type_only:
+        row["resolution_basis"] = "typescript_project"
+        if next(_applicable_js_projects(root, row["file"]), None) is None:
+            row.update(status="unverifiable", reason="type_project_unverified")
+        else:
+            declared = deps is not None and (_is_node_builtin(name) or _js_module_is_declared(name, deps))
+            row["status"] = "resolved" if declared else "unresolved"
+            row.pop("reason", None)
+
+
 def _scan_import_entry(
     conn: sqlite3.Connection,
     file_path: str,
@@ -1429,6 +1490,8 @@ def _scan_import_entry(
     unverifiable_scope: bool = False,
     js_deps: frozenset[str] | None,
     js_aliases: dict[str, list[str]],
+    runner_ownership: VitestOwnership | None = None,
+    type_reference: bool = False,
     symbol_names: set[str] | None,
     symbol_qnames: set[str] | None,
     file_index: _FilePathIndex | None,
@@ -1457,6 +1520,13 @@ def _scan_import_entry(
         if not resolved:
             entry["suggestions"] = _fts_suggestions(conn, name)
         return entry
+
+    if runner_ownership is not None and not name.startswith((".", "/", "node:")):
+        runner_row = _vitest_alias_entry(runner_ownership, file_path, line_num, name)
+        if runner_row is not None:
+            if type_reference or runner_row["status"] == "unverifiable":
+                _check_project_for_runner_row(runner_row, project_root, js_aliases, js_deps, type_reference)
+            return runner_row
 
     if js_deps is not None and (_is_node_builtin(name) or _js_module_is_declared(name, js_deps)):
         return _import_scan_entry(file_path, line_num, name, resolved=True)
@@ -1529,6 +1599,7 @@ def _scan_file_imports(
     optional_or_self_deps: frozenset[str] | None = None,
     unreadable: set[str] | None = None,
     unparsed: set[str] | None = None,
+    runner_ownership: VitestOwnership | None = None,
 ) -> list[dict]:
     """Scan a source file for import statements and validate each one.
 
@@ -1590,7 +1661,9 @@ def _scan_file_imports(
     if is_py or lang_lower in _PY_SNIPPET_CONFIG_HOSTS:
         joiner = _ImportStatementJoiner("py")
 
-    def _emit_name(stmt_line: int, name: str, spelling: str | None = None) -> None:
+    def _emit_name(
+        stmt_line: int, name: str, spelling: str | None = None, uses: set[str] | None = None, *, runner_import=False
+    ) -> None:
         key = (name, stmt_line)
         if key in seen:
             return
@@ -1607,6 +1680,8 @@ def _scan_file_imports(
                 unverifiable_scope=unverifiable_scope,
                 js_deps=js_deps,
                 js_aliases=js_aliases,
+                runner_ownership=runner_ownership if runner_import else None,
+                type_reference=bool(uses) and uses <= {"type_query", "inline_type_only", "declaration_only"},
                 symbol_names=symbol_names,
                 symbol_qnames=symbol_qnames,
                 file_index=file_index,
@@ -1616,6 +1691,11 @@ def _scan_file_imports(
         )
         if spelling is not None:
             results[-1].update(name=spelling, resolved_specifier=name)
+        if uses:
+            if len(uses) == 1:
+                results[-1]["import_use"] = next(iter(uses))
+            else:
+                results[-1].update(import_use="mixed", import_uses=sorted(uses))
 
     def _emit_statement(stmt_line: int, stmt_text: str) -> None:
         for name in _extract_import_names_from_line(stmt_text, language):
@@ -1627,15 +1707,34 @@ def _scan_file_imports(
                 from roam.languages.js_imports import JsImportSyntaxUnavailable, js_module_specifiers
 
                 spellings = {}
+                module_uses = {}
+                options = {
+                    "spellings": spellings,
+                    "module_uses": module_uses,
+                    "declaration_file": file_path.lower().endswith((".d.ts", ".d.mts", ".d.cts")),
+                }
                 try:
-                    imports = js_module_specifiers(f.read(), lang_lower, spellings=spellings)
+                    source = f.read()
+                    if runner_ownership is None:
+                        imports = js_module_specifiers(source, lang_lower, **options)
+                    else:
+                        imports = runner_ownership.scan_modules(file_path, source, lang_lower, **options)
                 except JsImportSyntaxUnavailable as exc:
                     if unparsed is not None:
                         unparsed.add(file_path)
                     imports = exc.records
+                by_site = defaultdict(dict)
                 for stmt_line, name, form in imports:
                     if form not in ("import_type", "export_type"):
-                        _emit_name(stmt_line, name, spellings.get((stmt_line, name)))
+                        by_site[stmt_line, name][form] = module_uses.get((stmt_line, name, form), "unknown")
+                for (stmt_line, name), forms in by_site.items():
+                    _emit_name(
+                        stmt_line,
+                        name,
+                        spellings.get((stmt_line, name)),
+                        set(forms.values()),
+                        runner_import="require" not in forms and "commonjs_require" not in forms.values(),
+                    )
                 return results
             prev_stripped = ""
             in_triple: str | None = None
@@ -1789,6 +1888,9 @@ def verify_imports_for_connection(
     # ``files`` per unresolved import) become in-memory set lookups. Semantics
     # are identical to the SQL (see _FilePathIndex docstring).
     file_index = _build_file_path_index(conn)
+    from roam.languages.vitest_ownership import VitestOwnership
+
+    runner_ownership = VitestOwnership(Path(project_root).resolve(), file_index.paths)
     declared_deps = _declared_dependency_modules(project_root)
     optional_or_self_deps = _optional_or_self_dependency_modules(project_root)
 
@@ -1811,6 +1913,7 @@ def verify_imports_for_connection(
             optional_or_self_deps=optional_or_self_deps,
             unreadable=files_unreadable,
             unparsed=syntax_unavailable,
+            runner_ownership=runner_ownership,
         )
         if file_imports:
             files_checked.add(fp)
@@ -1899,11 +2002,10 @@ def verify_imports_for_connection(
     # bucket rather than having to infer it from the file extensions.
     unverifiable_langs = sorted(
         {
-            (_get_file_language(conn, i["file"], lang_by_path=lang_by_path) or "").lower()
+            (_get_file_language(conn, i["file"], lang_by_path=lang_by_path) or "unknown").lower()
             for i in all_imports
-            if i["status"] == "unverifiable"
+            if i["status"] == "unverifiable" and not i.get("reason")
         }
-        - {""}
     )
 
     # Deliberately NOT subtracting ``files_checked``: a file whose source
@@ -2037,6 +2139,7 @@ def verify_imports_cmd(ctx, file_path, include_docs):
                         "name": i["name"],
                         "status": i["status"],
                         "subject": "import",
+                        "reason": i.get("reason"),
                         "language": lang,
                         "suggestions": i.get("suggestions", []),
                     }
@@ -2061,12 +2164,16 @@ def verify_imports_cmd(ctx, file_path, include_docs):
     # finding. It leaves the ``unresolved`` numerator and gets named here.
     unverifiable_note = ""
     if unverifiable_imports:
-        langs = ", ".join(unverifiable_languages) or "unknown"
-        unverifiable_note = (
-            f"{unverifiable_imports} import"
-            f"{'s' if unverifiable_imports != 1 else ''} UNVERIFIABLE "
-            f"(no stdlib/dependency model for {langs})"
-        )
+        reasons = []
+        if unverifiable_languages:
+            reasons.append("no stdlib/dependency model for " + ", ".join(unverifiable_languages))
+        if any(i.get("reason") == "ambiguous_runner_config" for i in imports):
+            reasons.append("multiple runner configurations can own the importer")
+        if any(i.get("reason") == "type_project_unverified" for i in imports):
+            reasons.append("no verified TypeScript project for the type reference")
+        unverifiable_note = f"{unverifiable_imports} import{'s' if unverifiable_imports != 1 else ''} UNVERIFIABLE"
+        if reasons:
+            unverifiable_note += " (" + "; ".join(reasons) + ")"
 
     # Build verdict.
     #
@@ -2119,16 +2226,9 @@ def verify_imports_cmd(ctx, file_path, include_docs):
         # Filter to unresolved for compact JSON; include all if few
         import_records = []
         for i in imports:
-            rec: dict = {
-                "file": i["file"],
-                "line": i["line"],
-                "name": i["name"],
-                "status": i["status"],
-            }
-            if i["suggestions"]:
-                rec["suggestions"] = i["suggestions"]
-            if "resolved_specifier" in i:
-                rec["resolved_specifier"] = i["resolved_specifier"]
+            rec = dict(i)
+            if not rec["suggestions"]:
+                del rec["suggestions"]
             import_records.append(rec)
 
         summary = {
@@ -2149,7 +2249,10 @@ def verify_imports_cmd(ctx, file_path, include_docs):
         # byte-identical to what consumers already parse.
         if unverifiable_imports:
             summary["unverifiable"] = unverifiable_imports
-            summary["incomplete_reasons"] = ["no_stdlib_model_for_language: " + ", ".join(unverifiable_languages)]
+            reasons = sorted({i["reason"] for i in imports if i["status"] == "unverifiable" and i.get("reason")})
+            if unverifiable_languages or not reasons:
+                reasons.append("no_stdlib_model_for_language: " + ", ".join(unverifiable_languages))
+            summary["incomplete_reasons"] = reasons
         payload: dict = {"imports": import_records}
         if unverifiable:
             payload["unverifiable_files"] = unverifiable_files
@@ -2204,11 +2307,12 @@ def verify_imports_cmd(ctx, file_path, include_docs):
     if unverifiable_imports:
         click.echo()
         click.echo(f"  {unverifiable_note}")
-        click.echo(
-            "  roam has no standard-library or package-manager model for "
-            "these languages, and the index does not contain one — so "
-            "'not in the index' is not evidence the import is wrong."
-        )
+        if unverifiable_languages:
+            click.echo(
+                "  roam has no standard-library or package-manager model for "
+                "these languages, and the index does not contain one — so "
+                "'not in the index' is not evidence the import is wrong."
+            )
         shown = [i for i in imports if i["status"] == "unverifiable"]
         for i in shown[:10]:
             click.echo(f"    - {i['file']}:{i['line']}  {i['name']}")

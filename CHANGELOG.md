@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- Import verification resolves supported Vitest aliases in test entries and reachable helpers. Results identify the runner config, target file, and import use, including type queries and imports that a transformer can erase.
 - Verify lists impacted tests that still need a native runner or type checker. Its report preserves any pytest failures or passes from the same change.
 - Python call graphs track supported calls through `self`, closures and zero-argument `super()`. Affected-test selection can follow a local subclass to a base class explicitly re-exported by a package. Run `roam index` after upgrading to refresh existing Python edges.
 - Import verification uses the importing TypeScript project's path aliases. For projects that declare Vite it also checks the physical files named by `?raw` and `?url` imports.

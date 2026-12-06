@@ -1181,6 +1181,7 @@ def _unresolved_import_violations(conn, file_ids: list[int]) -> tuple[list[dict]
         reset_import_scan_caches,
     )
     from roam.db.connection import batched_in, find_project_root
+    from roam.languages.vitest_ownership import VitestOwnership
 
     rows = batched_in(conn, "SELECT id, path, file_role FROM files WHERE id IN ({ph})", file_ids)
     paths = [r["path"] for r in rows if r["file_role"] != "test" and _is_import_resolution_source_path(r["path"])]
@@ -1196,6 +1197,7 @@ def _unresolved_import_violations(conn, file_ids: list[int]) -> tuple[list[dict]
         if r["qualified_name"]:
             symbol_qnames.add(r["qualified_name"])
     file_index = _build_file_path_index(conn)
+    runner_ownership = VitestOwnership(Path(project_root).resolve(), file_index.paths)
     declared = _declared_dependency_modules(project_root)
     out: list[dict] = []
     unverifiable: set[str] = set()
@@ -1210,9 +1212,12 @@ def _unresolved_import_violations(conn, file_ids: list[int]) -> tuple[list[dict]
             declared_deps=declared,
             unreadable=unverifiable,
             unparsed=unverifiable,
+            runner_ownership=runner_ownership,
         ):
             if imp.get("status") == "unresolved":
                 out.append(_unresolved_violation(imp))
+            elif imp.get("status") == "unverifiable" and imp.get("reason"):
+                unverifiable.add(path)
     return out, sorted(unverifiable)
 
 

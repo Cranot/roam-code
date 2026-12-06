@@ -2,7 +2,38 @@
 
 from __future__ import annotations
 
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
+
+# Vite 7's DEFAULT_EXTENSIONS probes these 7 suffixes in declaration order.
+_VITE_EXTENSIONS = (".mjs", ".js", ".mts", ".ts", ".jsx", ".tsx", ".json")
+
+
+def vite_alias_target(root: Path, replacement: str, *, asset: bool = False) -> str | None:
+    """Find a repository file using Vite's default local-file lookup, in order."""
+    try:
+        base = (root / replacement).resolve()
+    except (OSError, RuntimeError, ValueError):
+        return None
+    if not base.is_relative_to(root):
+        return None
+    candidates = [base]
+    if not asset:
+        if base.suffix in {".js", ".mjs", ".cjs", ".jsx"}:
+            candidates.append(base.with_suffix(base.suffix.replace("js", "ts")))
+            if base.suffix == ".js":
+                candidates.append(base.with_suffix(".tsx"))
+        candidates.extend(Path(str(base) + ext) for ext in _VITE_EXTENSIONS)
+        # A package manifest can choose a different entry under exports or main.
+        if base.is_dir() and not (base / "package.json").exists():
+            candidates.extend(base / ("index" + ext) for ext in _VITE_EXTENSIONS)
+    for candidate in candidates:
+        if candidate.is_file():
+            try:
+                path = candidate.resolve()
+            except (OSError, RuntimeError, ValueError):
+                return None
+            return path.relative_to(root).as_posix() if path.is_relative_to(root) else None
+    return None
 
 
 def source_path_candidates(path: str) -> tuple[str, ...]:

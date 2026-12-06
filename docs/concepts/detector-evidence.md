@@ -291,6 +291,28 @@ Conflicting project mappings stay unresolved. For a project that declares Vite,
 explicit `?raw` and `?url` imports require the named file on disk. A project's
 bundler can supply additional aliases outside the TypeScript configuration.
 
+For Vitest, `verify-imports` reads supported literal aliases from the active
+runner config. It checks the config's collection rules and looks for a call
+that registers a Vitest test or suite. Setup files and helpers reached through
+supported value imports can inherit that config. Filename overlap with a
+Playwright test pattern alone supplies no ownership evidence. When two
+runners or configs can own a helper, the row is `unverifiable` and the scan
+reports partial coverage.
+
+On a resolved runner alias, `runner_config` identifies the config and
+`target_path` identifies the repository file. The separate `import_use`
+field describes the source expression. For example, `dynamic_import` is a
+value-level import expression, `type_query` is a type-level reference, and
+`elision_dependent` is an import whose emission depends on the transformer
+or compiler settings. A resolved target establishes a file path. Runtime
+execution and TypeScript project membership require separate evidence.
+For a type query, `runner_resolution` describes the runner lookup and
+`status` describes the type-side check. A Vitest mapping can succeed while
+the type reference is unresolved in its TypeScript project or unverifiable
+outside a recognized project. `target_path` always names the runner's file.
+Roam reads these configs statically. Computed or plugin-defined aliases
+and CommonJS `require` calls receive no Vitest alias attribution.
+
 `verify-imports` and `orphan-imports` read literal JS and TS module
 specifiers from source. In Vue and Svelte they inspect executable script
 regions. A quoted example or comment can name a real module without creating

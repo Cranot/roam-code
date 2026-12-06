@@ -90,6 +90,7 @@
 <h2>[Unreleased]</h2>
 <h3>Fixed</h3>
 <ul>
+<li>Import verification resolves supported Vitest aliases in test entries and reachable helpers. Results identify the runner config, target file, and import use, including type queries and imports that a transformer can erase.</li>
 <li>Verify lists impacted tests that still need a native runner or type checker. Its report preserves any pytest failures or passes from the same change.</li>
 <li>Python call graphs track supported calls through <code>self</code>, closures and zero-argument <code>super()</code>. Affected-test selection can follow a local subclass to a base class explicitly re-exported by a package. Run <code>roam index</code> after upgrading to refresh existing Python edges.</li>
 <li>Import verification uses the importing TypeScript project's path aliases. For projects that declare Vite it also checks the physical files named by <code>?raw</code> and <code>?url</code> imports.</li>

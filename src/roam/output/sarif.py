@@ -6700,6 +6700,10 @@ def verify_imports_to_sarif(findings: list[dict]) -> dict:
                 "file is in the index but could not be read — its imports "
                 "were never checked; refresh the index and re-run"
             )
+        elif kind == "unverifiable-import" and f.get("reason") == "ambiguous_runner_config":
+            rationale = "multiple runner configurations can own this importer; the applicable alias is uncertain"
+        elif kind == "unverifiable-import" and f.get("reason") == "type_project_unverified":
+            rationale = "the runner alias has been checked; the type reference has no verified TypeScript project"
         elif kind == "unverifiable-import":
             rationale = (
                 "no standard-library or package-manager model for this "

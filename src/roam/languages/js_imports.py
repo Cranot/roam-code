@@ -120,6 +120,7 @@ def _recover_imports(source, tree, line_offset):
     text = source.decode("utf-8", errors="replace")
     code = _strip_js_strings_and_comments(text)
     starts = [0, *(match.end() for match in re.finditer("\n", text))]
+    byte_starts = [0, *(match.end() for match in re.finditer(b"\n", source))]
     for word in _RECOVERY_KEYWORD.finditer(code):
         pos = word.start()
         prev = pos - 1
@@ -140,11 +141,15 @@ def _recover_imports(source, tree, line_offset):
         spec_pos = match.start(1)
         spec_line = bisect_right(starts, spec_pos) - 1
         spec_col = len(text[starts[spec_line] : spec_pos].encode("utf-8"))
-        yield line + line_offset + 1, match[2], form, (spec_line + line_offset + 1, spec_col)
+        begin = byte_starts[line] + col
+        span = begin, begin + len(match[0].encode("utf-8"))
+        yield line + line_offset + 1, match[2], form, (spec_line + line_offset + 1, spec_col), span
 
 
-def js_module_specifiers(source: str, language: str, *, spellings=None) -> list[tuple[int, str, str]]:
-    """Return original (opening line, module specifier, form) in source order."""
+def js_module_specifiers(
+    source: str, language: str, *, spellings=None, module_uses=None, declaration_file=False
+) -> list[tuple[int, str, str]]:
+    """Return original (line, specifier, form) records; optionally annotate their module use."""
     found = {}
     incomplete = []
 
@@ -153,11 +158,22 @@ def js_module_specifiers(source: str, language: str, *, spellings=None) -> list[
         found[line, name, form] = None
         if spellings is not None and name != raw:
             spellings[line, name] = raw
+        return line, name, form
+
+    def annotate(key, use):
+        if declaration_file and use not in {"explicit_type_only", "inline_type_only", "type_query"}:
+            use = "declaration_only"
+        if module_uses.get(key, use) != use:
+            use = "declaration_only" if declaration_file else "unknown"
+        module_uses[key] = use
 
     try:
         for content, grammar, offset in _script_regions(source.encode("utf-8"), language):
             if grammar == "external":
-                found[offset + 1, unescape(content.decode("utf-8")), "import"] = None
+                key = offset + 1, unescape(content.decode("utf-8")), "import"
+                found[key] = None
+                if module_uses is not None:
+                    annotate(key, "side_effect_import")
                 continue
             if grammar == "unsupported":
                 incomplete.append(f"unsupported script language {content.decode('utf-8')}")
@@ -169,6 +185,7 @@ def js_module_specifiers(source: str, language: str, *, spellings=None) -> list[
                 continue
             pending = [tree.root_node]
             located = set()
+            sites = []
             while pending:
                 node = pending.pop()
                 spec = None
@@ -180,13 +197,22 @@ def js_module_specifiers(source: str, language: str, *, spellings=None) -> list[
                 elif node.type == "call_expression":
                     spec, form = literal_module_call(node)
                 if spec is not None:
-                    record(node.start_point.row + offset + 1, spec.text[1:-1].decode("utf-8"), form)
+                    key = record(node.start_point.row + offset + 1, spec.text[1:-1].decode("utf-8"), form)
+                    if module_uses is not None:
+                        sites.append((key, form, node, (node.start_byte, node.end_byte)))
                     located.add((spec.start_point.row + offset + 1, spec.start_point.column))
                 pending.extend(reversed(node.named_children))
             if tree.root_node.has_error:
-                for line, raw, form, location in _recover_imports(content, tree, offset):
+                for line, raw, form, location, span in _recover_imports(content, tree, offset):
                     if location not in located:
-                        record(line, raw, form)
+                        key = record(line, raw, form)
+                        if module_uses is not None:
+                            sites.append((key, form, None, span))
+            if module_uses is not None:
+                from roam.languages.js_module_use import region_module_uses
+
+                for key, use in region_module_uses(content, grammar, language in {"vue", "svelte"}, tree, sites):
+                    annotate(key, use)
     except (DownloadError, LanguageNotFoundError, RuntimeError, LookupError, ValueError) as exc:
         incomplete.append(str(exc))
     records = sorted(found, key=lambda row: row[0])
