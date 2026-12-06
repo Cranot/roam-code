@@ -12,6 +12,7 @@ from pathlib import Path
 from roam.languages.js_imports import JsImportSyntaxUnavailable, _literal_value
 from roam.languages.js_module_use import _pattern_names, module_use_tree
 from roam.languages.js_resolution import source_path_candidates, vite_alias_target
+from roam.observability import log_swallowed
 from roam.parser_pack import DownloadError, LanguageNotFoundError, get_parser
 
 # The module scanner reads 8 JS/TS suffixes and the script regions of 2 component formats.
@@ -390,8 +391,8 @@ class VitestOwnership:
 
                 try:
                     self.scan_modules(file, source, language, spellings=None, module_uses=None, observe_tree=observe)
-                except JsImportSyntaxUnavailable:
-                    pass  # The verifier still reports the cached syntax failure.
+                except JsImportSyntaxUnavailable as exc:
+                    log_swallowed("vitest_ownership.registration_syntax", exc)
             if file not in self._registrations:
                 self._registrations[file] = _registration(_syntax(source, language))
         registration = self._registrations[file]
@@ -416,8 +417,9 @@ class VitestOwnership:
         if cached is None:
             try:
                 self.scan_modules(file, self._read(file), self._languages[file], spellings=None, module_uses=None)
-            except JsImportSyntaxUnavailable:
-                pass  # The cache retains verified regions of partially supported files.
+            except JsImportSyntaxUnavailable as exc:
+                # The cache retains verified regions of partially supported files.
+                log_swallowed("vitest_ownership.neighbor_syntax", exc)
             cached = self._syntax_cache[file]
         _, modules, _, uses, _ = cached
         for row in modules:

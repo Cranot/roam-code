@@ -9,6 +9,7 @@ from functools import lru_cache
 from pathlib import Path, PurePosixPath
 
 from roam._glob_match import _expand_braces, _regex_preserving_doublestar_segments
+from roam.observability import log_swallowed
 from roam.output.test_commands import _VITEST_DEFAULT_EXCLUDES, _config_patterns, _script_commands, _script_invocations
 from roam.parser_pack import DownloadError, LanguageNotFoundError, get_parser
 
@@ -675,8 +676,8 @@ def discover_vitest_configs(root: Path, files) -> tuple[VitestConfig, ...]:
                             and segments[0][0] in {"vitest", "node", "npx", "npm", "pnpm", "yarn", "bun", "bunx"}
                         ):
                             invocations.update(_invocation(_script_invocations(command)))
-                    except ValueError:
-                        pass
+                    except ValueError as exc:
+                        log_swallowed("vitest_config.package_script", exc)
         except _ERRORS:
             continue
         active = {package / spec: "package" for spec, supported in invocations if spec and package / spec in owned}
