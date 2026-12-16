@@ -128,6 +128,51 @@
     </div>
   </section>
 
+  <section class="field-test" id="saved-field" aria-labelledby="saved-field-heading">
+    <div>
+      <p class="eyebrow">Django CRM · No install</p>
+      <h2 id="saved-field-heading">Both updates say “success.” Would you accept both?</h2>
+      <p>Imagine editing two leads. You set the hours to 4 and leave severity untouched.
+        Each request returns HTTP 200. Compare the records after reloading.</p>
+      <div class="field-pair">
+        <article>
+          <p class="eyebrow">Public test</p>
+          <h3>Severity started at S1</h3>
+          <p>After reload <strong>4 hours · S1</strong></p>
+          <details class="route-check">
+            <summary>Accept the first update?</summary>
+            <p><strong>Yes.</strong> The hours changed and the severity stayed the same.
+              An implementation that always writes S1 would also pass this check.</p>
+          </details>
+          <p>This is the expected result in
+            <a href="https://github.com/django-crm/django-crm/blob/f63fe8cf22bd818cea45427b48ef59da24206ff1/backend/leads/tests/test_custom_fields.py#L131-L149">Django CRM’s update test</a>.
+            We read the source and did not run the test.</p>
+        </article>
+        <article>
+          <p class="eyebrow">Our variation</p>
+          <h3>Severity started at S2</h3>
+          <p>After reload <strong>4 hours · S1</strong></p>
+          <details class="route-check">
+            <summary>Accept the second update?</summary>
+            <p><strong>No.</strong> The lead lost its original severity. Expect 4 hours and S2.
+              Changing just the starting value exposes a reset to S1.</p>
+          </details>
+          <p>This second result is hypothetical. We have no evidence of this bug in Django CRM.</p>
+        </article>
+      </div>
+      <details class="route-check">
+        <summary>How can my agent check this in our code?</summary>
+        <p>Use <a href="/setup#first-result">Roam to trace callers</a> of the function that
+          validates the edit. Follow the update through to the save. Search for endpoint
+          tests independently, since the call graph can miss framework connections.</p>
+        <p>Run the same edit with two different starting values in a test environment.
+          Reload both records. Hand the next reviewer the test command, the expected
+          values and what you observed. If you could not run a check, mark it unverified.</p>
+      </details>
+      <p>Preparing a handover? <a href="/pricing#handover">Tell us which rule the next team needs to check.</a></p>
+    </div>
+  </section>
+
   <section class="whats-in section-intro-tight" id="categories">
     <div class="whats-in-inner whats-in-inner--wide">
       <h2>Different tools, connected jobs</h2>

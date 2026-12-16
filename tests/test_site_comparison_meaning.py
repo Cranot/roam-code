@@ -45,6 +45,28 @@ def test_compare_opening_offers_free_setup_before_reference_material():
     assert "definition and references" in _page("setup.html")
 
 
+def test_saved_field_exercise_distinguishes_the_public_test_from_the_counterexample():
+    from tests.test_homepage_contract import HomepageParser, normalized
+
+    page = HomepageParser(_page("compare.html"))
+    exercise = next(node for node in page.root.find("section") if node.attrs.get("id") == "saved-field")
+    public, proposed = exercise.find("article")
+    pinned = "https://github.com/django-crm/django-crm/blob/f63fe8cf22bd818cea45427b48ef59da24206ff1/"
+    assert pinned + "backend/leads/tests/test_custom_fields.py#L131-L149" in {
+        link.attrs["href"] for link in public.find("a")
+    }
+    assert "did not run" in normalized(public.text())
+    assert "our variation" in normalized(proposed.text()).lower()
+    for card, initial, verdict in [(public, "S1", "Yes"), (proposed, "S2", "No")]:
+        assert initial in next(card.find("h3")).text()
+        assert "4 hours" in normalized(card.text()) and "S1" in normalized(card.text())
+        answer = next(card.find("details"))
+        assert "open" not in answer.attrs and normalized(next(answer.find("summary")).text())
+        assert normalized(next(answer.find("p")).text()).startswith(verdict)
+    for name in ("index.html", "pricing.html", "llms.txt"):
+        assert "/compare#saved-field" in _page(name)
+
+
 def test_atlas_opening_identifies_custom_website_view():
     header = re.search(r'<header class="atlas-heading">(.*?)</header>', _page("explore.html"), re.S).group(1)
     assert "custom website view" in header

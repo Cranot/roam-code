@@ -15,6 +15,7 @@ after a change when their workflow is configured to do so.
 
 - Confirm the intended checkout and index freshness. If an index write is appropriate, run `roam index` in the repository root.
 - Pick a known function and substitute its name for SYMBOL in `roam --json impact SYMBOL`. Inspect the resolved definition and one reported caller in source. Treat partial, truncated, ambiguous or empty results as reasons to investigate further.
+- For a change that should preserve stored data, search for endpoint tests independently of the call graph. In a test environment, repeat the same edit from two different starting values and reload both records. Report the expected and observed values separately. Mark checks you could not run as unverified. See the [Django CRM example and our proposed second case](https://roam-code.com/compare#saved-field).
 - Use the [agent contract](https://roam-code.com/docs/agent-contract#canonical-envelope) to interpret the response. For a [captured example](https://roam-code.com/data/examples/checkout-impact-2026-09-13.json), compare the reported callers with the [illustrative checkout](https://roam-code.com/#home-example-heading).
 
 Configured evidence workflows can collect portable change evidence for review.
