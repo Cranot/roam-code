@@ -32,9 +32,15 @@ def test_comparison_keeps_agent_access_and_category_clear():
 
 
 def test_compare_opening_offers_free_setup_before_reference_material():
-    header = re.search(r'<header class="hero">(.*?)</header>', _page("compare.html"), re.S).group(1)
-    assert re.search(r'<a href="/setup" class="btn-primary">[^<]*free', header)
-    assert "/setup#first-result" in header
+    from tests.test_homepage_contract import HomepageParser, normalized
+
+    header = next(HomepageParser(_page("compare.html")).root.find("header"))
+    actions = next(node for node in header.find("p") if "hero-ctas" in node.attrs.get("class", "").split())
+    links = list(actions.find("a"))
+    assert links[0].attrs["href"] == "/setup"
+    assert "btn-primary" in links[0].attrs["class"].split()
+    assert "free" in normalized(links[0].text()).lower()
+    assert any(link.attrs.get("href") == "/setup#first-result" for link in links)
     assert 'id="first-result"' in _page("setup.html")
     assert "definition and references" in _page("setup.html")
 
