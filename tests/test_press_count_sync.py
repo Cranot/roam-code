@@ -115,7 +115,14 @@ def test_homepage_example_action_reaches_captured_output_without_replacing_the_m
         node for node in page.root.find("section") if node.attrs.get("aria-labelledby") == "home-example-heading"
     )
     assert any(node.attrs.get("id") == "home-example-heading" for node in section.find("h2"))
-    details = list(section.find("details"))
+    choices = next(node for node in section.find("div") if node.attrs.get("class") == "review-path")
+    assert [code.text() for item in choices.find("summary") for code in item.find("code")] == [
+        "place_order",
+        "preview_order",
+        "apply_discount",
+    ]
+    assert "suggested tests" in normalized(choices.text())
+    details = [node for node in section.find("details") if node.attrs.get("class") == "home-output"]
     assert len(details) == 1
     assert "Selected fields from roam --json impact calculate_total" in normalized(details[0].text())
     assert any(

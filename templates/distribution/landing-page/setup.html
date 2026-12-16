@@ -72,23 +72,26 @@
 
   <main tabindex="-1" id="main">
 
-  <header class="hero">
+  <header class="hero route-hero">
     <div class="hero-inner">
+      <div class="route-intro">
       <p class="eyebrow">Setup</p>
       <h1 class="hero-headline">
         <strong>Connect Roam to your coding agent.</strong>
       </h1>
       <p class="hero-subhead">
-        Give your agent code connections and free static checks it can use
-        to explore a project, evaluate an approach, or check a change.
-        Install the tools, index your project, then
-        follow your agent’s connection guide. Full reference docs live at
-        <a href="/docs/">roam-code.com/docs</a>.
+        Start with one function you know. Ask your agent to find its callers,
+        then open a source file to check the answer. You can use the CLI
+        directly or connect through MCP.
       </p>
-      <div class="hero-ctas">
-        <a class="btn-primary" href="#install-cli">Install the agent tools</a>
-        <a class="btn-secondary" href="#first-result">Already connected? Try a task</a>
+      <p class="hero-trust-strip">Python 3.11+ · Git · Free local analysis</p>
       </div>
+      <aside class="route-panel" aria-label="Choose your starting point">
+          <p>Choose your starting point</p>
+          <a href="#install-cli"><span>01</span><div><strong>I’m starting from scratch</strong><small>Install Roam and index one repository.</small></div><b aria-hidden="true">→</b></a>
+          <a href="#install-mcp"><span>02</span><div><strong>I already have Roam</strong><small>Connect your coding agent and set its workflow.</small></div><b aria-hidden="true">→</b></a>
+          <a href="#first-result"><span>03</span><div><strong>My agent is connected</strong><small>Compare one result with a file you know.</small></div><b aria-hidden="true">→</b></a>
+        </aside>
     </div>
   </header>
 
@@ -174,6 +177,11 @@
       <p>Use the actual function name. Check that the result points into the intended
         project and inspect a returned reference in the source. An empty or incomplete
         result is something to investigate, not proof that the function has no callers.</p>
+      <details class="route-check">
+        <summary>What if my agent missed a caller?</summary>
+        <p>Check which repository the agent opened. Refresh the index with <code>roam index</code> and repeat the query. If the caller is still missing, inspect the import or dynamic dispatch in the source and record the gap. Keep the relevant test in your plan.</p>
+        <a href="/docs/agent-contract#canonical-envelope">Read the fields behind a result</a>
+      </details>
       <p>Follow the <a href="/docs/integration-tutorials#validate-connection">first-result checklist</a>
         for connection checks and recovery steps. Then use Roam on your next code
         question; refresh the index with <code>roam index</code> after changes.</p>

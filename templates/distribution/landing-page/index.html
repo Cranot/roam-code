@@ -115,7 +115,7 @@
       <div class="home-intro">
         <p class="home-eyebrow"><span class="signal" aria-hidden="true"></span> Local code intelligence</p>
         <h1>Give your agent<br><em>a code map.</em></h1>
-        <p class="home-lede">Before an edit, ask what it could affect. With Roam, coding agents can query connections between files and functions, compare code patterns with alternatives from the algorithm catalog and run free static checks locally.</p>
+        <p class="home-lede">See what a change could affect. Roam indexes connections between files and functions so coding agents can query callers, compare patterns with alternatives from the algorithm catalog and rerun free static checks locally.</p>
         <div class="home-actions">
           <a class="home-button" href="#install">Set up your agent <span aria-hidden="true">↓</span></a>
           <a class="home-text-link" href="#home-example-heading">See a real example <span aria-hidden="true">↓</span></a>
@@ -145,12 +145,21 @@
 
     <div class="home-basics">
       <ul class="home-wrap" aria-label="Roam at a glance">
-        <li><a href="#try">Try a handover ↓</a></li><li>Free CLI + MCP tools</li><li>Windows, macOS &amp; Linux</li><li>28 languages</li><li>Apache 2.0</li>
+        <li><a href="#try">Try a handover ↓</a></li><li><a href="/docs/agent-contract">Working with an agent?</a></li><li>Free CLI + MCP tools</li><li>Windows, macOS &amp; Linux</li><li>28 languages</li><li>Apache 2.0</li>
       </ul>
     </div>
 
     <section class="home-section home-wrap home-example-section" aria-labelledby="home-example-heading">
-      <div class="home-example-intro"><p class="home-eyebrow">01 / Trace a change</p><h2 id="home-example-heading">Change a price.<br>Who calls the code?</h2><p>A pricing change can affect checkout, previews, and discounts. Roam traces the indexed callers and returns their code locations, giving your agent a starting point for checking the change.</p><a class="home-text-link" href="#how-it-works">See more questions Roam can answer <span aria-hidden="true">↓</span></a><p class="home-small">Your agent can query the same local index again after you refresh it.</p></div>
+      <div class="home-example-intro"><p class="home-eyebrow">01 / Trace a change</p><h2 id="home-example-heading">Change a price.<br>Who calls the code?</h2><p>A pricing change can affect checkout, previews, and discounts. Roam traces the indexed callers and returns their code locations, giving your agent a starting point for checking the change.</p><a class="home-text-link" href="#how-it-works">See more questions Roam can answer <span aria-hidden="true">↓</span></a><p class="home-small">Your agent can query the same local index again after you refresh it.</p>
+        <div class="review-path">
+          <h3>What would you check first?</h3>
+          <p>Imagine the rounding rule changes. Pick a caller to plan a test.</p>
+          <details><summary>Checkout <code>place_order</code></summary><p>Use a price on a rounding boundary. Compare the amount charged with the amount stored on the order.</p></details>
+          <details><summary>Preview <code>preview_order</code></summary><p>Preview the same basket, then place the order. Do the displayed and final totals agree?</p></details>
+          <details><summary>Discounts <code>apply_discount</code></summary><p>Choose a discount that produces a fraction of a cent. Check when the agreed rule says to round.</p></details>
+          <p>These are suggested tests. The captured result identifies callers. It cannot tell you the intended rounding rule.</p>
+        </div>
+      </div>
       <figure class="home-map" aria-labelledby="map-title">
         <div class="home-map-heading"><span class="home-map-dot" aria-hidden="true"></span> Before your agent changes a function.</div>
         <div class="home-map-body">
@@ -233,6 +242,7 @@
         <p class="home-eyebrow">Try a handover · No install</p>
         <h2 id="trial-heading">Which release would you accept?</h2>
         <p>Your team ordered <code>2.0.0</code>. An automated test checks that the package and release job agree. Pick a pair to reveal what that test can tell you.</p>
+        <p class="trial-lesson"><strong>Try this with your agent</strong> “Read the version from the original request. Compare it separately with the package, the release job and the built artifact. List anything you could not verify.”</p>
       </div>
       <div class="trial-options">
         <p>Package <span aria-hidden="true">/</span> release job</p>

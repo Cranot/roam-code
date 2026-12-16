@@ -3465,3 +3465,98 @@ footer a { color: #fff; }
     grid-template-columns: 1fr;
   }
 }
+
+/* Task navigation on the setup, guides and service pages. */
+@media screen {
+  .hero.route-hero {
+    padding-block: clamp(2.5rem, 5vw, 5.5rem);
+    background: linear-gradient(119deg,#faf8f2 26%,#e0f3e9);
+  }
+  .route-hero .hero-inner {
+    display:grid;
+    grid-template-columns:minmax(0,1.18fr) minmax(0,1fr);
+    gap:clamp(2rem,5vw,5rem);
+    text-align:left;
+    align-items:center;
+  }
+  .route-intro > :is(.hero-headline,.eyebrow,.hero-subhead,.hero-trust-strip,.honest-banner,.selling-example-note) {
+    max-width:none;
+    margin-inline:0;
+    text-align:left;
+  }
+  .route-intro .hero-headline {
+    font-size:clamp(2.3rem,4.35vw,4.875rem);
+    letter-spacing:-.055em;
+    line-height:1.04;
+    text-wrap:balance;
+  }
+  .route-intro .hero-headline strong { color:#102827; }
+  .route-intro .eyebrow,.route-panel > p {
+    display:block;
+    font:600 .8rem/1.5 var(--font-mono);
+    color:#006657;
+    text-transform:uppercase;
+    letter-spacing:.09em;
+  }
+  .route-intro .hero-subhead { font-size:1.125rem; line-height:1.55; }
+  .route-intro .hero-ctas { justify-content:flex-start; }
+  .route-intro .hero-ctas a { text-align:center; }
+  .route-panel {
+    padding:clamp(1.2rem,2.4vw,2.25rem);
+    background:#0b2423;
+    background-image:radial-gradient(#94eaca15 1px,transparent 1px);
+    background-size:18px 18px;
+    color:#f3fff7;
+    border-radius:1rem;
+    box-shadow:0 1.3rem 3rem #0725231c;
+    text-align:left;
+  }
+  .route-panel > p { color:#b4ff80; margin:0 0 1.15rem; }
+  .route-panel a {
+    display:grid;
+    grid-template-columns:auto 1fr auto;
+    align-items:baseline;
+    gap:clamp(.65rem,1.4vw,1.25rem);
+    padding-block:1.25rem;
+    text-decoration:none;
+    color:inherit;
+    border-top:1px solid #41635c;
+  }
+  .route-panel a:last-child { padding-bottom:.25rem; }
+  .route-panel a:is(:hover,:focus-visible) strong { color:#b4ff80; text-decoration:underline; }
+  .route-panel a:focus-visible { outline:3px solid #b4ff80; outline-offset:4px; }
+  .route-panel span { font:500 .85rem var(--font-mono); color:#7de0ce; }
+  .route-panel strong { display:block; font-size:1.22rem; line-height:1.3; color:#f3fff7; }
+  .route-panel small { display:block; color:#c6ddd7; font-size:.98rem; line-height:1.45; margin-top:.4rem; }
+  .route-panel b { color:#b4ff80; font-size:1.3rem; }
+  .docs-page .route-jumps { display:flex; flex-wrap:wrap; gap:.45rem; margin-block:1.6rem; }
+  .route-jumps a { padding:.65rem .95rem; font-size:.95rem; font-weight:600; color:#00473f; border:1px solid #92bcb0; border-radius:2rem; }
+  .route-jumps a:is(:hover,:focus-visible) { color:white; background:#00473f; }
+  .route-check { background:#e1f4ec; border-radius:.6rem; padding:1.2rem; margin-block:1.25rem; }
+  .route-check summary { font-weight:600; cursor:pointer; }
+  .route-check p { margin-block:1rem; }
+}
+@media screen and (max-width: 56rem) {
+  .route-hero .hero-inner { grid-template-columns:minmax(0,1fr); max-width:42rem; }
+  .route-intro .hero-headline { font-size:clamp(2.1rem,8vw,3.8rem); }
+  .route-intro .hero-subhead { font-size:1rem; }
+  .route-panel strong { font-size:1.08rem; }
+  .route-panel a { padding-block:1rem; }
+}
+
+.field-test > div { max-width:var(--max-w); margin:auto; padding:clamp(3rem,6vw,6rem) var(--container-x); }
+.field-test h2 { font-size:clamp(2rem,4vw,4rem); line-height:1.08; letter-spacing:-.05em; margin-bottom:1.2rem; }
+.field-test p { max-width:72ch; }
+.field-test a { text-decoration:underline; }
+.field-pair { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,21rem),1fr)); gap:1rem; margin-top:1.7rem; }
+.field-pair article { border:1px solid #b7cec5; background:#fffefa; border-radius:.8rem; padding:clamp(1.2rem,2.4vw,2rem); }
+.field-pair h3 { margin-bottom:.65rem; font-size:1.3rem; }
+.field-test .route-check { padding:1.5rem; }
+@media screen and (min-width:57rem) {
+  .route-hero .hero-inner { grid-template-columns:minmax(0,1.3fr) minmax(0,1fr); }
+  .route-intro .hero-headline { font-size:clamp(2.2rem,3.8vw,3.8rem); }
+}
+
+.route-intro .compare-links { display:flex; flex-wrap:wrap; gap:.75rem 1rem; align-items:center; }
+.route-intro .compare-links .btn-primary { flex-basis:100%; max-width:100%; }
+.route-intro .compare-links a:not(.btn-primary) { font-size:.95rem; text-decoration:underline; text-underline-offset:.2em; }

@@ -72,8 +72,9 @@
 
   <main tabindex="-1" id="main">
 
-  <header class="hero">
+  <header class="hero route-hero">
     <div class="hero-inner">
+      <div class="route-intro">
       <p class="eyebrow">Comparison</p>
       <h1 class="hero-headline">
         Keep the tools you like.<br>
@@ -87,15 +88,45 @@
         Vendor tables were last checked <time datetime="2026-06-12">June 12, 2026</time>:
         not a current buying guide. See the <a href="#methodology">sources and limits</a>.
       </p>
-      <p class="hero-ctas">
+      <p class="hero-ctas compare-links">
         <a href="/setup" class="btn-primary">Set up your agent for free</a>
-        <a href="/setup#first-result">Try a known function</a> ·
-        <a href="/docs/architecture">Architecture</a> ·
-        <a href="/governance">Governance</a> ·
+        <a href="/setup#first-result">Try a known function</a>
+        <a href="/docs/architecture">Architecture</a>
+        <a href="/governance">Governance</a>
         <a href="/pricing">Pricing</a>
       </p>
+      </div>
+      <aside class="route-panel" aria-label="Make your own comparison">
+          <p>Make your own comparison</p>
+          <a href="#field-test"><span>01</span><div><strong>Test a real change</strong><small>Compare two investigations on the same commit.</small></div><b aria-hidden="true">→</b></a>
+          <a href="#categories"><span>02</span><div><strong>Find the overlap</strong><small>See what your existing tools already cover.</small></div><b aria-hidden="true">→</b></a>
+          <a href="#methodology"><span>03</span><div><strong>Check the sources</strong><small>Read the dates and limits of the vendor tables.</small></div><b aria-hidden="true">→</b></a>
+        </aside>
     </div>
   </header>
+
+  <section class="field-test" aria-labelledby="field-test">
+    <div>
+      <p class="eyebrow">A repository you know · One commit</p>
+      <h2 id="field-test">Would Roam change your review?</h2>
+      <p>Pick a function from a past change. Before trying either route, have a teammate list a few known callers and one unrelated function with a similar name. Keep that list hidden until you compare results.</p>
+      <div class="field-pair">
+        <article>
+          <h3>With your current tools</h3>
+          <p>Ask your agent which callers deserve inspection. Request file paths, line numbers and any uncertainty. Save the answer before checking it.</p>
+        </article>
+        <article>
+          <h3>With Roam added</h3>
+          <p>Start a fresh session with the same model, repository revision and question. <a href="/setup#install-cli">Index the checkout</a> and ask the agent to use <code>roam impact</code> with the function name. Include setup time.</p>
+        </article>
+      </div>
+      <details class="route-check">
+        <summary>How should I score the answers?</summary>
+        <p>Open each cited location. Count confirmed callers, incorrect matches and known callers missed. Keep unresolved cases separate. Did either answer change a test you would run? Compare time to a checked answer, including any corrections.</p>
+        <p>If both routes lead to the same decision with similar effort, you have a reason to keep your current approach for this task. Repeat on other changes before drawing a wider conclusion. A short reference list can miss real callers.</p>
+      </details>
+    </div>
+  </section>
 
   <section class="whats-in section-intro-tight" id="categories">
     <div class="whats-in-inner whats-in-inner--wide">

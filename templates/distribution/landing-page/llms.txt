@@ -11,6 +11,12 @@ tools (17 in the default `core` preset) across 28 languages. AI agents
 (Claude Code, Cursor, Codex, Aider, your own) can call it before, during, and
 after a change when their workflow is configured to do so.
 
+## First task in a repository
+
+- Confirm the intended checkout and index freshness. If an index write is appropriate, run `roam index` in the repository root.
+- Pick a known function and substitute its name for SYMBOL in `roam --json impact SYMBOL`. Inspect the resolved definition and one reported caller in source. Treat partial, truncated, ambiguous or empty results as reasons to investigate further.
+- Use the [agent contract](https://roam-code.com/docs/agent-contract#canonical-envelope) to interpret the response. For a [captured example](https://roam-code.com/data/examples/checkout-impact-2026-09-13.json), compare the reported callers with the [illustrative checkout](https://roam-code.com/#home-example-heading).
+
 Configured evidence workflows can collect portable change evidence for review.
 Ordinary records, an HMAC-chained run ledger, preparation bundles and optional
 attestations are distinct components; every packet does not contain all of them.

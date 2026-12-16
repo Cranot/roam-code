@@ -266,3 +266,19 @@
 .home-page .home-question,.home-page .trial-options { padding:1.1rem; }
 }
 }
+
+@media screen {
+  .home-page .home-hero-atlas { --atlas-focus:#b4ff80; }
+  .home-page .review-path { margin-top:2rem; text-align:left; }
+  .home-page .review-path h3 { font-size:1.4rem; line-height:1.25; }
+  .home-page .review-path p { margin:.75rem 0 1rem; font-size:1rem; line-height:1.55; }
+  .home-page .review-path details { border-top:1px solid var(--home-line); }
+  .home-page .review-path details:last-of-type { border-bottom:1px solid var(--home-line); }
+  .home-page .review-path summary { cursor:pointer; padding:1rem 0; font-weight:600; }
+  .home-page .review-path summary code { font-size:.85rem; margin-left:.5rem; color:#006657; }
+  .home-page .review-path details[open] summary { padding-bottom:0; }
+  .home-page .review-path details[open] p { padding-left:1rem; border-left:3px solid #006657; }
+  .home-page .review-path p:last-child { font-size:.95rem; color:#455d5b; }
+  .home-page .trial-lesson { margin-top:1.5rem; border-left:3px solid #006657; padding-left:1rem; }
+  .home-page .trial-lesson strong { display:block; margin-bottom:.45rem; color:#006657; }
+}
