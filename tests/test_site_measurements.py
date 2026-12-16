@@ -59,10 +59,16 @@ def test_retrieval_summary_preserves_the_real_baseline_and_protocol_gap():
     )
 
 
-def test_real_example_is_visible_before_atlas_without_changing_the_headline():
+def test_real_example_is_visible_before_atlas_with_the_handover_exercise():
     source = (SITE / "index.html").read_text(encoding="utf-8")
     page = HomepageParser(source)
-    assert normalized(next(page.root.find("h1")).text()) == "Code analysis your agent can query. Checks it can run."
+    assert normalized(next(page.root.find("h1")).text()) == "Give your agent a code map."
     details = next(node for node in page.root.find("details") if node.attrs.get("class") == "home-output")
     assert "open" in details.attrs
+    exercise = next(n for n in page.root.find("section") if n.attrs.get("id") == "try")
+    assert [normalized(n.text()) for n in exercise.find("summary")] == [
+        "1.0.0 / 2.0.0",
+        "2.0.0 / 2.0.0",
+        "2.0.1 / 2.0.1",
+    ]
     assert source.index("roam impact calculate_total") < source.index('id="hero-atlas-title"')

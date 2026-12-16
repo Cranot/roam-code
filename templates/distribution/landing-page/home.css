@@ -197,3 +197,72 @@
   .home-page .home-actions, .home-page .home-button { display: none; }
   .home-page .home-section, .home-page .home-agent, .home-page .home-start { padding-block: 1.5rem; }
 }
+
+/* Homepage field guide. Keep the atlas interactive on a dark plotting surface. */
+@media screen {
+.home-page { --home-ink:#102523; --home-blue:#006657; --home-muted:#455d5b; --home-paper:#f6f8f4; --home-tint:#e1f4ec; --home-line:#cbd9d2; }
+.home-page .site-nav { --text:#f6fffa; --accent-soft:#21403d; background:#091b1c; border-color:#28413e; color:#fff; --ink:#f6fffa; --accent:#97f4c5; --muted:#c0d4d0; }
+.home-page .site-nav :is(.site-logo,.nav-links a) { color:#f1fff8; }
+.home-page .site-nav .nav-links .nav-start { background:#b4ff80; color:#092421; }
+.home-page .nav-links { background:#091b1c; }
+.home-page .home-hero { position:relative; isolation:isolate; color:#f6fff9; --home-blue:#b4ff80; --home-muted:#b4ccc7; width:min(100% - 3rem,80rem); padding-block:clamp(3rem,5vw,5.25rem); align-items:center; }
+.home-page .home-hero::before { content:""; position:absolute; inset:0; z-index:-1; background:radial-gradient(ellipse 42% 60% at 60% 42%,#143f38,transparent 100%),#091b1c; box-shadow:0 0 0 100vmax #091b1c; clip-path:inset(0 -100vmax); }
+.home-page .home-eyebrow,.home-page .home-number,.home-page .home-basics { font-family:var(--font-mono); letter-spacing:.065em; font-weight:500; text-transform:uppercase; }
+.home-page .signal { display:inline-block; width:.64rem; height:.64rem; border-radius:50%; margin-right:.6rem; background:currentColor; box-shadow:0 0 0 4px #b4ff801a; }
+.home-page h1 { font-size:clamp(2.4rem,5.35vw,4.95rem); line-height:1.04; letter-spacing:-.061em; text-wrap:balance; }
+.home-page .home-intro .home-lede { color:#d5e6e2; font-size:clamp(1.05rem,1.45vw,1.22rem); line-height:1.58; }
+.home-page .home-hero .home-button { color:#092421; background:#b4ff80; font-weight:600; }
+.home-page .home-hero .home-button:hover,.home-page .site-nav .nav-start:hover { background:#dcffc2; }
+.home-page .home-hero .home-text-link { color:#e4f6ed; }
+.home-page .home-intro .home-small { max-width:32rem; color:#b4ccc7; }
+.home-page .query-run { margin-top:2rem; padding:1.15rem 1.25rem; border-left:2px solid #82ceaa; background:#061616; font-size:.875rem; line-height:1.75; color:#bed4ce; }
+.home-page .query-run code { color:#f0fff9; background:none; padding:0; overflow-wrap:anywhere; }
+.home-page .query-run p:first-child { margin-bottom:.45rem; }
+.home-page .query-run p:first-child code::before { content:"$ "; color:#b4ff80; }
+.home-page .query-run p:nth-child(3) code { display:inline-block; margin-right:.6rem; color:#87e8d7; }
+.home-page .query-run a { display:inline-block; margin-top:.5rem; }
+.home-page .home-hero-atlas { --atlas-panel:#102827; --atlas-bg:#0d2222; --atlas-ink:#effff9; --atlas-accent:#a8ff84; --atlas-muted:#b6d5cd; --atlas-line:#34524e; --accent-soft:#16473e; --accent-deep:#e5ffcb; --ink:#effff9; --bg:#102827; color-scheme:dark; border-radius:1rem; box-shadow:0 1.5rem 5rem #0003; }
+.home-page .home-hero-atlas .atlas-widget-title { border-radius:1rem 1rem 0 0; }
+.home-page .atlas-widget-map { background-image:radial-gradient(#94eaca26 1px,transparent 1px); background-size:18px 18px; }
+.home-page .atlas-widget-map select { color:#f1fff8; background-color:#102827; }
+.home-page .atlas-widget-map .atlas-edge.is-active { stroke-width:2; }
+.home-page .home-basics { background:#e1f4ec; }
+.home-page .home-basics ul { color:#254a42; font-size:.875rem; align-items:center; }
+.home-page .home-question-list { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:1rem; }
+.home-page .home-question { display:flex; flex-direction:column; padding:1.75rem; background:white; border:1px solid var(--home-line); border-radius:.75rem; gap:.9rem; }
+.home-page .home-question a { align-self:stretch; border-top:1px solid var(--home-line); margin-top:auto; }
+.home-page .home-question h3 { font-weight:600; }
+.home-page .home-question a code { color:var(--home-blue); font-weight:600; }
+.home-page .home-map-target { background:#e1f4ec; border-color:#96cdb5; }
+.home-page .home-map-target code { color:#005646; }
+.home-page .trial { display:grid; grid-template-columns:1fr 1fr; gap:3rem; padding-bottom:clamp(4rem,8vw,7rem); }
+.home-page .trial h2 { margin-bottom:1.25rem; }
+.home-page .trial-options { padding:1.6rem; background:#102827; color:#ebfff4; border-radius:.85rem; }
+.home-page .trial-options > p { font-size:.925rem; color:#c0ddd5; }
+.home-page .trial-options > p:first-child { margin-bottom:.7rem; }
+.home-page .trial-options > p:last-child { margin-top:1rem; }
+.home-page .trial-options a,.home-page .trial-options strong { color:#b4ff80; }
+.home-page .trial-options summary { font:500 1.125rem var(--font-mono); cursor:pointer; padding:1.15rem 0; }
+.home-page .trial-options summary::after { content:"+"; float:right; color:#b4ff80; }
+.home-page .trial-options details[open] summary::after { content:"−"; }
+.home-page .trial-options details { border-bottom:1px solid #42605a; }
+.home-page .trial-options details p { padding-bottom:1rem; }
+.home-page .trial-options :focus-visible { outline-color:#b4ff80; }
+.home-page .home-agent { background:#0b2423; }
+.home-page .home-agent :is(.home-eyebrow,.home-note-label) { color:#b4ff80; }
+.home-page .home-install-steps pre { background:#102827; color:#c1ffa1; }
+.home-page .home-step-label { font-weight:600; }
+.home-page .home-start { background:#e1f4ec; }
+@media (max-width:68rem) {
+.home-page .home-hero { justify-items:center; }
+.home-page .home-intro,.home-page .home-hero-atlas { width:100%; max-width:42rem; }
+.home-page h1 { font-size:clamp(2.35rem,8vw,4.7rem); }
+}
+@media (max-width:48rem) {
+.home-page .home-question-list,.home-page .trial { grid-template-columns:1fr; }
+.home-page .home-hero { padding-block:2rem; }
+.home-page .home-actions { gap:.6rem 1.1rem; }
+.home-page .home-basics ul { flex-direction:column; gap:.5rem; }
+.home-page .home-question,.home-page .trial-options { padding:1.1rem; }
+}
+}

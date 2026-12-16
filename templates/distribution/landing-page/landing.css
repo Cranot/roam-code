@@ -28,22 +28,22 @@
   --font-sans: 'Space Grotesk', -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
   --font-mono: 'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
   /* ─── Color tokens ───
-     --ink and --text share the homepage's blue-black ink. --bg is warm
+     --ink matches the atlas labels. --text is deep green. --bg is warm
      paper; --bg-deep is reserved for dark sections. The atlas reuses the
      light palette, with the same type and navigation system. */
   --ink: #182b3b;
   --ink-30: rgba(10, 14, 22, 0.30);
   --ink-60: rgba(10, 14, 22, 0.60);
-  --text: #182b3b;
-  --muted: #52616b;
+  --text: #102523;
+  --muted: #455d5b;
   --muted-soft: #6b6b6b;
   --bg: #faf8f2;            /* warm paper, shared with the homepage */
   --bg-tint: #f3f3ec;       /* a touch deeper than bg, for tinted bands */
   --bg-alt: #f4f4f0;        /* legacy token retained for sub-pages */
   --bg-deep: #0a0e16;       /* the single dark wedge */
-  --accent: #0049b7;
-  --accent-deep: #02307a;
-  --accent-soft: #eef2fb;
+  --accent: #006657;
+  --accent-deep: #00473f;
+  --accent-soft: #e1f4ec;
   --warn: #b04800;
   --pop: #007a3d;
   --border: #d6d6d0;

@@ -113,19 +113,20 @@
   <main tabindex="-1" id="main">
     <header class="home-hero home-wrap">
       <div class="home-intro">
-        <p class="home-eyebrow">Built for coding agents</p>
-        <h1>Code analysis your agent can query.<br><em>Checks it can run.</em></h1>
-        <p class="home-lede">Roam gives coding agents a reusable code index and free static checks. They can query connections between files and functions, inspect code patterns alongside alternatives from Roam’s algorithm catalog, and check what a change could affect—without building each analysis from scratch.</p>
+        <p class="home-eyebrow"><span class="signal" aria-hidden="true"></span> Local code intelligence</p>
+        <h1>Give your agent<br><em>a code map.</em></h1>
+        <p class="home-lede">Before an edit, ask what it could affect. With Roam, coding agents can query connections between files and functions, compare code patterns with alternatives from the algorithm catalog and run free static checks locally.</p>
         <div class="home-actions">
-          <a class="home-button" href="#install">Set up your agent for free <span aria-hidden="true">↓</span></a>
+          <a class="home-button" href="#install">Set up your agent <span aria-hidden="true">↓</span></a>
           <a class="home-text-link" href="#home-example-heading">See a real example <span aria-hidden="true">↓</span></a>
         </div>
         <p class="home-small">Free and open source. Static checks run locally without model calls. Your agent's model usage is separate.</p>
-        <p class="home-intro-copy">Results include source locations, findings, and candidate alternatives for your agent to inspect, test, and build on. Refresh the local index as the code changes.</p>
-        <p class="home-small"><strong>A real answer:</strong> <code>roam impact calculate_total</code>
-          returned <code>place_order</code>, <code>preview_order</code> and
-          <code>apply_discount</code> as direct callers in our four-function fixture.
-          <a href="#home-example-heading">Inspect the captured result and its limits ↓</a></p>
+        <div class="query-run">
+          <p><code>roam impact calculate_total</code></p>
+          <p>Three direct callers in a four-function fixture</p>
+          <p><code>place_order</code> <code>preview_order</code> <code>apply_discount</code></p>
+          <a href="#home-example-heading">Inspect the captured result and its limits ↓</a>
+        </div>
       </div>
       <figure class="atlas-widget home-hero-atlas" data-atlas data-compact aria-labelledby="hero-atlas-title">
         <div class="atlas-widget-title"><strong id="hero-atlas-title">Inside roam-code</strong><span class="home-atlas-badge">SOURCE SNAPSHOT</span></div>
@@ -144,12 +145,12 @@
 
     <div class="home-basics">
       <ul class="home-wrap" aria-label="Roam at a glance">
-        <li>Free CLI + MCP tools</li><li>Windows, macOS &amp; Linux</li><li>28 languages</li><li>Apache 2.0</li>
+        <li><a href="#try">Try a handover ↓</a></li><li>Free CLI + MCP tools</li><li>Windows, macOS &amp; Linux</li><li>28 languages</li><li>Apache 2.0</li>
       </ul>
     </div>
 
     <section class="home-section home-wrap home-example-section" aria-labelledby="home-example-heading">
-      <div class="home-example-intro"><p class="home-eyebrow">Start with a real code question</p><h2 id="home-example-heading">One small edit.<br>What else uses it?</h2><p>A pricing change can affect checkout, previews, and discounts. Roam traces the indexed callers and returns their code locations, giving your agent a starting point for checking the change.</p><a class="home-text-link" href="#how-it-works">See more questions Roam can answer <span aria-hidden="true">↓</span></a><p class="home-small">The picture is for you. The tools are for your agent.</p></div>
+      <div class="home-example-intro"><p class="home-eyebrow">01 / Trace a change</p><h2 id="home-example-heading">Change a price.<br>Who calls the code?</h2><p>A pricing change can affect checkout, previews, and discounts. Roam traces the indexed callers and returns their code locations, giving your agent a starting point for checking the change.</p><a class="home-text-link" href="#how-it-works">See more questions Roam can answer <span aria-hidden="true">↓</span></a><p class="home-small">Your agent can query the same local index again after you refresh it.</p></div>
       <figure class="home-map" aria-labelledby="map-title">
         <div class="home-map-heading"><span class="home-map-dot" aria-hidden="true"></span> Before your agent changes a function.</div>
         <div class="home-map-body">
@@ -199,8 +200,8 @@
       <span id="what-roam-catches" class="home-anchor" aria-hidden="true"></span>
       <p class="home-eyebrow">Useful at different stages of the work</p>
       <div class="home-section-heading">
-        <h2 id="questions-heading">What will your agent<br>look into next?</h2>
-        <p>An unfamiliar repository, a difficult function, or a patch ready for review: start with the question at hand.</p>
+        <h2 id="questions-heading">Pick a question.<br>Run the check.</h2>
+        <p>Choose a task to see the command, its output and what to check next.</p>
       </div>
       <div class="home-question-list">
         <article class="home-question">
@@ -225,6 +226,21 @@
         </article>
       </div>
       <p class="home-section-note">Your agent can use the checks that fit the task. Findings are leads; static analysis can miss connections. Refresh the index with <code>roam index</code> after code changes. <a href="/docs/demos">Explore more examples <span aria-hidden="true">↗</span></a></p>
+    </section>
+
+    <section class="trial home-wrap" id="try" aria-labelledby="trial-heading">
+      <div>
+        <p class="home-eyebrow">Try a handover · No install</p>
+        <h2 id="trial-heading">Which release would you accept?</h2>
+        <p>Your team ordered <code>2.0.0</code>. An automated test checks that the package and release job agree. Pick a pair to reveal what that test can tell you.</p>
+      </div>
+      <div class="trial-options">
+        <p>Package <span aria-hidden="true">/</span> release job</p>
+        <details><summary>1.0.0 / 2.0.0</summary><p><strong>Hold.</strong> The test fails. The release job changed while the package stayed behind.</p></details>
+        <details><summary>2.0.0 / 2.0.0</summary><p><strong>Matches the order.</strong> Both values agree with the request. You still need to verify the built artifact.</p></details>
+        <details><summary>2.0.1 / 2.0.1</summary><p><strong>Hold, even though the test passes.</strong> Both files agree on a different version. Keep the requested version independent of the implementation.</p></details>
+        <p>Illustrative exercise. No code runs here. <a href="/docs/canonical-demo">Try a local code review</a></p>
+      </div>
     </section>
 
     <section class="home-agent" id="compiler" aria-labelledby="agent-heading">
@@ -270,7 +286,7 @@
       <div class="home-wrap">
         <p class="home-eyebrow">Connect the tools. Add the routine.</p>
         <div class="home-section-heading">
-          <h2 id="install-heading">Give your agent<br>its first Roam task.</h2>
+          <h2 id="install-heading">Start in your<br>own repository.</h2>
           <p>You’ll need Python 3.11+ and a Git repository. Install the tools, index your project, and connect your agent. Then check a result against code you know.</p>
         </div>
         <ol class="home-install-steps">
@@ -295,7 +311,7 @@ roam init</code></pre><p>Replace the path with your project. This builds the ind
     </section>
 
     <section class="home-section home-wrap home-faq" aria-labelledby="faq-heading">
-      <div><p class="home-eyebrow">A few things worth knowing</p><h2 id="faq-heading">Good questions.</h2><p>Something else on your mind?<br><a href="https://github.com/Cranot/roam-code/discussions">Ask us on GitHub <span aria-hidden="true">↗</span></a></p></div>
+      <div><p class="home-eyebrow">A few things worth knowing</p><h2 id="faq-heading">Before you install.</h2><p>Something else on your mind?<br><a href="https://github.com/Cranot/roam-code/discussions">Ask us on GitHub <span aria-hidden="true">↗</span></a></p></div>
       <div class="home-faq-list">
         <details><summary>Is Roam for agents or for people?</summary><p>Roam is built for coding agents to use as they work. Connect it through MCP or let your agent call the CLI, and include Roam checks in its instructions. You can inspect the same results in the terminal, but manually running every check is not the intended workflow. Connecting tools alone does not guarantee your agent will use them.</p></details>
         <details><summary>Is Roam free?</summary><p>The CLI and MCP server are free and open source under Apache 2.0, for individuals and teams. Static checks use local compute, not model calls or a paid Roam API. Your coding agent's own model usage is separate. Paid services and planned team products are separate too; you do not need them to use the local tools. <a href="/pricing">See team options</a>.</p></details>
