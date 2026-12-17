@@ -52,16 +52,38 @@ def multilang_project(tmp_path):
     return proj
 
 
+def test_js_family_refresh_tracks_each_extractor_version():
+    from roam.index.incremental import js_extractor_versions_need_refresh
+    from roam.languages.javascript_lang import JavaScriptExtractor
+    from roam.languages.typescript_lang import TypeScriptExtractor
+
+    current = {"javascript": JavaScriptExtractor.VERSION, "typescript": TypeScriptExtractor.VERSION}
+    assert not js_extractor_versions_need_refresh({"component_versions": {"extractors": current}})
+    for language in current:
+        previous = {**current, language: "1.0.0"}
+        assert js_extractor_versions_need_refresh({"component_versions": {"extractors": previous}}), language
+
+
 @pytest.mark.parametrize("legacy_manifest", [False, True])
 def test_incremental_refresh_reextracts_js_family_after_upgrade(multilang_project, monkeypatch, legacy_manifest):
     from roam.db.connection import open_db
     from roam.languages.javascript_lang import JavaScriptExtractor
+    from roam.languages.typescript_lang import TypeScriptExtractor
+
+    def stamps(conn):
+        rows = conn.execute(
+            "SELECT f.path, s.extractor_version FROM symbols s JOIN files f ON f.id = s.file_id "
+            "WHERE f.path IN ('app.js', 'util.ts')"
+        )
+        return {(path, version) for path, version in rows}
 
     with monkeypatch.context() as old:
         old.setattr(JavaScriptExtractor, "VERSION", "1.0.0")
+        old.setattr(TypeScriptExtractor, "VERSION", "1.0.0")
         out, rc = index_in_process(multilang_project)
         assert rc == 0, out
     with open_db(project_root=multilang_project) as conn:
+        assert stamps(conn) == {("app.js", "1.0.0"), ("util.ts", "1.0.0")}
         if legacy_manifest:
             conn.execute("UPDATE index_manifest SET component_versions = NULL")
         python_id = conn.execute("SELECT id FROM files WHERE path = 'main.py'").fetchone()[0]
@@ -69,11 +91,7 @@ def test_incremental_refresh_reextracts_js_family_after_upgrade(multilang_projec
     out, rc = index_in_process(multilang_project)
     assert rc == 0, out
     with _open_db_for(multilang_project) as conn:
-        rows = conn.execute(
-            "SELECT s.extractor_version FROM symbols s JOIN files f ON f.id = s.file_id "
-            "WHERE f.path IN ('app.js', 'util.ts')"
-        ).fetchall()
-        assert rows and {row[0] for row in rows} == {JavaScriptExtractor.VERSION}
+        assert stamps(conn) == {("app.js", JavaScriptExtractor.VERSION), ("util.ts", TypeScriptExtractor.VERSION)}
         assert conn.execute("SELECT id FROM files WHERE path = 'main.py'").fetchone()[0] == python_id
         after_upgrade = list(conn.execute("SELECT id, path FROM files ORDER BY path"))
 

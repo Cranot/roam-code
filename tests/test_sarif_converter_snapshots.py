@@ -295,10 +295,9 @@ def _snapshot_cases() -> dict[str, tuple[Callable[..., dict], object, dict[str, 
 
 
 _EXPECTED_SNAPSHOTS: dict[str, tuple[int, str]] = {
-    # The cli-invoke, module-import and cli-possible rules extend the
-    # catalogue; removing cli-possible reproduces the 3920-byte snapshot,
-    # and removing all three the prior (3162-byte) one.
-    "affected_tests": (4315, "8a9fb1b4192d0d236f0b5bb18012286f0fcaef4c8e3dd1aae599ee5be51c0a1e"),
+    # Removing only the file-input rule descriptor reproduces the previous
+    # 4315-byte snapshot. The direct, transitive and colocated results are unchanged.
+    "affected_tests": (4682, "2b36d512a6902432fab7425f0d92684c6c321fc1caf8835804067389d004d193"),
     # The incomplete-search REVIEW rule extends the catalogue; existing results
     # are unchanged (removing that one rule reproduces the prior byte snapshot).
     "delete_check": (4455, "c32a9d45ade01e75f0e6fda86875d8e3c1c907cd566cf6c0ce3146757298085a"),

@@ -49,6 +49,7 @@ from roam.commands.changed_files import (
 )
 from roam.commands.resolve import ensure_index, find_symbol_with_alternatives, resolve_file_symbols
 from roam.db.connection import batched_in, find_project_root, open_db
+from roam.db.edge_kinds import CALL_EDGE_KINDS
 from roam.index import file_roles, test_conventions
 from roam.index.test_conventions import find_test_candidates
 from roam.observability import log_swallowed
@@ -2914,9 +2915,11 @@ def _selftest_reviews(conn, target_ids, target_paths, selected):
         "dst.path AS target_file, t.name AS target_symbol "
         "FROM edges e JOIN symbols s ON s.id=e.source_id JOIN files f ON f.id=s.file_id "
         "JOIN symbols t ON t.id=e.target_id JOIN files dst ON dst.id=t.file_id "
-        "WHERE e.target_id IN ({ph}) AND e.kind='call' AND e.line>0 AND f.language='python' "
+        f"WHERE e.target_id IN ({{ph}}) AND e.kind IN ({', '.join('?' for _ in CALL_EDGE_KINDS)}) "
+        "AND e.line > 0 AND f.language='python' "
         "AND s.kind IN ('function','method') AND s.name IN ('selftest','self_test')",
         sorted(target_ids),
+        post=CALL_EDGE_KINDS,
     )
     for row in sorted(calls, key=lambda r: (r["caller_file"], r["caller_line"], r["target_symbol"])):
         path = row["caller_file"]
@@ -2993,9 +2996,11 @@ def _django_feature_reviews(conn, target_ids, target_paths, selected):
         "dst.path AS target_file, t.name AS target_symbol "
         "FROM edges e JOIN symbols s ON s.id = e.source_id JOIN files src ON src.id = s.file_id "
         "JOIN symbols t ON t.id = e.target_id JOIN files dst ON dst.id = t.file_id "
-        "WHERE e.target_id IN ({ph}) AND e.kind = 'call' AND e.line > 0 "
+        f"WHERE e.target_id IN ({{ph}}) AND e.kind IN ({', '.join('?' for _ in CALL_EDGE_KINDS)}) "
+        "AND e.line > 0 "
         "AND src.file_role = 'source' AND src.language = 'python' AND dst.file_role = 'source'",
         sorted(target_ids),
+        post=CALL_EDGE_KINDS,
     )
     candidates = {}
     for row in calls:

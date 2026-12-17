@@ -134,7 +134,9 @@
     },
     "algo": {
       "flags": [
+        "--cases",
         "--confidence",
+        "--counts-only",
         "--exclude",
         "--framework",
         "--include-tests",
@@ -439,6 +441,8 @@
     "case-table": {
       "flags": [
         "--call-sites",
+        "--cases",
+        "--counts-only",
         "--max-rows",
         "--pairwise",
         "symbol"
@@ -1112,7 +1116,12 @@
     },
     "evidence-doctor": {
       "flags": [
+        "--artifact",
+        "--configuration",
+        "--junit",
+        "--recheck",
         "--stdin",
+        "--test-source",
         "packet_path"
       ],
       "function": "evidence_doctor",
@@ -1173,8 +1182,10 @@
     },
     "fingerprint": {
       "flags": [
+        "--cases",
         "--compact",
         "--compare",
+        "--counts-only",
         "--export",
         "--persist"
       ],
@@ -1592,7 +1603,9 @@
     },
     "math": {
       "flags": [
+        "--cases",
         "--confidence",
+        "--counts-only",
         "--exclude",
         "--framework",
         "--include-tests",
@@ -2075,6 +2088,7 @@
     "refs": {
       "flags": [
         "--full",
+        "--type-paths",
         "name"
       ],
       "function": "uses",
@@ -2210,6 +2224,7 @@
       "flags": [
         "--force",
         "--range",
+        "--review-import",
         "--tier",
         "--write"
       ],
@@ -2709,6 +2724,7 @@
     "uses": {
       "flags": [
         "--full",
+        "--type-paths",
         "name"
       ],
       "function": "uses",
@@ -3643,6 +3659,7 @@
     ],
     "roam_algo": [
       "confidence",
+      "limit",
       "root",
       "task"
     ],
@@ -4758,6 +4775,7 @@
     ],
     "roam_rules_suggest": [
       "commit_range",
+      "review_import",
       "root",
       "tier"
     ],
@@ -4969,7 +4987,8 @@
     "roam_uses": [
       "full",
       "root",
-      "symbol"
+      "symbol",
+      "type_paths"
     ],
     "roam_validate_plan": [
       "operations",

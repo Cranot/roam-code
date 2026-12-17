@@ -275,6 +275,7 @@ def rules_suggest(ctx, tier, commit_range, review_import, write, force):
                 json_envelope(
                     "rules-suggest",
                     summary=summary,
+                    **({"warnings_out": scan["warnings_out"]} if scan.get("warnings_out") else {}),
                     suggested_roam_rules_yml=rules_yaml,
                     import_review=review,
                     suggested_ci_gates=ci_gates or [],

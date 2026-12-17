@@ -378,8 +378,17 @@ def math_cmd(
                             )
                         )
                     )
-                    ctx.exit(2)
-                raise click.BadParameter(message, param_hint="--task")
+                elif sarif_mode:
+                    from roam.output.sarif import with_sarif_disclosures, write_sarif
+
+                    failure = with_sarif_disclosures({}, [message])
+                    invocation = failure["runs"][0]["invocations"][0]
+                    invocation["executionSuccessful"] = False
+                    invocation["toolExecutionNotifications"][0]["level"] = "error"
+                    click.echo(write_sarif(failure))
+                else:
+                    click.BadParameter(message, ctx=ctx, param_hint="--task").show()
+                ctx.exit(2)
         counts = Counter(e["task_id"] for e in entries)
         sources_by_task: dict[str, set[str]] = defaultdict(set)
         languages_by_task: dict[str, set[str]] = defaultdict(set)

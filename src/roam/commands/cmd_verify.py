@@ -50,6 +50,7 @@ from roam.commands.cmd_conventions import (
 from roam.commands.conventions_helper import CONVENTION_NEUTRAL_FILE_ROLES, has_excluded_prefix
 from roam.commands.resolve import ensure_index
 from roam.db.connection import batched_in, find_project_root, open_db
+from roam.db.edge_kinds import call_or_ref_in_clause
 from roam.output.errors import structured_usage_error
 from roam.output.formatter import json_envelope, loc, to_json
 from roam.runs.helpers import auto_log
@@ -3789,7 +3790,7 @@ def _prioritize_edited_definitions(conn, sym_ids, src_paths, root, python_tests,
     for row in batched_in(
         conn,
         "SELECT DISTINCT f.path, e.target_id FROM edges e JOIN symbols s ON s.id = e.source_id "
-        "JOIN files f ON f.id = s.file_id WHERE e.target_id IN ({ph}) AND e.kind IN ('call', 'reference')",
+        f"JOIN files f ON f.id = s.file_id WHERE e.target_id IN ({{ph}}) AND {call_or_ref_in_clause('e.kind')}",
         sorted(definitions),
     ):
         reason = reasons.get(row["path"])
@@ -4055,7 +4056,6 @@ def _breaking_caller_files(conn, symbol_ids: list[int]) -> set[str]:
     caller set."""
     if not symbol_ids:
         return set()
-    from roam.db.edge_kinds import call_or_ref_in_clause
 
     rows = batched_in(
         conn,

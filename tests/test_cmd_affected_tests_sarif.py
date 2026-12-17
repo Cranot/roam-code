@@ -154,7 +154,7 @@ def test_colocated_test_finding_has_note_severity_and_no_symbol_in_message() -> 
 
 
 def test_file_level_relation_kinds_keep_their_rule_and_via() -> None:
-    """CLI_INVOKE, MODULE_IMPORT and CLI_POSSIBLE entries are not dropped by the projection."""
+    """Keep the relation, severity and source of each file-level test candidate."""
     envelope = {
         "command": "affected-tests",
         "summary": {"target": "pr_replay_cmd"},
@@ -168,6 +168,7 @@ def test_file_level_relation_kinds_keep_their_rule_and_via() -> None:
                 "via": "roam.commands.cmd_pr_replay",
             },
             {"file": "tests/test_c.py", "symbol": None, "kind": "CLI_POSSIBLE", "hops": None, "via": "_COMMANDS[*]"},
+            {"file": "tests/test_d.py", "symbol": None, "kind": "FILE_INPUT", "hops": None, "via": "review.patch"},
         ],
     }
 
@@ -180,3 +181,7 @@ def test_file_level_relation_kinds_keep_their_rule_and_via() -> None:
     # A test the analysis cannot rule out is disclosed, never at a precise kind's level.
     assert by_rule["affected-tests/cli-possible"]["level"] == "note"
     assert "_COMMANDS[*]" in by_rule["affected-tests/cli-possible"]["message"]["text"]
+    candidate = by_rule["affected-tests/file-input"]
+    assert candidate["level"] == "note"
+    assert "Possible file input 'review.patch'" in candidate["message"]["text"]
+    assert candidate["locations"][0]["physicalLocation"]["artifactLocation"]["uri"] == "tests/test_d.py"

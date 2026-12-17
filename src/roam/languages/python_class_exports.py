@@ -82,7 +82,7 @@ class PythonClassExports:
                                 source = resolve_name("." * node.level + (node.module or ""), package)
                                 # A relative re-export stays with the package
                                 # that defined it, even inside a nested app.
-                                dest = (source, alias.name, prefix if node.level and project else None)
+                                dest = (source, alias.name, prefix if node.level else None)
                             except (ImportError, ValueError):
                                 pass
                         bindings.setdefault(alias.asname or alias.name.split(".")[0], []).append(dest)
@@ -98,8 +98,21 @@ class PythonClassExports:
 
     def resolve(self, source_file, module, name, *, allow_function=False):
         project = self._scope(source_file)
-        source_module = source_file.removeprefix(project or "src/").removesuffix(".py").replace("/", ".")
-        relative_to = project if project and (not module or module.startswith(".")) else None
+        # A file directly under src/ can use src as its package (including
+        # a namespace package). Keep the conventional src/ import root for
+        # nested packages unless src itself declares a package.
+        root = project
+        if (
+            not root
+            and source_file.startswith("src/")
+            and source_file.count("/") > 1
+            and "src/__init__.py" not in self.files
+        ):
+            root = "src/"
+        source_module = source_file.removeprefix(root).removesuffix(".py").replace("/", ".")
+        # Even the repository root ("") is a specific location. Only absolute
+        # imports can search across roots and must abstain on a collision.
+        relative_to = root if not module or module.startswith(".") else None
         if not module:
             module = source_module.removesuffix(".__init__")
         elif module.startswith("."):

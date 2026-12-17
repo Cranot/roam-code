@@ -13,8 +13,8 @@ are never re-extracted, so no new edges are written. ``roam impact
 <renamed_symbol>`` then silently under-reports callers.
 
 The fix drops the ``and modified`` clause. These tests lock the
-invariant: a pure rename preserves all cross-file edges without any
-caller-side modification.
+invariant: a pure rename recovers valid cross-file calls from unchanged
+files, and drops calls whose imports no longer resolve.
 
 Existing test ``tests/test_index.py::test_rename_preserves_xfile_edges``
 already covers the case where lib.py is *also* modified, which made
@@ -25,7 +25,6 @@ the strictly-pure-rename path that the existing test cannot reach.
 from __future__ import annotations
 
 import sys
-import time
 from pathlib import Path
 
 import pytest
@@ -45,23 +44,25 @@ def _edge_count(proj) -> int:
         return conn.execute("SELECT COUNT(*) FROM edges").fetchone()[0]
 
 
-def _edges_into(proj, symbol_name: str) -> list[tuple[str, str]]:
-    """Return (source_path, target_name) for edges into a given symbol name."""
+def _calls_into(proj, symbol_name: str) -> list[tuple[str, str, str]]:
+    """Keep actual calls distinct from imports and same-named definitions."""
     with _open_db_for(proj) as conn:
         rows = conn.execute(
             """
             SELECT
               src.path AS source_path,
-              s_tgt.name AS target_name
+              s_src.name AS caller,
+              tgt.path AS target_path
             FROM edges e
             JOIN symbols s_tgt ON e.target_id = s_tgt.id
             JOIN symbols s_src ON e.source_id = s_src.id
             JOIN files src ON s_src.file_id = src.id
-            WHERE s_tgt.name = ?
+            JOIN files tgt ON s_tgt.file_id = tgt.id
+            WHERE e.kind = 'call' AND s_tgt.name = ?
             """,
             (symbol_name,),
         ).fetchall()
-        return [(r["source_path"], r["target_name"]) for r in rows]
+        return [(r["source_path"], r["caller"], r["target_path"]) for r in rows]
 
 
 @pytest.fixture
@@ -76,54 +77,43 @@ def caller_callee_project(tmp_path):
     return proj
 
 
+def _rename_module(proj, new_path):
+    destination = proj / new_path
+    destination.parent.mkdir(exist_ok=True)
+    (proj / "a.py").rename(destination)
+    git_commit(proj, f"pure rename a.py -> {new_path}")
+
+
 def test_pure_rename_target_only_preserves_callers(caller_callee_project):
-    """Rename ONLY the file containing the target symbol; do not touch caller.
-
-    Before the fix: incremental classified b.py as unchanged, so its
-    references were never re-extracted. The new c:foo symbol existed
-    in the DB but had zero incoming edges from b:caller. ``roam impact
-    foo`` reported zero callers despite b.py literally containing
-    ``foo()``.
-
-    The trick to exercise the bug: rename a.py -> c.py while keeping
-    ``from a import foo`` in b.py (it won't resolve at runtime, but
-    indexing only needs the call-site to point at *any* symbol named
-    ``foo``). The pure-disk-rename keeps ``modified=[]``.
-    """
+    """Moving a module into a package keeps ``from a import foo`` valid without editing b.py."""
     proj = caller_callee_project
+    output, status = index_in_process(proj)
+    assert status == 0, output
+    assert _calls_into(proj, "foo") == [("b.py", "caller", "a.py")]
 
-    out1, rc1 = index_in_process(proj)
-    assert rc1 == 0, f"initial index failed: {out1}"
+    _rename_module(proj, "a/__init__.py")
+    for args in ((), ("--force",)):
+        output, status = index_in_process(proj, *args)
+        assert status == 0, output
+        assert _calls_into(proj, "foo") == [("b.py", "caller", "a/__init__.py")], args
 
-    # Pre-rename: there must be an edge from b.py into a symbol named foo.
-    edges_into_foo_before = _edges_into(proj, "foo")
-    assert any(src == "b.py" for src, _ in edges_into_foo_before), (
-        f"Initial index produced no b.py -> foo edge; fixture is broken. edges_into_foo_before={edges_into_foo_before}"
-    )
 
-    # Pure rename: a.py -> c.py on disk. b.py is untouched.
-    # The `from a import foo` line in b.py is now broken at runtime, but
-    # the call-site `foo()` still produces a reference the indexer can
-    # match against the new c:foo symbol.
-    time.sleep(0.1)  # ensure mtime differs for stored file rows
-    src_text = (proj / "a.py").read_text()
-    (proj / "a.py").unlink()
-    (proj / "c.py").write_text(src_text)
-    git_commit(proj, "pure rename a.py -> c.py")
+def test_pure_rename_broken_import_does_not_invent_a_caller(caller_callee_project):
+    """Without module a, b.py's import cannot refer to c.py solely by matching foo."""
+    proj = caller_callee_project
+    output, status = index_in_process(proj)
+    assert status == 0, output
+    assert _calls_into(proj, "foo") == [("b.py", "caller", "a.py")]
 
-    # Incremental reindex (NOT --force). With the fix, this must run
-    # affected-neighbor recovery and re-extract b.py's references.
-    out2, rc2 = index_in_process(proj)
-    assert rc2 == 0, f"incremental rename index failed: {out2}"
-
-    edges_into_foo_after = _edges_into(proj, "foo")
-    assert any(src == "b.py" for src, _ in edges_into_foo_after), (
-        "After a pure rename (a.py -> c.py, b.py untouched), no edge from "
-        "b.py to a symbol named foo survived in the index. This is the "
-        "rename-no-recovery bug: affected-neighbor re-extraction was gated "
-        "on `modified` being non-empty, which a pure rename does not "
-        "satisfy. edges_into_foo_after={!r}".format(edges_into_foo_after)
-    )
+    _rename_module(proj, "c.py")
+    for args in ((), ("--force",)):
+        output, status = index_in_process(proj, *args)
+        assert status == 0, output
+        with _open_db_for(proj) as db:
+            assert db.execute(
+                "SELECT 1 FROM symbols s JOIN files f ON f.id=s.file_id WHERE f.path='c.py' AND s.name='foo'"
+            ).fetchone()
+        assert _calls_into(proj, "foo") == [], args
 
 
 def test_incremental_pure_rename_matches_force_edge_count(caller_callee_project):
@@ -138,12 +128,7 @@ def test_incremental_pure_rename_matches_force_edge_count(caller_callee_project)
     out1, rc1 = index_in_process(proj)
     assert rc1 == 0, f"initial index failed: {out1}"
 
-    # Pure rename a.py -> c.py; b.py untouched.
-    time.sleep(0.1)
-    src_text = (proj / "a.py").read_text()
-    (proj / "a.py").unlink()
-    (proj / "c.py").write_text(src_text)
-    git_commit(proj, "pure rename a.py -> c.py")
+    _rename_module(proj, "a/__init__.py")
 
     out2, rc2 = index_in_process(proj)
     assert rc2 == 0, f"incremental rename index failed: {out2}"
@@ -154,7 +139,7 @@ def test_incremental_pure_rename_matches_force_edge_count(caller_callee_project)
     assert rc3 == 0, f"force reindex failed: {out3}"
     edges_force = _edge_count(proj)
 
-    assert edges_incremental == edges_force, (
+    assert edges_incremental == edges_force > 0, (
         f"Incremental pure-rename produced {edges_incremental} edges, "
         f"--force produced {edges_force} over the identical file tree. "
         f"Affected-neighbor recovery is being skipped — the indexer's "
@@ -178,12 +163,7 @@ def test_pure_rename_invokes_neighbor_recovery_branch(caller_callee_project, mon
     out1, rc1 = index_in_process(proj)
     assert rc1 == 0, f"initial index failed: {out1}"
 
-    # Pure rename.
-    time.sleep(0.1)
-    src_text = (proj / "a.py").read_text()
-    (proj / "a.py").unlink()
-    (proj / "c.py").write_text(src_text)
-    git_commit(proj, "pure rename a.py -> c.py")
+    _rename_module(proj, "a/__init__.py")
 
     original = Indexer._re_extract_affected
     calls: list[int] = []

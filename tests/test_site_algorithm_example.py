@@ -91,6 +91,70 @@ for key, (code, values, expected) in json.loads(input()).items():
     assert selected == {key: finding[key] for key in selected}
 
 
+def test_checkout_example_finds_lost_credit_and_rechecks_the_repair(tmp_path, cli_runner):
+    page = HomepageParser((SITE / "docs/command-reference.html").read_text(encoding="utf-8"))
+    lab = next(section for section in page.root.find("section") if section.attrs.get("id") == "compare-behavior")
+    snippets = {node.attrs["id"]: next(node.find("code")).text() for node in lab.find("pre") if "id" in node.attrs}
+    source = snippets["cart-example-source"]
+    commands = snippets["cart-example-commands"].splitlines()
+    assert commands == [
+        "git init --quiet",
+        "git add -- cart.py",
+        "git -c user.name=Example -c user.email=example@example.invalid commit --no-gpg-sign -qm Example -- cart.py",
+        "roam index",
+        "python cart.py",
+        "roam --json case-table cart.py:checkout --cases ../cart-cases.json",
+    ]
+    fixed = "roam --json case-table cart.py:checkout --cases ../fixed.json"
+    views = ["roam --json algo --cases ../fixed.json", "roam --json fingerprint --cases ../fixed.json --counts-only"]
+    assert [next(n.find("code")).text() for n in lab.find("pre") if "id" not in n.attrs] == [fixed, "\n".join(views)]
+
+    shop = tmp_path / "shop"
+    shop.mkdir()
+    script = shop / "cart.py"
+    script.write_text(source, encoding="utf-8")
+    for line in commands[:3]:
+        subprocess.run(line.split(), cwd=shop, check=True, capture_output=True, timeout=30)
+
+    def collect():
+        result = invoke_cli(cli_runner, commands[3].split()[1:], cwd=shop)
+        assert result.exit_code == 0, result.output
+        subprocess.run([sys.executable, "-I", "-B", "cart.py"], cwd=shop, check=True, timeout=20)
+
+    def report(line):
+        result = invoke_cli(cli_runner, line.split()[1:], cwd=shop)
+        assert result.exit_code == 0, result.output
+        return json.loads(result.stdout)
+
+    collect()
+    initial = report(commands[-1])
+    assert initial["summary"]["differences"] == 1
+    assert initial["rows"][0]["id"] == "restored-save"
+    assert initial["followup_report"]["next"]["kind"] == "observe"
+    assert initial["followup_report"]["field_review"]["add"] == ["credit"]
+
+    def widen(text):
+        return text.replace('"checks": ["total"]', '"checks": ["total", "credit"]').replace(
+            ', "consider": ["credit"]', ""
+        )
+
+    cases = tmp_path / "cart-cases.json"
+    cases.write_text(widen(cases.read_text(encoding="utf-8")), encoding="utf-8")
+    plan = report(commands[-1])["followup_report"]
+    assert plan["next"]["kind"] == "inspect"
+    assert plan["next"]["ids"] == ["new-save", "restored-save"]
+    assert plan["selected_actions"] == ["save", "view"]
+
+    repaired = widen(source).replace('kept = 0 if action == "save" else credit', "kept = credit")
+    script.write_text(repaired.replace("../cart-cases.json", "../fixed.json"), encoding="utf-8")
+    collect()
+    for line in [fixed, *views]:
+        summary = report(line)["summary"]
+        assert summary["compared"] == summary["equal"] == 4
+        assert summary["differences"] == summary["missing"] == 0
+        assert summary["partial_success"] is False
+
+
 def _example():
     page = HomepageParser((SITE / "docs/command-reference.html").read_text(encoding="utf-8"))
     section = next(node for node in page.root.find("section") if node.attrs.get("id") == "algorithm-choices")

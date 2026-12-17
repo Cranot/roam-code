@@ -141,13 +141,16 @@ def test_partial_history_keeps_observations_without_gate(tmp_path, monkeypatch):
         cmd_rules_suggest,
         "_run_postmortem",
         lambda *a, **k: {
-            "summary": {"commits_scanned": 2, "partial_success": True},
+            "summary": {"commits_scanned": 2, "partial_success": True, "warnings_out": ["history truncated"]},
             "commits": commits,
         },
     )
     result, _ = _run(["--json", "rules-suggest", "--write"], cwd=proj)
     data = json.loads(result.stdout)
     assert data["summary"]["partial_success"]
+    assert data["warnings_out"] == data["summary"]["warnings_out"] == ["history truncated"]
+    text, _ = _run(["rules-suggest"], cwd=proj)
+    assert "history truncated" in text.output
     assert data["recurring_risk_classes"][0]["class"] == "impact"
     assert not data["suggested_ci_gates"] and not data["summary"]["write"]["written"]
 

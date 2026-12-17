@@ -462,13 +462,14 @@ class TestAffectedTests:
     """Tests for `roam affected-tests`."""
 
     def test_affected_tests_with_target(self, indexed_project, cli_runner, monkeypatch):
-        """affected-tests User exits 0."""
+        """A resolved class in a project without tests still needs a runtime input check."""
         monkeypatch.chdir(indexed_project)
         result = invoke_cli(cli_runner, ["affected-tests", "User"])
         assert result.exit_code == 0
-        # May have no test files in this small project
-        output = result.output
-        assert "affected" in output.lower() or "No affected" in output
+        verdict = result.stdout.splitlines()[0]
+        assert verdict.startswith("VERDICT: No test candidates found for User ")
+        assert "src/models.py:1" in verdict
+        assert "Check runtime inputs before skipping tests." in verdict
 
     def test_affected_tests_json(self, indexed_project, cli_runner, monkeypatch):
         """--json returns envelope."""

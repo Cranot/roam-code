@@ -378,7 +378,17 @@ def test_task_review_is_available_without_an_index(name, tmp_path, monkeypatch):
     text = CliRunner().invoke(cli, args)
     assert task["review"]["example"] in text.output
     assert task["review"]["observe"] in text.output
-    invalid = CliRunner().invoke(cli, ["--json", name, "--list-tasks", "--task", "no-such-method"])
-    assert invalid.exit_code != 0
-    assert json.loads(invalid.stdout)["summary"]["partial_success"]
+    bad_args = [name, "--list-tasks", "--task", "no-such-method"]
+    invalid = CliRunner().invoke(cli, ["--json", *bad_args])
+    plain = CliRunner().invoke(cli, bad_args)
+    sarif = CliRunner().invoke(cli, ["--sarif", *bad_args])
+    assert invalid.exit_code == plain.exit_code == sarif.exit_code == 2
+    summary = json.loads(invalid.stdout)["summary"]
+    assert summary["partial_success"] and summary["unknown_task"] == "no-such-method"
+    assert summary["verdict"] in plain.output
+    run = json.loads(sarif.stdout)["runs"][0]
+    assert not run.get("results")
+    invocation = run["invocations"][0]
+    assert invocation["executionSuccessful"] is False
+    assert invocation["toolExecutionNotifications"][0]["message"]["text"] == summary["verdict"]
     assert not (tmp_path / ".roam").exists()

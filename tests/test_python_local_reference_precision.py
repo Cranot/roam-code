@@ -340,6 +340,38 @@ def test_nested_django_alias_abstains_on_competing_modules(project_factory, monk
     assert targets() == []
 
 
+@pytest.mark.parametrize("package", ["src", "src/shop"])
+def test_relative_imports_stay_with_their_package_across_src_roots(project_factory, monkeypatch, package):
+    """Direct and re-exported calls have a known owner even with a second import root."""
+    alternate = "shop/" if package == "src/shop" else ""
+    absolute = alternate.replace("/", ".") + "rules"
+    root = project_factory(
+        {
+            f"{package}/__init__.py": "",
+            f"{package}/rules.py": "def charge(): return 1\n",
+            f"{package}/api.py": "from .rules import charge as fee\n",
+            f"{package}/views.py": (
+                "from .rules import charge\nfrom .api import fee\nfrom .missing import other\n"
+                "def direct(): return charge()\ndef via_api(): return fee()\ndef absent(): return other()\n"
+            ),
+            f"{alternate}rules.py": "def charge(): return 2\n",
+            f"{alternate}missing.py": "def other(): return 3\n",
+            "external.py": f"from {absolute} import charge\ndef ambiguous(): return charge()\n",
+        }
+    )
+    monkeypatch.chdir(root)
+    with open_db(readonly=True) as db:
+        calls = [
+            tuple(row)
+            for row in db.execute(
+                "SELECT s.name, f.path, t.name FROM edges e JOIN symbols s ON s.id=e.source_id "
+                "JOIN symbols t ON t.id=e.target_id JOIN files f ON f.id=t.file_id "
+                "WHERE e.kind='call' AND s.name IN ('direct','via_api','absent','ambiguous') ORDER BY s.name"
+            )
+        ]
+    assert calls == [("direct", f"{package}/rules.py", "charge"), ("via_api", f"{package}/rules.py", "charge")]
+
+
 def test_django_relative_import_cannot_borrow_a_root_package(project_factory, monkeypatch):
     root = project_factory(
         {
