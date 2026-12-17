@@ -89,9 +89,9 @@ jobs:
       # it to the declared version: a ref that is not yet tagged fails this
       # workflow in the USER'S repository with 'Unable to resolve action'.
       # Harden further by resolving the tag to its reviewed 40-character SHA.
-      - uses: Cranot/roam-code@v14.2.3
+      - uses: Cranot/roam-code@v14.3.0
         with:
-          version: "14.2.3"
+          version: "14.3.0"
           commands: ${{ steps.pr-range.outputs.base != '' && 'fitness pr-risk' || 'fitness' }}
           changed-only: ${{ steps.pr-range.outputs.base != '' }}
           base-ref: ${{ steps.pr-range.outputs.base }}
