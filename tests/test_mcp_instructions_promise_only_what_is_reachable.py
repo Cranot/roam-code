@@ -17,9 +17,9 @@ from __future__ import annotations
 import ast
 import inspect
 import re
-from pathlib import Path
 
 from roam import mcp_server
+from tests._helpers.repo_root import repo_root
 
 
 def test_affected_tests_preset_metadata_matches_the_server():
@@ -44,7 +44,7 @@ def _instructions() -> str:
 
 
 def test_agent_guidance_does_not_promise_fixed_search_savings():
-    skill = Path(__file__).resolve().parents[1] / "skills" / "roam" / "SKILL.md"
+    skill = repo_root() / "skills" / "roam" / "SKILL.md"
     for text in (_instruction_literal(), _instructions(), skill.read_text(encoding="utf-8")):
         assert not re.search(r"replaces\s+5\s*(?:-|–|to)\s*10\b", text, re.IGNORECASE)
         assert "always try roam first" not in text.lower()

@@ -179,10 +179,10 @@ def extract(ctx, source, inputs_spec, expect_spec, bucket_by, derive_spec, where
         return
     verdict = f"{stats.kept} cases extracted from {stats.read} records into {out_path} ({len(stats.buckets)} buckets)"
     facts = [
-        f"{stats.kept} cases extracted",
+        f"Corpus contains {stats.kept} extracted records",
         f"{stats.read} records scanned",
         f"{stats.skipped_missing} records skipped (missing mapped values)",
-        f"{len(stats.buckets)} buckets",
+        f"{len(stats.buckets)} distinct bucket keys",
     ]
     summary = {
         "verdict": verdict,
@@ -319,7 +319,11 @@ def audit(ctx, corpus, base_key, rate_key, target_key, rate_map_spec, gross_key,
         f"{unex_net} unexplained by the best net rule, {unex_best_fam} by the best family rule, "
         f"{unex_union} by NO family rule at all [{', '.join(report['families_fitted'])}]"
     )
-    facts = [f"{ev} cases scanned", f"{unex_union} residual cases found", f"{len(report['buckets'])} buckets"]
+    facts = [
+        f"{ev} cases scanned",
+        f"{unex_union} cases unmatched by any fitted rules",
+        f"{len(report['buckets'])} distinct bucket keys",
+    ]
     if probe_net:
         probe = _net_probe(probe_net, cases, report, base_key, rate_key, target_key, rate_map)
         report["net_probe"] = probe
@@ -477,7 +481,7 @@ def check(ctx, corpus, rule, base_key, rate_key, target_key, rate_map_spec, runn
     facts = [
         verdict,
         f"{result.failed} mismatches found",
-        f"{omitted} cases omitted",
+        f"Sampling excluded {omitted} corpus records",
     ]
     summary = {
         "verdict": verdict,

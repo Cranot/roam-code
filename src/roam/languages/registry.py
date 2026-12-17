@@ -19,9 +19,9 @@ if TYPE_CHECKING:
 # _EXTENSION_MAP is kept as a module-level name for backward compatibility with
 # any internal code that references it directly, but it is now an alias.
 _EXTENSION_MAP: dict[str, str] = EXTENSION_MAP
-# An extension can have a grammar and a generic extractor without a
-# dedicated language implementation. Named lookup (indexer) and path
-# lookup (change review) must route those files to the same extractor.
+# parser.EXTENSION_MAP maps 73 extensions to 43 distinct language names.
+# Some use a generic extractor. Named lookup (indexer) and path lookup
+# (change review) must route those files to the same extractor.
 _MAPPED_LANGUAGES = frozenset(EXTENSION_MAP.values())
 
 # JavaScript / TypeScript family — the set of ``files.language`` values whose
