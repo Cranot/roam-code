@@ -8,42 +8,35 @@ treating this as a leaderboard entry — it is not one.
 
 ## Provenance
 
-The current baseline below has a named commit, index and dependency profile.
-Historical experiments retain their own dates and environments; they were not
-rerun with this baseline. Report a reproduction mismatch with those details.
+On 2026-12-17 we ran both dependency profiles in separate full-history
+checkouts of `9b751026ee96062028eb776e79e500d65b0cb0a4` (Roam 14.3.0 candidate).
+We used Linux, CPython 3.11.15 and the default fast reranker in both.
+Both completed without partial results.
 
-| field | value |
-|---|---|
-| Commit | `b3447d3d9d0bdd9e2974b4a7be484fb98842c445` (measured runtime/source, before this documentation update) |
-| Date measured | 2026-09-08, Europe/Athens (2026-09-07 UTC) |
-| roam version | 14.1.0 |
-| Index | **fresh full index**, full Git history — 5,125 files, 48,007 symbols, 82,006 edges; schema 20 |
-| Git scope | Full checkout ancestry: 2,649 commits; index contains 1,986 git-commit rows, not every ancestry commit |
-| Task set | `bench/retrieve/roam_self.jsonl` — 30 tasks |
-| Task SHA-256 | `d3e3d15fe0582913e2d662de0d9e72faf165f912c8135ee09c2d3b1b0321d2c1`; unchanged from September 5 |
-| Reranker | `--rerank fast` (the default). No learned ranker. |
-| Dependencies | `uv sync --locked --no-default-groups`; no NumPy/SciPy; degree-with-seed-boost ranking fallback |
-| Semantic | **inert** — no semantic/learned extras, 0/48,007 dense vectors, so ζ=0.2 contributes nothing |
-| Platform | Linux, CPython 3.11.15; agrees with GitHub Actions Ubuntu 24.04 / CPython 3.11.16 |
-| Independent reproduction | Windows / CPython 3.12.13, same minimal profile and separate fresh index: identical per-task recalls and aggregate values |
+| Field | Observation |
+| --- | --- |
+| Source history | 2,936 commits in the checkout, 2,260 commit rows in each index |
+| Forced full index | Schema 20, 5,399 files, 56,744 symbols, 89,608 edges |
+| Search data | 56,744 full-text rows and zero dense vectors in each index |
+| Task file | `bench/retrieve/roam_self.jsonl`, 30 tasks |
+| Task SHA-256 | `d3e3d15fe0582913e2d662de0d9e72faf165f912c8135ee09c2d3b1b0321d2c1` |
+| CI installation | Locked metrics extra with NumPy 2.4.4 and SciPy 1.17.1 |
+| Minimal installation | Same lock, no optional dependencies |
 
 ## Quick reproduce
 
 ```bash
-# Use a separate checkout of the measured commit; this selects minimal extras.
-git checkout --detach b3447d3d9d0bdd9e2974b4a7be484fb98842c445
-uv sync --locked --no-default-groups --python 3.11
-
-# Build a FULL index, preserving other repo-local state.
+# In a separate checkout, match the CI installation.
+git checkout --detach 9b751026ee96062028eb776e79e500d65b0cb0a4
+uv sync --locked --no-default-groups --extra metrics --python 3.11
 uv run --no-sync roam index --force
-
-# 2. Run the harness.
-uv run --no-sync roam --json eval-retrieve \
-    --tasks bench/retrieve/roam_self.jsonl \
-    --emit-format coderag \
-    --emit-out bench/retrieve/roam_self.coderag.jsonl \
-    --emit-k 20
+uv run --no-sync roam --json eval-retrieve --tasks bench/retrieve/roam_self.jsonl
 ```
+
+For the minimal installation, use a second checkout and omit
+`--extra metrics`. To export candidates, append `--emit-format coderag
+--emit-out candidates.jsonl --emit-k 20` to the evaluation command.
+The checked-in export retains its September provenance.
 
 > **Historical index experiment — 2026-08-06, commit `0f3d3ac1`.**
 > These retained measurements used the same binary, commit and task file,
@@ -63,14 +56,27 @@ uv run --no-sync roam --json eval-retrieve \
 
 <!-- canonical-recall:begin -- parsed by bench/retrieve/check_published_recall.py; keep the format -->
 ```
-recall@5  = 0.644
-recall@10 = 0.783
-recall@20 = 0.872
+recall@5  = 0.633
+recall@10 = 0.761
+recall@20 = 0.919
 ```
 <!-- canonical-recall:end -->
 
-(30 tasks, full self-bench, default weights, `--rerank fast`, no learned
-ranker, minimal dependencies, fresh full index at `b3447d3d`.)
+The rounded figures above use the metrics extra, matching CI.
+
+| Fresh index, 30 tasks | Recall@5 | Recall@10 | Recall@20 |
+| --- | ---: | ---: | ---: |
+| Metrics extra | 0.6333 | 0.7611 | 0.9194 |
+| Minimal install | 0.6833 | 0.8167 | 0.8861 |
+
+The installation that retrieved more expected files depended on the
+file budget. The minimal install led at five and ten files. With twenty
+files the metrics extra led. These are averages on Roam’s own tasks.
+
+### Historical measurement and candidate export, September 8
+
+At `b3447d3d9d0bdd9e2974b4a7be484fb98842c445` (14.1.0), the minimal
+installation indexed 5,125 files, 48,007 symbols and 82,006 edges.
 
 The [CI run](https://github.com/Cranot/roam-code/actions/runs/34169970244)
 reported the four-decimal values **0.6444 / 0.7833 / 0.8722**. Its documentation
@@ -91,12 +97,12 @@ The September 5 baseline at `5c56ff47` was 0.7056 / 0.7833 / 0.8556, on
 5,074 files / 47,542 symbols / 99,217 edges. Both the source corpus and graph
 definition have changed since then; this is not a fixed-corpus performance
 comparison. To investigate rather than simply replace the published claim,
-two additional controls hold the current corpus and dependency profile fixed:
+two additional controls held the September 8 corpus and dependency profile fixed.
 
-| Current-corpus configuration | edges | recall@5 | recall@10 | recall@20 |
+| September 8 configuration | edges | recall@5 | recall@10 | recall@20 |
 |---|---|---|---|---|
-| Current index and runtime | 82,006 | 0.6444 | 0.7833 | 0.8722 |
-| Same current index; only `retrieve.pipeline` and `retrieve.rerank` loaded from `5c56ff47` | 82,006 | 0.6444 | 0.7833 | 0.8722 |
+| September 8 index and runtime | 82,006 | 0.6444 | 0.7833 | 0.8722 |
+| Same September 8 index, only `retrieve.pipeline` and `retrieve.rerank` loaded from `5c56ff47` | 82,006 | 0.6444 | 0.7833 | 0.8722 |
 | Separate full index; only the Python extractor loaded from `5c56ff47`, current ranking | 100,736 | 0.6722 | 0.7833 | 0.8722 |
 
 The old ranking-module control produces identical ordered per-task results.
@@ -130,15 +136,9 @@ isolated wheel environment were evaluated before and after adding only NumPy
 libraries and power-iteration PageRank with them. The dependency profile changes
 which K performs better; this is not a uniform quality improvement or an OS
 effect. The development environment reproduced the numerical-profile row.
-The canonical CI numbers refer to the minimal profile, not every installation.
-
-Only the canonical minimal-profile values are checked in CI on every push and
-PR — `bench/retrieve/check_published_recall.py` re-measures against a fresh
-index and fails the build if the published
-numbers and the measured numbers drift more than ±0.06 apart, **in either
-direction**. Numbers that quietly improve are as much a docs bug as numbers
-that quietly regress; this file went stale for three minor versions the
-first way.
+The December measurements above use the metrics profile for the CI check.
+The checker compares the rounded values in both documents to a fresh
+measurement. The tolerance remains ±0.06 per K in either direction.
 
 ## Output format
 
@@ -229,7 +229,7 @@ current baseline (each row = that table emptied, everything else intact):
 
 Those historical rows showed limited graph/co-change influence in that
 configuration. They do not establish the contribution of each signal in the
-current minimal profile. The September dependency control above independently
+December profiles. The September dependency control above independently
 demonstrates that the numerical backend affects ranking on the same index;
 neither experiment is evidence of a universal quality gain.
 
@@ -278,11 +278,9 @@ labels, a fixed comparison baseline and an explicit evaluation protocol.
 * **No learned ranker.** This submission uses `--rerank fast` (the
   default). The optional `--rerank learned` (`[learned]` extra,
   LightGBM LambdaMART distillation) is not exercised here.
-* **Recall@20 is not recall@5.** The current minimal profile finds about
-  64% of labeled expected files at K=5 and 87% at K=20, averaged per task.
-  Quote K, date and dependency profile. File recall does not measure agent task
-  success, content sufficiency, or the need for follow-up searches. The historical
-  numerical-profile result is not a current-commit measurement.
+* **Quote the file budget.** With the metrics extra, mean recall was
+  about 63% at five files and 92% at twenty. Include the date and dependency
+  profile. File recall measures neither task success nor context sufficiency.
 * **Some tasks still miss at least one expected file.** Most are missing
   a `commands/cmd_FOO.py` companion whose path token is structurally
   distinct from the engine module's tokens. The fix would be a
@@ -291,11 +289,11 @@ labels, a fixed comparison baseline and an explicit evaluation protocol.
 
 ## Known defects
 
-The following findings were recorded on 2026-08-06. This September baseline
-uses a full index; it does not retest the old incremental-index experiment or
-claim these historical findings are all still live. The Coderag export path was
-invoked again; its stdout preamble remains observable. The BEIR run-name literal
-is still present in the current source.
+These are historical findings from 2026-08-06. The September and December
+measurements used full indexes. They did not repeat the incremental-index
+experiment. The September check also observed the Coderag stdout preamble
+and BEIR run-name literal. Check those paths again before applying the
+historical findings below to a newer build.
 
 1. **Incremental indexing does not resync FTS5.** `build_fts_index`
    (`src/roam/search/index_embeddings.py`) syncs by rowid-set difference

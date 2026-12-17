@@ -23,20 +23,14 @@ def history(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(cmd_postmortem, "ensure_index", lambda: None)
     monkeypatch.setattr(cmd_pr_replay, "ensure_index", lambda: None)
+    # Configure the temporary repository once. Per-command identity on
+    # the baseline alone leaves later commits without an author in CI.
     for args in (
         ["init", "-q"],
-        [
-            "-c",
-            "user.name=Trial",
-            "-c",
-            "user.email=t@example.invalid",
-            "-c",
-            "commit.gpgsign=false",
-            "commit",
-            "--allow-empty",
-            "-qm",
-            "baseline",
-        ],
+        ["config", "--local", "user.name", "Trial"],
+        ["config", "--local", "user.email", "t@example.invalid"],
+        ["config", "--local", "commit.gpgsign", "false"],
+        ["commit", "--allow-empty", "-qm", "baseline"],
     ):
         subprocess.run(["git", *args], cwd=tmp_path, check=True, capture_output=True, timeout=15)
     return tmp_path
@@ -110,7 +104,11 @@ def test_partial_critique_preserves_low_severity_and_withholds_recommendation(hi
     monkeypatch.setattr(cmd_postmortem, "_critique_diff", partial)
     for n in range(2):
         (history / "a.py").write_text(f"value = {n}\n", encoding="utf-8")
-        git_commit(history)
+        # A failed fixture commit must fail here, before replay sees a short range.
+        subprocess.run(["git", "add", "--", "a.py"], cwd=history, check=True, capture_output=True, timeout=15)
+        subprocess.run(
+            ["git", "commit", "-qm", f"update {n}"], cwd=history, check=True, capture_output=True, timeout=15
+        )
     result = CliRunner().invoke(cli, ["--json", "pr-replay", "--range", "HEAD~2..HEAD"])
     data = json.loads(result.stdout)
     assert data["summary"]["partial_success"] is True

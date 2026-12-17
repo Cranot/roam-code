@@ -6,8 +6,8 @@ labeled set of (task, expected_files) pairs.
 ## Quick start
 
 ```bash
-# In a separate checkout, reproduce the minimal dependency profile used by CI.
-uv sync --locked --no-default-groups --python 3.11
+# In a separate checkout, match the metrics dependencies used in CI.
+uv sync --locked --no-default-groups --extra metrics --python 3.11
 
 # Build a FULL index first, preserving other repo-local state.
 uv run --no-sync roam index --force
@@ -18,19 +18,17 @@ uv run --no-sync roam eval-retrieve --tasks bench/retrieve/roam_self.jsonl
 # Sweep weight vectors (α / β / γ / δ / ε)
 uv run --no-sync roam eval-retrieve --tasks bench/retrieve/roam_self.jsonl --sweep
 
-# Pipe to a CI gate (0.85 is the current pinned floor -- see below)
-uv run --no-sync roam --json eval-retrieve --tasks ... --min-recall-at-20 0.85
+# Optional local floor for this task set
+uv run --no-sync roam --json eval-retrieve --tasks bench/retrieve/roam_self.jsonl --min-recall-at-20 0.85
 ```
 
 > **Benchmark against a fresh index and a named dependency profile.** A
 > historical 2026-08-06 experiment measured **0.781** recall@20 on an
 > incrementally maintained index versus **0.914** on a full build at the
-> same commit. That experiment is retained in [SUBMISSION.md](SUBMISSION.md),
-> not presented as a new measurement of today's incremental path. Optional
-> NumPy/SciPy dependencies also change ranking: the minimal and historical
-> numerical profiles below are different measurements, not interchangeable
-> environments. Use a separate checkout for the minimal-profile sync above;
-> it intentionally excludes development and numerical extras.
+> same commit. [SUBMISSION.md](SUBMISSION.md) preserves the historical
+> experiment. The December comparison uses forced full indexes throughout.
+> Use separate checkouts for the two dependency profiles. The metrics
+> extra installs NumPy and SciPy, which can change ranking.
 
 ## Task file format
 
@@ -65,42 +63,37 @@ benchmark, not a complete relevance or task-success score.
 
 ## Current baseline — `roam_self.jsonl` (30 tasks)
 
-Measured **2026-09-08 (Europe/Athens)** at commit
-`b3447d3d9d0bdd9e2974b4a7be484fb98842c445`, roam-code 14.1.0, against a
-**fresh full index** (5,125 files / 48,007 symbols / 82,006 edges), full Git
-history, `--rerank fast`, and the locked
-**minimal installation**: no NumPy/SciPy, semantic or learned-ranker extras.
-Independent Linux/Python 3.11 and Windows/Python 3.12 full-index reproductions
-agree on all 30 tasks' recalls with the
-[exact-commit CI measurement](https://github.com/Cranot/roam-code/actions/runs/34169970244).
-That CI run failed the old published-number gate; it is evidence of the
-measurement and discrepancy, not a green release receipt.
+We measured the same 30 tasks on **2026-12-17** in two full-history
+checkouts of [Roam 14.3.0 candidate at `9b751026`](https://github.com/Cranot/roam-code/commit/9b751026ee96062028eb776e79e500d65b0cb0a4).
+Both fresh indexes contained 5,399 files, 56,744 symbols and 89,608 edges.
+Both runs used Linux, Python 3.11.15 and the default fast reranker.
+
+| Locked installation | Recall@5 | Recall@10 | Recall@20 |
+| --- | ---: | ---: | ---: |
+| Minimal | 0.6833 | 0.8167 | 0.8861 |
+| With `--extra metrics` (CI) | 0.6333 | 0.7611 | 0.9194 |
+
+The minimal install retrieved more of the expected files in the first
+five and ten results. At twenty, the metrics install retrieved more.
+State the file budget and installation when quoting a number. This test
+measures expected files on one project. It cannot predict how often an
+agent will finish a task.
+
+The following rounded values match the dependency profile used by
+[`dogfood.yml`](../../.github/workflows/dogfood.yml).
 
 <!-- canonical-recall:begin -- parsed by check_published_recall.py; keep the format -->
 ```
-recall@5  = 0.644
-recall@10 = 0.783
-recall@20 = 0.872
+recall@5  = 0.633
+recall@10 = 0.761
+recall@20 = 0.919
 ```
 <!-- canonical-recall:end -->
 
-| K  | mean recall | comment |
-|----|-------------|---------|
-|  5 | **0.644** | minimal-install profile |
-| 10 | **0.783** | minimal-install profile |
-| 20 | **0.872** | minimal-install profile; always quote K |
-
-Compared with the September 5 snapshot, top-5 recall is lower, top-10 is
-unchanged and top-20 is higher. A controlled old-extractor build explains
-part of the top-5 loss: the Python local-reference correction changes the
-graph and candidate ordering. Restoring the old ranking modules alone on the
-current index leaves every task result unchanged. These controls do not
-isolate the remaining corpus/history effects or establish a uniform quality
-gain. See [the controlled comparison](SUBMISSION.md#september-8-controlled-comparison).
-
-The September 5 numerical-dependency control is retained below and in
-[SUBMISSION.md](SUBMISSION.md); it was **not** rerun at the current commit.
-The CI gate targets the minimal profile, not every installation.
+To reproduce the minimal run, omit `--extra metrics` when syncing a
+second clean checkout of the same revision. Keep the task labels and
+reranker fixed. See the [September controls](SUBMISSION.md#september-8-controlled-comparison)
+for earlier comparisons.
 
 Exact command, index provenance, per-signal ablations, and the reasons to
 distrust a stale index are in [SUBMISSION.md](SUBMISSION.md). These
@@ -111,7 +104,7 @@ tolerance merely to clear the gate.
 
 ### Historical baselines
 
-Kept so the history is auditable; these rows were not rerun for the September 8 baseline.
+Kept so the history is auditable; each row describes its original revision.
 Different dependency profiles and corpora prevent a controlled trend claim.
 
 | when | commit | recall@5 | recall@10 | recall@20 | note |
@@ -121,6 +114,7 @@ Different dependency profiles and corpora prevent a controlled trend claim.
 | 2026-08-06 | `0f3d3ac1` | 0.642 | 0.772 | 0.914 | historical full-index measurement; numerical dependency profile was not recorded |
 | 2026-09-05 | `5c56ff47` | 0.706 | 0.783 | 0.856 | fresh full index; minimal profile; Linux and Windows agree |
 | 2026-09-05 | `5c56ff47` | 0.633 | 0.764 | 0.897 | same Windows environment/index plus NumPy 2.4.4 and SciPy 1.17.1 |
+| 2026-09-08 | [`b3447d3d`](https://github.com/Cranot/roam-code/actions/runs/34169970244) | 0.644 | 0.783 | 0.872 | minimal install, Linux and Windows agreed |
 
 The 2026-05-01 row sat in this file as "current" until 2026-08-06 while
 the retriever improved underneath it, so this README understated real
@@ -155,7 +149,7 @@ uv run --no-sync python bench/retrieve/check_published_recall.py --eval-json eva
 ```
 
 * **Tolerance: ±0.06 absolute**, per K, unchanged. CI uses **full history**
-  (`fetch-depth: 0`) and the minimal dependency profile. The earlier rationale
+  (`fetch-depth: 0`) and the metrics dependency profile. The earlier rationale
   claiming shallow history was a smaller perturbation than an empty co-change
   table was disproved by the August 12 experiment recorded in the checker:
   recall@20 was 0.9139 with full history, 0.8778 with no co-change rows, and
