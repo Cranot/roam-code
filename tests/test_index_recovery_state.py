@@ -112,7 +112,10 @@ deadline = time.monotonic() + 30
 while not start_path.exists() and time.monotonic() < deadline:
     time.sleep(0.01)
 claim = _claim_index_lock(lock_path)
-result_path.write_text("claimed" if claim is not None else "blocked", encoding="utf-8")
+# The parent treats presence as completion. Publish only after closing the file.
+pending = result_path.with_suffix(".pending")
+pending.write_text("claimed" if claim is not None else "blocked", encoding="utf-8")
+pending.replace(result_path)
 if claim is not None:
     while not release_path.exists() and time.monotonic() < deadline:
         time.sleep(0.01)
