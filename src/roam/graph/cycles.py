@@ -411,20 +411,18 @@ _PROPAGATION_COST_NODE_LIMIT = 500
 
 
 def propagation_cost(G: nx.DiGraph) -> float:
-    """Compute the Propagation Cost metric (MacCormack et al. 2006).
+    """Compute Roam's propagation cost over distinct ordered pairs.
 
-    PC = fraction of the system potentially affected by a change to any
-    single component.  Computed as ``sum(V) / n²`` where V is the
-    transitive closure (visibility) matrix.
+    Divide the number of reachable pairs (u, v) with u != v by n * (n - 1).
+    A graph with fewer than two nodes has cost zero. Cycles and explicit
+    self-loops never make a node count as its own dependent.
 
     Returns a value in [0, 1]:
       0 → no transitive dependencies at all (fully decoupled)
       1 → every component can reach every other (fully coupled)
 
-    For graphs larger than ``_PROPAGATION_COST_NODE_LIMIT`` nodes the
-    full transitive closure (O(V*(V+E))) is prohibitively expensive.
-    In that case we use a BFS-sampled approximation: compute reachable
-    set sizes for a random sample of nodes and extrapolate.
+    For graphs larger than ``_PROPAGATION_COST_NODE_LIMIT`` nodes, estimate
+    that fraction from the descendants of a seeded sample of sources.
 
     Reference: MacCormack, Rusnak & Baldwin (2006),
     "Exploring the Structure of Complex Software Designs."
@@ -436,9 +434,10 @@ def propagation_cost(G: nx.DiGraph) -> float:
     if n > _PROPAGATION_COST_NODE_LIMIT:
         return _propagation_cost_sampled(G, n)
 
-    # Transitive closure: V[i][j] = 1 iff j is reachable from i
-    TC = nx.transitive_closure(G, reflexive=False)
-    return round(TC.number_of_edges() / (n * (n - 1)), 4)
+    # Match the sampled path's definition. A non-reflexive transitive
+    # closure can still contain diagonal edges induced by cycles.
+    total_reach = sum(len(nx.descendants(G, v)) for v in G)
+    return round(total_reach / (n * (n - 1)), 4)
 
 
 def _propagation_cost_sampled(G: nx.DiGraph, n: int, sample_size: int = 200) -> float:

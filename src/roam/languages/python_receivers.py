@@ -1,4 +1,4 @@
-"""Resolve the lexical implementation of a Python instance-method call in one file."""
+"""Resolve lexical Python bindings for instance methods and explicit imports."""
 
 from __future__ import annotations
 
@@ -14,6 +14,58 @@ class PythonMethodTargets:
         self._scope_bindings = {}
         self._instance_attributes = {}
         self._targets = {}
+        self.from_imports = self._direct_imports(module)
+        self._function_imports = {}
+
+    @staticmethod
+    def _direct_imports(body):
+        imports = {}
+        for statement in body.named_children:
+            if statement.type != "import_from_statement":
+                continue
+            path = statement.child_by_field_name("module_name")
+            for item in statement.children_by_field_name("name"):
+                alias = item.child_by_field_name("alias")
+                original = item.child_by_field_name("name") if alias is not None else item
+                if path and original:
+                    local = alias if alias is not None else original
+                    imports[local.text] = (path.text.decode(), original.text.decode())
+        return imports
+
+    def function_import(self, scope, identifier):
+        """None means no direct import. An empty tuple means the binding is uncertain."""
+        if scope is None or scope.type != "function_definition":
+            return None
+        if scope.id not in self._function_imports:
+            body = scope.child_by_field_name("body")
+            self._function_imports[scope.id] = self._direct_imports(body) if body else {}
+        imported = self._function_imports[scope.id].get(identifier.text)
+        if imported is None:
+            return None
+        writes = self._bindings(scope).get(identifier.text, ())
+        if len(writes) != 1 or writes[0].end_byte > identifier.start_byte:
+            return ()
+        return imported
+
+    def competing_binding(self, identifier):
+        """Check writes, including imports and loop targets, outside nested scopes."""
+        name = identifier.text
+        bindings = self._bindings(self.module)
+        if len(bindings.get(name, ())) != 1 or b"*" in bindings:
+            return True
+        scope = identifier.parent
+        in_function = False
+        while scope is not None and scope != self.module:
+            if scope.type in _FUNCTIONS:
+                body = scope.child_by_field_name("body")
+                if body is not None and body.start_byte <= identifier.start_byte < body.end_byte:
+                    in_function = True
+                    if name in self._bindings(scope):
+                        return True
+            elif scope.type == "class_definition" and not in_function and name in self._bindings(scope):
+                return True
+            scope = scope.parent
+        return False
 
     @staticmethod
     def _parameter_name(parameter):
@@ -39,8 +91,17 @@ class PythonMethodTargets:
                 name = definition.child_by_field_name("name")
                 if name is not None:
                     found[name.text].append(node)
+                # Decorators and default arguments execute in the enclosing
+                # scope. A named expression there can replace an import.
+                body_node = definition.child_by_field_name("body")
+                pending.extend(child for child in definition.named_children if child != body_node)
+                if node != definition:
+                    pending.extend(child for child in node.named_children if child != definition)
                 continue
-            if kind in _FUNCTIONS or kind in _COMPREHENSIONS:
+            if kind == "lambda":
+                params = node.child_by_field_name("parameters")
+                if params is not None:
+                    pending.append(params)
                 continue
             if kind in ("import_statement", "import_from_statement"):
                 for item in node.children_by_field_name("name"):
@@ -50,7 +111,9 @@ class PythonMethodTargets:
                 if any(c.type == "wildcard_import" for c in node.named_children):
                     found[b"*"].append(node)
                 continue
-            if kind in ("assignment", "augmented_assignment", "for_statement", "for_in_clause"):
+            # Walk comprehensions for := writes in the enclosing scope.
+            # Their for_in_clause targets stay local to the comprehension.
+            if kind in ("assignment", "augmented_assignment", "for_statement"):
                 target = node.child_by_field_name("left")
             elif kind in ("named_expression", "as_pattern"):
                 target = node.child_by_field_name("name" if kind == "named_expression" else "alias")
@@ -126,8 +189,24 @@ class PythonMethodTargets:
             node = node.parent
         return None
 
-    def imported_class_base(self, base):
-        """Identify a module-level class binding used as the base of a function-local class."""
+    def module_member(self, attribute, scope=None):
+        """None leaves ordinary object dispatch alone. () blocks an ambiguous import."""
+        root = attribute.child_by_field_name("object")
+        writes = self._bindings(scope or self.module).get(root.text, ())
+        if not any(node.type == "import_statement" for node in writes):
+            return None
+        # A visible module binding rules out matching an unrelated class
+        # with the same spelling, even if a more local binding obscures it.
+        if min(w.end_byte for w in writes) > root.start_byte:
+            return ()
+        if scope is not None:
+            return self._declared_binding(scope, root.text, attribute.child_by_field_name("attribute")) or ()
+        if self.competing_binding(root):
+            return ()
+        return self.imported_binding(attribute) or ()
+
+    def imported_binding(self, base):
+        """Resolve a declared module member or the base of a function-local class."""
         member = base.child_by_field_name("attribute")
         root = base.child_by_field_name("object") if member is not None else base
         if root is None or root.type != "identifier":
@@ -143,12 +222,26 @@ class PythonMethodTargets:
                 if name in writes or (member is not None and (name, member.text) in writes):
                     return None
             scope = scope.parent
-        bindings = self._bindings(self.module)
+        return self._declared_binding(self.module, name, member)
+
+    def _declared_binding(self, scope, name, member):
+        bindings = self._bindings(scope)
         declarations = bindings.get(name, ())
-        if len(declarations) != 1 or b"*" in bindings or (member is not None and (name, member.text) in bindings):
+        if not declarations or b"*" in bindings or (member is not None and (name, member.text) in bindings):
             return None
         statement = declarations[0]
-        if statement.parent != self.module:
+        body = scope if scope == self.module else scope.child_by_field_name("body")
+        # Two identical unconditional imports in one function declare the
+        # same module. Keep conditional imports and other writes ambiguous.
+        if len(declarations) > 1 and not (
+            scope != self.module
+            and member is not None
+            and statement.type == "import_statement"
+            and len(statement.children_by_field_name("name")) == 1
+            and all(d.parent == body and d.text == statement.text for d in declarations)
+        ):
+            return None
+        if statement.parent != body:
             return None
         if member is None and statement.type == "class_definition":
             return "", name.decode("utf-8")

@@ -464,6 +464,41 @@ class TestImportAwareResolution:
 class TestMultilineTemplateAttributes:
     """Verify scan_template_references handles multi-line attribute values."""
 
+    def test_offsets_reset_per_pattern_and_preserve_order(self):
+        body = (
+            '<Panel @click="early" :title="heading">\r\n'
+            "{{ unknown }}\n{{\n α + first }}\r\n"
+            '<p v-if="visible">{{ first + second }}</p>'
+        )
+        refs = scan_template_references(body, 11, {"Panel", "first", "second", "early", "visible", "heading"}, "A.vue")
+        assert [(r["target_name"], r["line"]) for r in refs] == [
+            ("first", 13),
+            ("second", 15),
+            ("heading", 11),
+            ("visible", 15),
+            ("early", 11),
+            ("Panel", 11),
+        ]
+
+    def test_line_lookup_does_not_rescan_a_growing_prefix(self):
+        class MeasuredText(str):
+            work = 0
+
+            def __getitem__(self, key):
+                result = super().__getitem__(key)
+                if isinstance(key, slice):
+                    self.work += len(result)
+                return result
+
+            def count(self, sub, start=0, end=None):
+                self.work += (len(self) if end is None else end) - start
+                return super().count(sub, start, end)
+
+        text = MeasuredText("".join("{{ item%d }}\n" % i for i in range(80)))
+        refs = scan_template_references(text, 7, {f"item{i}" for i in range(80)}, "B.vue")
+        assert [r["line"] for r in refs] == list(range(7, 87))
+        assert text.work <= 4 * len(text)
+
     def test_multiline_class_binding(self):
         """:class="cn(\n  isRowFocused(row)\n)" → isRowFocused detected."""
         template = "<div\n  :class=\"cn(\n    isRowFocused(row) && 'font-semibold'\n  )\"\n>\n</div>"

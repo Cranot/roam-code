@@ -65,7 +65,7 @@ def nested_function_definitions(body, *, include_classes=False):
 class PythonExtractor(LanguageExtractor):
     """Full Python symbol and reference extractor."""
 
-    VERSION = "3.0.0"
+    VERSION = "3.6.0"
 
     @property
     def language_name(self) -> str:
@@ -100,7 +100,7 @@ class PythonExtractor(LanguageExtractor):
             )
             if (base := info.get("local_base")) is not None:
                 # Imported bases of local classes must not bind to a same-named decoy.
-                binding = self._method_targets.imported_class_base(base)
+                binding = self._method_targets.imported_binding(base)
                 if binding is None:
                     continue
                 ref["python_base_module"], ref["target_name"] = binding
@@ -744,6 +744,8 @@ class PythonExtractor(LanguageExtractor):
                 aug_right = child.child_by_field_name("right")
                 if aug_left is not None and self.node_text(aug_left, source) == "__all__" and aug_right is not None:
                     self._extract_dunder_all_refs(aug_right, source, refs, scope_name)
+                # The RHS can itself call a function, e.g. parts += convert(items).
+                self._walk_refs(child, source, file_path, refs, scope_name)
             elif child.type == "type_alias_statement":
                 # PEP 695 type aliases: `type Alias = Expr`
                 self._extract_type_alias_refs(child, source, refs, scope_name)
@@ -870,10 +872,8 @@ class PythonExtractor(LanguageExtractor):
                             line=sub.start_point[0] + 1,
                             source_name=scope_name,
                         )
-                        target_line = self._local_function_line(sub, source, name)
-                        if target_line is not None:
-                            ref["local_target_line"] = target_line
-                        refs.append(ref)
+                        if self._bind_identifier(sub, source, ref):
+                            refs.append(ref)
                     elif sub.type == "attribute":
                         name = self.node_text(sub, source)
                         refs.append(
@@ -1219,40 +1219,23 @@ class PythonExtractor(LanguageExtractor):
         mod_path = self.node_text(module_node, source) if module_node else ""
 
         for child in node.children:
-            if child.type == "dotted_name" and child != module_node:
-                name = self.node_text(child, source)
-                refs.append(
-                    self._make_reference(
-                        target_name=name,
-                        kind="import",
-                        line=child.start_point[0] + 1,
-                        source_name=scope_name,
-                        import_path=f"{mod_path}.{name}" if mod_path else name,
-                    )
-                )
-            elif child.type == "aliased_import":
-                name_node = child.child_by_field_name("name")
-                if name_node:
-                    name = self.node_text(name_node, source)
-                    refs.append(
-                        self._make_reference(
-                            target_name=name,
-                            kind="import",
-                            line=child.start_point[0] + 1,
-                            source_name=scope_name,
-                            import_path=f"{mod_path}.{name}" if mod_path else name,
-                        )
-                    )
-            elif child.type == "wildcard_import":
-                refs.append(
-                    self._make_reference(
-                        target_name="*",
-                        kind="import",
-                        line=child.start_point[0] + 1,
-                        source_name=scope_name,
-                        import_path=f"{mod_path}.*" if mod_path else "*",
-                    )
-                )
+            if child == module_node or child.type not in ("dotted_name", "aliased_import", "wildcard_import"):
+                continue
+            original = child.child_by_field_name("name") if child.type == "aliased_import" else child
+            if original is None:
+                continue
+            name = self.node_text(original, source)
+            ref = self._make_reference(
+                target_name=name,
+                kind="import",
+                line=child.start_point[0] + 1,
+                source_name=scope_name,
+                import_path=f"{mod_path}.{name}" if mod_path else name,
+            )
+            if scope_name and mod_path and name != "*":
+                # Import edges inside methods have an owning symbol too.
+                ref["python_import_module"] = mod_path
+            refs.append(ref)
 
     def _extract_typevar_refs(self, args_node, source, refs, scope_name) -> None:
         """Emit type_ref edges for TypeVar constraint and bound arguments.
@@ -1305,28 +1288,126 @@ class PythonExtractor(LanguageExtractor):
                                 )
                             )
 
-    def _extract_call(self, node, source, refs, scope_name):
+    def _bind_identifier(self, node, source, ref, *, local_only=False, receiver=False):
+        """Keep local identity first and never resolve an alias by its spelling alone."""
+        name = ref["target_name"]
+        if not local_only:
+            scope = next(self._containing_value_scopes(node), None)
+            imported = self._method_targets.function_import(scope, node)
+            if imported is not None:
+                if not imported or self._is_locally_bound(node, source, name, stop_at=scope):
+                    return False
+                ref["python_import_module"], ref["target_name"] = imported
+                return True
+        target_line = self._local_function_line(node, source, name)
+        if target_line is not None:
+            ref["local_target_line"] = target_line
+            return True
+        if local_only:
+            return False
+        binding = self._method_targets.from_imports.get(node.text)
+        renamed = binding is not None and binding[1] != name
+        # A parameter or assignment can shadow an explicit import, even
+        # inside an argument such as build(prepare()).read(). Leave ordinary
+        # unqualified dependency-injection calls to the existing resolver.
+        if (binding or receiver or ref["kind"] == "reference") and self._is_locally_bound(node, source, name):
+            return False
+        # A plain function import carries the same module identity as an
+        # alias. Without it, two modules exporting e.g. loc() can acquire
+        # each other's callers and callbacks just by their index order.
+        plain_function = binding is not None and not renamed and not name[:1].isupper()
+        if ref["kind"] == "reference" and not renamed and (not plain_function or name in _BUILTIN_TYPES):
+            return name not in _BUILTIN_TYPES
+        if not receiver and binding is None:
+            return True
+        # A plain constructor import is only a disambiguation hint. A
+        # repeated local import can name the very same class (e.g. pytest's
+        # Parser). Preserve normal lookup if the hint cannot be established.
+        # An alias, in contrast, must never fall back to its local spelling.
+        if self._method_targets.competing_binding(node):
+            return not (renamed or receiver or plain_function)
+        if renamed or receiver or plain_function:
+            # Empty module selects this file's exports. A call recovered from
+            # a receiver must never fall back to a global name match.
+            ref["python_import_module"], ref["target_name"] = binding or ("", name)
+        else:
+            # Prefer the declared class over the generic uppercase-name heuristic.
+            ref["python_constructor_module"] = binding[0]
+        return True
+
+    def _extract_receiver_calls(self, node, source, refs, scope_name):
+        """Walk only the callee spine in build()[0].read().strip() or factory()().
+
+        Each call owns its argument walk. Avoid copying and recursively
+        resolving ever longer prefixes for an unknown fluent interface.
+        """
+        while node is not None:
+            if node.type == "attribute":
+                node = node.child_by_field_name("object")
+            elif node.type == "subscript":
+                # The producer is the indexed value. The index is a separate expression.
+                node = node.child_by_field_name("value")
+            elif node.type in ("parenthesized_expression", "await"):
+                node = next((child for child in node.named_children if child.type != "comment"), None)
+            elif node.type in ("boolean_operator", "conditional_expression"):
+                # The receiver can have multiple producers, as in (load() or {}).get(key).
+                self._walk_refs(node, source, "", refs, scope_name)
+                break
+            elif node.type == "call":
+                self._extract_call(node, source, refs, scope_name, receiver=True)
+                node = node.child_by_field_name("function")
+            else:
+                break
+
+    def _module_member(self, node, source):
+        root = node.child_by_field_name("object")
+        if root is None or root.type != "identifier" or node.child_by_field_name("attribute") is None:
+            return None
+        scope = next(self._containing_value_scopes(root), None)
+        binding = self._method_targets.module_member(node, scope)
+        if binding is None and scope is not None:
+            scope = None
+            binding = self._method_targets.module_member(node)
+        if binding and self._is_locally_bound(root, source, self.node_text(root, source), stop_at=scope):
+            return ()
+        return binding
+
+    def _extract_call(self, node, source, refs, scope_name, *, receiver=False):
         func_node = node.child_by_field_name("function")
         if func_node is None:
             return
 
+        target_line = self._method_targets.target(func_node) if func_node.type == "attribute" else None
+        module_member = (
+            self._module_member(func_node, source) if func_node.type == "attribute" and target_line is None else None
+        )
+        if receiver and func_node.type != "identifier" and target_line is None and module_member is None:
+            # Unknown receiver identity does not obscure explicit calls in its arguments.
+            args = node.child_by_field_name("arguments")
+            if args is not None:
+                self._walk_refs(args, source, "", refs, scope_name)
+            return
         name = self.node_text(func_node, source)
+        if not receiver and "(" in name:
+            self._extract_receiver_calls(func_node, source, refs, scope_name)
         ref = self._make_reference(
             target_name=name,
             kind="call",
             line=func_node.start_point[0] + 1,
             source_name=scope_name,
         )
+        emit_call = True
         if func_node.type == "identifier":
-            target_line = self._local_function_line(func_node, source, name)
-            if target_line is not None:
-                ref["local_target_line"] = target_line
-        elif func_node.type == "attribute":
-            target_line = self._method_targets.target(func_node)
-            if target_line is not None:
-                ref["target_name"] = self.node_text(func_node.child_by_field_name("attribute"), source)
-                ref["local_target_line"] = target_line
-        refs.append(ref)
+            emit_call = self._bind_identifier(func_node, source, ref, receiver=receiver)
+        elif target_line is not None:
+            ref["target_name"] = self.node_text(func_node.child_by_field_name("attribute"), source)
+            ref["local_target_line"] = target_line
+        elif module_member is not None:
+            emit_call = bool(module_member)
+            if emit_call:
+                ref["python_import_module"], ref["target_name"] = module_member
+        if emit_call:
+            refs.append(ref)
 
         # Recurse into call arguments for nested calls
         args = node.child_by_field_name("arguments")
@@ -1433,18 +1514,14 @@ class PythonExtractor(LanguageExtractor):
         name = self.node_text(node, source)
         if not name:
             return
-        target_line = self._local_function_line(node, source, name)
-        if target_line is None and (local_only or name in _BUILTIN_TYPES or self._is_locally_bound(node, source, name)):
-            return
         ref = self._make_reference(
             target_name=name,
             kind="reference",
             line=node.start_point[0] + 1,
             source_name=scope_name,
         )
-        if target_line is not None:
-            ref["local_target_line"] = target_line
-        refs.append(ref)
+        if self._bind_identifier(node, source, ref, local_only=local_only):
+            refs.append(ref)
 
     def _local_function_line(self, node, source, name: str) -> int | None:
         """Look up a written local definition through the containing Python scopes."""
@@ -1583,14 +1660,22 @@ class PythonExtractor(LanguageExtractor):
         cache[node.id] = result
         return result
 
-    def _is_locally_bound(self, node, source, name: str) -> bool:
+    def _is_locally_bound(self, node, source, name: str, *, stop_at=None) -> bool:
         """Resolve bare-value shadowing without inventing global-name edges."""
-        for scope in self._containing_value_scopes(node):
+        for scope in self._containing_value_scopes(node, include_comprehensions=True):
+            if scope.type in _COMPREHENSION_NODES:
+                if self._comprehension_binds(scope, node, source, name):
+                    return True
+                continue
             bound, globals_, _ = self._function_bindings(scope, source)
             if name in globals_:
                 return False
             if name in bound:
                 return True
+            if scope == stop_at:
+                # This function imported the name. An outer parameter cannot
+                # shadow it, but a comprehension inside the function can.
+                return False
         return False
 
     def _emit_bare_attribute_ref(self, node, source, refs, scope_name) -> None:
@@ -1610,14 +1695,22 @@ class PythonExtractor(LanguageExtractor):
         name = self.node_text(node, source)
         if not name:
             return
-        refs.append(
-            self._make_reference(
-                target_name=name,
-                kind="reference",
-                line=node.start_point[0] + 1,
-                source_name=scope_name,
-            )
+        if "(" in name:
+            # A value like verify().ok has an actual producer, not a dotted callback name.
+            self._extract_receiver_calls(node, source, refs, scope_name)
+            return
+        binding = self._module_member(node, source)
+        if binding == ():
+            return
+        ref = self._make_reference(
+            target_name=name,
+            kind="reference",
+            line=node.start_point[0] + 1,
+            source_name=scope_name,
         )
+        if binding:
+            ref["python_import_module"], ref["target_name"] = binding
+        refs.append(ref)
 
     def _extract_keyword_argument_ref(self, node, source, refs, scope_name):
         """``fn=probe_disk`` in a call: the VALUE is a higher-order

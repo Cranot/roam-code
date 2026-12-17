@@ -212,6 +212,30 @@ class TestFastClusterQuality:
 
 
 class TestCompareFingerprints:
+    def test_compare_requires_numeric_coordinates_and_explains_saturation(self):
+        from roam.graph.fingerprint import compare_fingerprints
+
+        base = {
+            "topology": {"layers": 1, "modularity": -0.1, "fiedler": 0.0, "tangle_ratio": 0.0},
+            "hub_bridge_ratio": 0,
+            "pagerank_gini": 0,
+            "dependency_direction": "top-down",
+            "antipatterns": {"god_objects": 0, "cyclic_clusters": 0},
+        }
+        for invalid in [None, False, "0.5", float("nan"), float("inf"), -0.1, 1.1]:
+            with pytest.raises(ValueError, match="pagerank_gini"):
+                compare_fingerprints(base, {**base, "pagerank_gini": invalid})
+        with pytest.raises(ValueError, match="god_objects"):
+            compare_fingerprints({**base, "antipatterns": {"cyclic_clusters": 0}}, base)
+        same = compare_fingerprints(base, base)
+        assert same["similarity"] == 1 and same["largest_contributor"] is None
+        other = {**base, "antipatterns": {"god_objects": 150, "cyclic_clusters": 0}}
+        result = compare_fingerprints(base, other)
+        assert result["similarity"] == 0 and result["euclidean_distance"] == 1.0607
+        assert result["largest_contributor"] == "god_objects"
+        assert result["per_metric"]["god_objects"]["squared_distance_share"] == 1.0
+        assert result["similarity_clipped"] is True
+
     def test_compare_fingerprints_same(self, fp_project, monkeypatch):
         """Comparing identical fingerprints should give similarity close to 1.0."""
         monkeypatch.chdir(fp_project)
@@ -267,6 +291,78 @@ class TestCompareFingerprints:
 
 
 class TestCLIFingerprint:
+    def test_compare_requires_an_export_and_preserves_existing_files(self, fp_project, monkeypatch, tmp_path):
+        monkeypatch.chdir(fp_project)
+        runner = CliRunner()
+        baseline = tmp_path / "baseline.json"
+        output = tmp_path / "output.json"
+        output.write_bytes(b"keep")
+
+        def run(*args):
+            result = invoke_cli(runner, ["fingerprint", *args], cwd=fp_project, json_mode=True)
+            assert result.exit_code == 0, result.output
+            return json.loads(result.stdout)
+
+        envelope = run("--export", str(baseline))
+        raw = baseline.read_bytes()
+        for invalid in [b"{}", json.dumps(envelope).encode(), b"broken json"]:
+            baseline.write_bytes(invalid)
+            result = run("--compare", str(baseline), "--export", str(output))
+            assert result["summary"]["partial_success"] is True
+            assert "comparison unavailable" in result["summary"]["verdict"]
+            assert "comparison" not in result and "similarity_score" not in result["summary"]
+            assert "topology" in result["fingerprint"]
+            assert output.read_bytes() == b"keep"
+        baseline.write_bytes(raw)
+        result = run("--compare", str(baseline), "--export", str(output))
+        assert result["summary"]["similarity_score"] == 1
+        assert not result["summary"]["partial_success"]
+        assert json.loads(output.read_bytes())["topology"] == json.loads(raw)["topology"]
+
+    def test_compare_refuses_export_aliases(self, fp_project, monkeypatch, tmp_path):
+        monkeypatch.chdir(fp_project)
+        runner = CliRunner()
+        baseline = tmp_path / "baseline.json"
+        invoke_cli(runner, ["fingerprint", "--export", str(baseline)], cwd=fp_project)
+        saved = json.loads(baseline.read_bytes())
+        saved["topology"]["layers"] += 1
+        original = json.dumps(saved).encode()
+        baseline.write_bytes(original)
+        alias = tmp_path / "alias.json"
+        alias.hardlink_to(baseline)
+        for dest in [baseline, alias]:
+            result = invoke_cli(
+                runner,
+                ["fingerprint", "--compare", str(baseline), "--export", str(dest)],
+                cwd=fp_project,
+                json_mode=True,
+            )
+            data = json.loads(result.stdout)
+            assert baseline.read_bytes() == dest.read_bytes() == original
+            assert data["summary"]["partial_success"] and "comparison" not in data
+            assert "different files" in " ".join(data["warnings_out"])
+
+    def test_graph_failure_cannot_create_a_new_baseline(self, fp_project, monkeypatch, tmp_path):
+        from roam.graph import builder
+
+        monkeypatch.chdir(fp_project)
+        runner = CliRunner()
+        baseline = tmp_path / "snapshot.json"
+        invoke_cli(runner, ["fingerprint", "--export", str(baseline)], cwd=fp_project)
+        original = baseline.read_bytes()
+
+        def fail(*_args, **_kwargs):
+            raise RuntimeError("graph unavailable")
+
+        monkeypatch.setattr(builder, "build_symbol_graph", fail)
+        for flag in ["--export", "--compare"]:
+            result = invoke_cli(runner, ["fingerprint", flag, str(baseline)], cwd=fp_project, json_mode=True)
+            data = json.loads(result.stdout)
+            assert result.exit_code == 0 and data["summary"]["partial_success"]
+            assert "current topology unavailable" in data["summary"]["verdict"]
+            assert "comparison" not in data and "similarity_score" not in data["summary"]
+            assert baseline.read_bytes() == original
+
     def test_cli_fingerprint_runs(self, fp_project, monkeypatch):
         monkeypatch.chdir(fp_project)
         runner = CliRunner()

@@ -6,6 +6,7 @@ stays high-signal.
 
 from __future__ import annotations
 
+import ast
 import re
 
 from roam.catalog.python_idioms import (
@@ -13,6 +14,60 @@ from roam.catalog.python_idioms import (
     _match_in_doc_or_comment,
     _strip_strings_and_comments,
 )
+
+
+def _first_matches(source):
+    from roam.catalog.python_idioms import first_match_lookups
+
+    return list(first_match_lookups(ast.parse(source)))
+
+
+def test_first_match_lookups_repeated_pairs_and_projections():
+    source = """\
+def render(rows, edges):
+    for (a, b), meta in sorted(edges.items()):
+        α = next(r for r in rows if r["id"] == a)
+        β = next((r.label for r in rows if b == r.id), None)
+    return [(next(g["label"] for g in rows if g["id"] == a),
+             next(g["label"] for g in rows if g["id"] == b))
+            for (a, b), meta in sorted(edges.items())]
+"""
+    assert _first_matches(source) == [
+        (3, 14, "rows", "id", "raises"),
+        (4, 14, "rows", "id", "default"),
+        (5, 14, "rows", "id", "raises"),
+        (6, 14, "rows", "id", "raises"),
+    ]
+    assert _first_matches("def f(keys, rows):\n    return [next(r for r in rows if r.code == k.code) for k in keys]")
+
+
+def test_first_match_lookups_require_stable_collection_and_dependent_key():
+    hit = "next((r for r in rows if r.id == key), None)"
+    loop = "for key in keys:\n    row = " + hit
+    for source in (
+        "row = " + hit,
+        "next = custom\n" + loop,
+        "from elsewhere import other as next\n" + loop,
+        "def f(next):\n    for key in keys:\n        row = " + hit,
+        "def f():\n    for key in keys:\n        row = " + hit + "\n    next = custom",
+        loop.replace("row = ", "def later(): return "),
+        loop.replace("row = ", "row = lambda: "),
+        loop.replace("row = ", "rows = by_key[key]\n    row = "),
+        loop.replace("row = ", "key = fixed\n    row = "),
+        loop + "\n    rows.append(row)",
+        loop + "\n    rows[0].id = key",
+        loop + "\n    break",
+        "[" + hit + " for key in rows]",
+        loop.replace("key in keys", "key in rows"),
+        loop.replace("r in rows", "r in key"),
+        loop.replace("r.id == key", "r.id == constant"),
+        loop.replace("r.id == key", "r.id == key and r.active"),
+        loop.replace("r.id == key", "r.id != key"),
+        loop.replace("r.id == key", "key == key"),
+        loop.replace("r in rows", "key in rows"),
+        "for key in keys:\n    pass\nelse:\n    row = " + hit,
+    ):
+        assert not _first_matches(source), source
 
 
 def test_match_in_doc_or_comment():
@@ -141,14 +196,98 @@ def test_append_then_sort_in_loop():
 
 
 def test_pop0_in_loop():
-    from roam.catalog.python_idioms import _POP0_IN_LOOP_RE as R
+    from unittest.mock import patch
 
-    bug = "    while q:\n        item = q.pop(0)\n"
-    assert _hits(R, bug)
-    safe = "    item = q.pop(0)\n"  # one-off dequeue outside a loop
-    assert not _hits(R, safe)
-    safe2 = "    while q:\n        item = q.pop()\n"  # pop from the END is O(1)
-    assert not _hits(R, safe2)
+    from roam.catalog import python_idioms as idioms
+
+    source = """
+def build():
+    bins = {1: [], 2: []}
+    return bins
+
+def choose():
+    bins = build()
+    while bins:
+        chosen = 1
+        # LONG
+        emit(bins[chosen].pop(0))
+
+class Graph:
+    def children(self, node):
+        if not node:
+            return []
+        return [n for n in node.children]
+
+    def walk(self, node):
+        q = self.children(node)
+        while q:
+            item = q.pop(0)
+            q.extend(self.children(item))
+
+def plain(xs):
+    queue = list(xs)
+    for x in xs:
+        emit(queue.pop (
+            0
+        ))
+
+def decoys(xs, mapping: dict):
+    q = []
+    d = {0: 42}
+    while xs:
+        d.pop(0)
+        mapping.pop(0)
+        q.pop()
+        def inner():
+            return q.pop(0)
+    else:
+        q.pop(0)
+    q.pop(0)
+
+def replaced():
+    bins = build()
+    bins[1] = {0: "not a list"}
+    while bins:
+        bins[1].pop(0)
+
+def unknown(xs):
+    q = []
+    q = {0: 42}
+    for i in xs:
+        q.pop(0)
+""".replace("LONG", "x" * 400)
+    with (
+        patch.object(idioms, "_python_files", return_value=[(1, "app.py")]),
+        patch.object(idioms, "_file_text", return_value=source),
+        patch.object(idioms, "_line_to_symbol", return_value=[(1, 1, 99, "func")]),
+    ):
+        hits = idioms.detect_pop0_in_loop(None)
+    assert [h["location"] for h in hits] == ["app.py:11", "app.py:22", "app.py:28"]
+    queues = {h["evidence"]["queue"]["receiver"]: h["evidence"]["queue"] for h in hits}
+    assert queues["bins[chosen]"]["origin"] == "list_bucket"
+    assert queues["q"]["growth_observed"] is True
+    assert all(h["review_only"] and h["detector_version"] for h in hits)
+    applicable = idioms.applicable_idiom_detectors("queue.pop (\n 0)")
+    assert any(task == "py-pop0-queue" for task, _, _ in applicable)
+
+
+def test_queue_growth_belongs_to_the_removal_loop():
+    import ast
+
+    from roam.catalog.python_idioms import _queue_sites
+
+    tree = ast.parse("""
+def trim(rows):
+    section = []
+    for row in rows:
+        section.append(row)
+    while section and not section[0]:
+        section.pop(0)
+    return section
+""")
+    ((_, evidence),) = _queue_sites(tree)
+    assert evidence["growth_observed"] is False
+    assert evidence["inspects_front"] is True
 
 
 def test_deepcopy_in_loop():

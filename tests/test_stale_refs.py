@@ -1659,6 +1659,25 @@ class TestStaleRefsMcpSchema:
 
 
 class TestStaleRefsAutoFixAnchor:
+    def test_equal_best_anchors_stay_unfixed(self, cli_runner, tmp_path, monkeypatch):
+        proj = tmp_path / "tied"
+        proj.mkdir()
+        (proj / "guide.md").write_text("# Install v1\n\n# Install v2\n", encoding="utf-8")
+        readme = proj / "README.md"
+        original = "[setup](guide.md#install-v)\n"
+        readme.write_text(original, encoding="utf-8")
+        git_init(proj)
+        monkeypatch.chdir(proj)
+        result = invoke_cli(cli_runner, ["stale-refs"], cwd=proj, json_mode=True)
+        data = parse_json_output(result, "stale-refs")
+        assert data["summary"]["anchor_findings"] == 1
+        for extra in ([], ["--fix-medium"]):
+            result = invoke_cli(cli_runner, ["stale-refs", "--fix", "apply", *extra], cwd=proj)
+            assert result.exit_code == 0, result.output
+            assert readme.read_text(encoding="utf-8") == original, data["targets"]
+        assert data["summary"]["fixable_count"] == 0
+        assert not data["targets"][0].get("hint")
+
     def test_fix_apply_rewrites_high_confidence_anchor_hint(self, cli_runner, tmp_path, monkeypatch):
         """A HIGH-confidence anchor-similarity hint (``#mcp-server`` →
         ``#mcp-servers``) must be auto-fixable via ``--fix apply``.

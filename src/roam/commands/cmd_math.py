@@ -40,6 +40,22 @@ def _resolve_scope_file_ids(conn, scope_paths) -> tuple[set[int], list[str]]:
     return ids, misses
 
 
+def _lookup_patterns(findings: list[dict]) -> list[dict]:
+    """Group comparable questions before paging. Shared keys do not imply shared implementations."""
+    groups = defaultdict(list)
+    fields = ("field", "demand", "missing", "equality")
+    for finding in findings:
+        detail = (finding.get("evidence") or {}).get("lookup")
+        if finding.get("task_id") == "repeated-lookup" and detail and not finding.get("suppressed"):
+            key = tuple(detail[field] for field in fields)
+            groups[key].append(finding["location"].rsplit(":", 1)[0])
+    return [
+        {**dict(zip(fields, key)), "sites": len(paths), "files": len(set(paths))}
+        for key, paths in sorted(groups.items(), key=lambda item: (-len(item[1]), item[0]))
+        if len(paths) > 1
+    ][:5]
+
+
 def _apply_task_cap(findings: list[dict], limit: int, max_per_task: int) -> tuple[list[dict], int]:
     """Apply a first-page per-task cap, then backfill to preserve limit."""
     if limit <= 0:
@@ -87,6 +103,12 @@ def _apply_task_cap(findings: list[dict], limit: int, max_per_task: int) -> tupl
     requires_index=True,
 )
 @click.command()
+@click.option(
+    "--counts-only", is_flag=True, help="With --cases, emit aggregate evidence only. Requires an existing index."
+)
+@click.option(
+    "--cases", metavar="FILE", help="Review paired observations against a catalog task and find a nearby agreeing case."
+)
 @click.option("--task", "task_filter", default=None, help="Filter by task ID (e.g. sorting, membership)")
 @click.option(
     "--confidence",
@@ -163,7 +185,7 @@ def _apply_task_cap(findings: list[dict], limit: int, max_per_task: int) -> tupl
     "list_tasks",
     is_flag=True,
     default=False,
-    help="Print task ids, detector counts, categories, and best suggestions; then exit.",
+    help="List tasks without indexing. Add --task ID to see its cost and review example when available.",
 )
 @click.option(
     "--only",
@@ -191,7 +213,7 @@ def _apply_task_cap(findings: list[dict], limit: int, max_per_task: int) -> tupl
         "show only NEW findings vs the JSON envelope at this path. "
         "Pair with `roam --json algo > .roam/math-baseline.json` to take a "
         "snapshot, then `roam algo --since .roam/math-baseline.json` to see "
-        "only what regressed since."
+        "new or changed review sites. Repeated lookups and temporary collections also compare operation evidence."
     ),
 )
 @click.option(
@@ -233,12 +255,14 @@ def math_cmd(
     since_baseline,
     include_tests,
     scope_paths,
+    cases=None,
+    counts_only=False,
 ):
-    """Detect suboptimal algorithms and suggest better approaches.
+    """Review algorithm choices and the assumptions behind alternatives.
 
     Scans indexed symbols for common algorithmic anti-patterns
     (manual sort, linear search, nested-loop lookup, busy wait, etc.)
-    and recommends better alternatives from a universal catalog.
+    and suggests alternatives to check against the workload and caller requirements.
 
     Unlike ``smells`` (which flags style and structural patterns like god
     classes or long methods), this command focuses on algorithm choices and
@@ -249,6 +273,8 @@ def math_cmd(
     \b
     Examples:
       roam algo
+      roam algo --list-tasks --task nested-lookup
+      roam algo --task avoid-materialization
       roam algo --task search-sorted
       roam algo --confidence high --max-per-task 3
       roam algo --framework django
@@ -257,6 +283,10 @@ def math_cmd(
     (implicit ORM N+1 patterns), and ``complexity`` (per-symbol
     cognitive metrics).
     """
+    if cases is not None or counts_only:
+        from roam.commands.cmd_case_table import paired_report
+
+        return paired_report(ctx, "algo", cases, counts_only=counts_only)
     json_mode = ctx.obj.get("json") if ctx.obj else False
     sarif_mode = ctx.obj.get("sarif") if ctx.obj else False
     _json_mode_warnings: list[str] = []
@@ -270,7 +300,7 @@ def math_cmd(
 
     if list_detectors:
         # A3/W1316 — enumerate the full runtime detector surface. The
-        # decorator registry covers the 34 universal catalog detectors; the
+        # decorator registry covers the universal catalog detectors; the
         # runtime also loads Python-specific idiom detectors from
         # python_idioms.py. Emit JSON when --json was set so CI / agents can
         # consume the metadata without parsing text columns.
@@ -325,9 +355,31 @@ def math_cmd(
         from collections import Counter
 
         from roam.catalog.detectors import list_detector_surface
-        from roam.catalog.tasks import CATALOG, best_way
+        from roam.catalog.tasks import CATALOG, REVIEW_EXAMPLES, best_way
 
         entries = list_detector_surface()
+        if task_filter:
+            entries = [e for e in entries if e["task_id"] == task_filter]
+            if not entries:
+                message = f"Unknown task {task_filter!r}. Run `roam algo --list-tasks` to see task ids."
+                if json_mode:
+                    click.echo(
+                        to_json(
+                            json_envelope(
+                                "algo",
+                                summary={
+                                    "verdict": message,
+                                    "partial_success": True,
+                                    "task_count": 0,
+                                    "detector_count": 0,
+                                    "unknown_task": task_filter,
+                                },
+                                tasks=[],
+                            )
+                        )
+                    )
+                    ctx.exit(2)
+                raise click.BadParameter(message, param_hint="--task")
         counts = Counter(e["task_id"] for e in entries)
         sources_by_task: dict[str, set[str]] = defaultdict(set)
         languages_by_task: dict[str, set[str]] = defaultdict(set)
@@ -343,7 +395,7 @@ def math_cmd(
             tasks.append(
                 {
                     "task_id": task_id,
-                    "name": task["name"] if task else task_id,
+                    "name": task["name"] if task else REVIEW_EXAMPLES.get(task_id, {}).get("name", task_id),
                     "category": (
                         task["category"]
                         if task
@@ -356,24 +408,26 @@ def math_cmd(
                     "best_way": best["id"] if best else "",
                     "best_name": best["name"] if best else "",
                     "best_time": best["time"] if best else "",
+                    **({"review": REVIEW_EXAMPLES[task_id]} if task_id in REVIEW_EXAMPLES else {}),
                 }
             )
 
         catalog_task_count = sum(1 for t in tasks if t["task_id"] in CATALOG)
         js_task_count = sum(1 for t in tasks if t["task_id"] not in CATALOG and "js_idioms" in t["sources"])
         python_task_count = len(tasks) - catalog_task_count - js_task_count
+        verdict = (
+            f"Review {tasks[0]['name']}" + (f" ({task_filter})" if tasks[0]["name"] != task_filter else "")
+            if task_filter and tasks
+            else f"{len(tasks)} algo task ids ({catalog_task_count} catalog tasks, "
+            f"{python_task_count} Python idiom tasks, {js_task_count} JS idiom tasks)"
+        )
         if json_mode:
             click.echo(
                 to_json(
                     json_envelope(
                         "algo",
                         summary={
-                            "verdict": (
-                                f"{len(tasks)} algo task ids "
-                                f"({catalog_task_count} catalog tasks, "
-                                f"{python_task_count} Python idiom tasks, "
-                                f"{js_task_count} JS idiom tasks)"
-                            ),
+                            "verdict": verdict,
                             "task_count": len(tasks),
                             "catalog_task_count": catalog_task_count,
                             "python_idiom_task_count": python_task_count,
@@ -386,18 +440,28 @@ def math_cmd(
             )
             return
 
-        click.echo(
-            f"VERDICT: {len(tasks)} algo task ids "
-            f"({catalog_task_count} catalog tasks, {python_task_count} Python idiom tasks, "
-            f"{js_task_count} JS idiom tasks)"
-        )
+        click.echo(f"VERDICT: {verdict}")
         if not tasks:
             return
         click.echo()
-        click.echo(f"  {'task':<32s} {'category':<15s} {'kind':<10s} {'detectors':<9s} best")
+        click.echo(f"  {'task':<32s} {'category':<15s} {'kind':<10s} {'detectors':<9s} option")
         for t in tasks:
             best = t["best_name"] or "-"
             click.echo(f"  {t['task_id']:<32s} {t['category']:<15s} {t['kind']:<10s} {t['detector_count']:<9d} {best}")
+            if task_filter:
+                if t["best_time"]:
+                    click.echo(f"  Cost: {t['best_time']}")
+                if "review" in t:
+                    review = t["review"]
+                    if "cost" in review:
+                        click.echo(f"  Measure: {review['cost']}")
+                    click.echo(f"  {review['question']}")
+                    click.echo(f"  Try: {review['example']}")
+                    click.echo(f"  Observe: {review['observe']}")
+                    if review.get("cases"):
+                        click.echo(
+                            f"  Get example inputs and expected outputs with roam --json algo --list-tasks --task {task_filter}"
+                        )
         return
 
     # validate --task against the detector task surface; on typo, show
@@ -548,10 +612,7 @@ def math_cmd(
                 click.echo(f"NOTE: {msg}", err=True)
             _filter_warnings.append(msg)
 
-        # `--since baseline.json`: keep only findings whose
-        # (task_id, location, symbol_name) tuple isn't in the baseline. The
-        # tuple is the same shape used by `_finding()` for finding_id derivation,
-        # so two runs over the same indexed code produce stable matches.
+        # Older baselines identify the first selection on each line.
         baseline_count = 0
         since_kept = 0
         if since_baseline:
@@ -563,12 +624,32 @@ def math_cmd(
             except (OSError, _json.JSONDecodeError) as exc:
                 click.echo(f"NOTE: --since baseline could not be loaded: {exc}", err=True)
                 baseline_findings = []
-            baseline_keys = {(f.get("task_id"), f.get("location"), f.get("symbol_name")) for f in baseline_findings}
+
+            from roam.output.sarif import algo_review_digest
+
+            def site(f):
+                digest = algo_review_digest(f)
+                if digest is None:
+                    return None
+                evidence = f.get("evidence") or {}
+                selection = evidence.get("selection") or {}
+                use = evidence.get("result_use") or {}
+                return (
+                    f.get("task_id"),
+                    f.get("location"),
+                    f.get("symbol_name"),
+                    selection.get("occurrence", 1),
+                    use.get("column"),
+                    use.get("producer"),
+                    use.get("name"),
+                    digest,
+                )
+
+            baseline_keys = {site(f) for f in baseline_findings}
+            baseline_keys.discard(None)
             baseline_count = len(baseline_findings)
             before_n = len(findings)
-            findings = [
-                f for f in findings if (f.get("task_id"), f.get("location"), f.get("symbol_name")) not in baseline_keys
-            ]
+            findings = [f for f in findings if site(f) not in baseline_keys]
             since_kept = len(findings)
             click.echo(
                 f"--since: baseline had {baseline_count} finding(s); "
@@ -595,7 +676,8 @@ def math_cmd(
         for f in findings:
             lang = lang_map.get(f.get("symbol_id"), "")
             f["language"] = lang
-            f["tip"] = get_tip(f["task_id"], f["suggested_way"], lang)
+            if not f.get("tip"):
+                f["tip"] = get_tip(f["task_id"], f["suggested_way"], lang)
             if not f.get("fix"):
                 f["fix"] = get_fix(f["task_id"], lang)
 
@@ -611,7 +693,7 @@ def math_cmd(
         # flip partial_success so the agent sees WHY suppressions are not
         # firing. Mirrors the cmd_alerts / cmd_pr_risk discipline.
         _suppression_warnings: list[str] = []
-        findings, suppressed_count = annotate_with_suppression(
+        findings, suppressed_before_limit = annotate_with_suppression(
             findings,
             command="math",
             warnings_out=_suppression_warnings,
@@ -629,8 +711,10 @@ def math_cmd(
         )
 
         # Apply limit + optional first-page diversity cap.
+        lookup_patterns = _lookup_patterns(findings) if "lookup_scan" in detector_meta else []
         effective_cap = max_per_task if not task_filter else 0
-        truncated = len(findings) > limit
+        total_before_limit = len(findings)
+        truncated = limit > 0 and total_before_limit > limit
         findings, deferred_by_cap = _apply_task_cap(findings, limit, effective_cap)
 
         # Group by task category
@@ -654,6 +738,9 @@ def math_cmd(
         # M14: honest verdict — distinguish raw counts from verified status.
         # Suppressed findings stay in `findings` so they appear in JSON; we
         # subtract from `total` for the verdict line (unsuppressed candidates).
+        # Keep all three existing counters on the same page. Subtracting
+        # all suppressions from a limited result could yield negative totals.
+        suppressed_count = sum(1 for f in findings if f.get("suppressed"))
         unsuppressed_total = total - suppressed_count
         # when many findings cluster on one detector, hint
         # at the dominant category in the verdict line so users skim it before
@@ -685,8 +772,41 @@ def math_cmd(
                 f"surfaced ({conf_str}{category_hint}); {suppressed_count} suppressed via "
                 ".roamignore-findings / inline annotation / suppressions.json"
             )
+        elif any(f.get("review_only") for f in findings):
+            verdict = f"Review {total} algorithmic candidate{'s' if total != 1 else ''} ({conf_str}{category_hint})"
         else:
             verdict = f"{total} algorithmic improvement{'s' if total != 1 else ''} found ({conf_str}{category_hint})"
+
+        lookup_scan = detector_meta.get("lookup_scan")
+        operation_scan = detector_meta.get("operation_scan")
+        for scan, label, empty in (
+            (lookup_scan, "lookup", "repeated key searches"),
+            (operation_scan, "operation", "temporary collection candidates"),
+        ):
+            if scan is None:
+                continue
+            checked, selected = scan["files_checked"], scan["files_selected"]
+            unbound = scan["unbound_sites"]
+            if not total:
+                verdict = f"No {empty} returned under the current scope and filters."
+            if checked < selected or not selected or unbound:
+                warning = f"Incomplete {label} review ({checked} of {selected} files checked, {unbound} unbound sites)"
+                stale, missing = scan["stale_files"], scan["missing_hashes"]
+                if stale or missing:
+                    warning += f". Skipped {stale} changed files and {missing} without indexed hashes. Run roam index"
+                _filter_warnings.append(warning)
+                verdict = f"{warning}. {verdict}"
+        use_scan = detector_meta.get("result_use_scan")
+        if use_scan is not None:
+            checked, selected = use_scan["files_checked"], use_scan["files_selected"]
+            if not total and task_filter == "py-first-result":
+                verdict = "No first-result candidates returned under current scope and filters. Include both sides."
+            if checked < selected or not selected:
+                warning = f"Incomplete first-result review ({checked} of {selected} Python files checked)"
+                _filter_warnings.append(warning)
+                verdict = f"{warning}. {verdict}"
+        if truncated:
+            verdict += f". Page contains {total} of {total_before_limit} findings."
 
         # W-dogfood: LAW 6 (verdict-works-alone) + Pattern 2 (silent
         # fallback). When --only/--exclude contained unknown detector
@@ -735,6 +855,12 @@ def math_cmd(
             _math_summary: dict = {
                 "verdict": verdict,
                 "total": total,
+                "total_before_limit": total_before_limit,
+                **({"result_use_scan": use_scan} if use_scan is not None else {}),
+                **({"lookup_scan": lookup_scan} if lookup_scan is not None else {}),
+                **({"operation_scan": operation_scan} if operation_scan is not None else {}),
+                **({"lookup_patterns": lookup_patterns} if lookup_scan is not None else {}),
+                "suppressed_before_limit": suppressed_before_limit,
                 "unsuppressed_total": unsuppressed_total,
                 "suppressed_count": suppressed_count,
                 "by_category": dict((k, len(v)) for k, v in by_category.items()),
@@ -845,6 +971,13 @@ def math_cmd(
         # W1331: same disclosure for the human-readable branch.
         echo_text_warnings(_all_warnings_out)
         click.echo(f"VERDICT: {verdict}")
+        if lookup_patterns:
+            click.echo("Repeated lookup patterns across unsuppressed sites before paging:")
+            for group in lookup_patterns:
+                click.echo(
+                    f"  {group['field']} ({group['demand']}, {group['equality']}, missing={group['missing']})"
+                    f"  {group['sites']} sites in {group['files']} files"
+                )
         if effective_cap > 0 and not task_filter:
             click.echo(f"Ordering: highest impact first (diversity cap {effective_cap}/task on first page)")
         else:
@@ -871,7 +1004,9 @@ def math_cmd(
         text_findings = filter_suppressed(findings)
         if not text_findings:
             click.echo()
-            click.echo("(all findings suppressed; pass --json to see them)")
+            click.echo(
+                "(all findings on this page suppressed, run roam --budget 0 --json algo --limit 0 and retain your filters)"
+            )
             return
 
         click.echo()
@@ -904,16 +1039,20 @@ def math_cmd(
                             suggested = w
 
                 click.echo(f"  {kind_abbr:<5s} {name:<40s} {location}  [{conf}, impact={impact_score:.1f}]")
-                if detected:
+                if (f.get("evidence") or {}).get("operation"):
+                    click.echo(f"        Current: {f['reason']}")
+                elif detected:
                     click.echo(f"        Current: {detected['name']} -- {detected['time']}")
-                if suggested:
-                    click.echo(f"        Better:  {suggested['name']} -- {suggested['time']}")
-                    tip_text = f.get("tip", "")
-                    if tip_text:
-                        click.echo(f"        Tip: {tip_text}")
-                    fix_text = f.get("fix", "")
-                    if fix_text:
-                        click.echo(f"        Fix: {fix_text.splitlines()[0]}")
+                if suggested and suggested != detected:
+                    label = "Option" if f.get("review_only") else "Better"
+                    click.echo(f"        {label}:  {suggested['name']} -- {suggested['time']}")
+                tip_text = f.get("tip", "")
+                if tip_text and (f.get("review_only") or (suggested and suggested != detected)):
+                    click.echo(f"        Tip: {tip_text}")
+                fix_text = f.get("fix", "")
+                if fix_text:
+                    label = "Check" if f.get("review_only") else "Fix"
+                    click.echo(f"        {label}: {fix_text.splitlines()[0]}")
                 # surface matched_patterns on a single line
                 # so users see WHY this fired without --json. Quiet (line
                 # omitted) when the detector didn't populate the field.
@@ -927,4 +1066,4 @@ def math_cmd(
             click.echo()
 
         if truncated:
-            click.echo(f"  (showing {limit} of more findings, use --limit to see more)")
+            click.echo(f"  (page contains {total} of {total_before_limit} findings, use --limit 0 to include all)")

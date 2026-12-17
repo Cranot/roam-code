@@ -1,4 +1,4 @@
-"""Resolve class identities from explicit Python module declarations or re-exports."""
+"""Resolve Python class and function identities through explicit module exports."""
 
 from __future__ import annotations
 
@@ -15,18 +15,50 @@ class PythonClassExports:
         self.symbols = symbols_by_name
         self.dependencies = dependencies
         self.bindings = cache(self._bindings)
+        self._launcher = cache(self._django_launcher)
+        self._scope = cache(self._project_prefix)
 
-    def _bindings(self, module):
+    def _django_launcher(self, path):
+        if path not in self.files:
+            return False
+        try:
+            tree = ast.parse((self.root / path).read_bytes())
+        except (OSError, SyntaxError, ValueError):
+            return False
+        # A filename, comment or quoted example alone cannot establish a root.
+        commands = {
+            alias.asname or alias.name
+            for node in ast.walk(tree)
+            if isinstance(node, ast.ImportFrom) and not node.level and node.module == "django.core.management"
+            for alias in node.names
+            if alias.name == "execute_from_command_line"
+        }
+        return bool(commands) and any(
+            isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in commands
+            for node in ast.walk(tree)
+        )
+
+    def _project_prefix(self, source_file):
+        parent = source_file.rpartition("/")[0]
+        while parent:
+            prefix = parent + "/"
+            if self._launcher(prefix + "manage.py"):
+                return prefix
+            parent = parent.rpartition("/")[0]
+        return ""
+
+    def _bindings(self, module, project, relative_to):
         stem = module.replace(".", "/")
+        prefixes = (relative_to,) if relative_to is not None else dict.fromkeys(("", "src/", project))
         paths = [
-            p
-            for prefix in ("", "src/")
+            (prefix, p)
+            for prefix in prefixes
             for suffix in (".py", "/__init__.py")
             if (p := prefix + stem + suffix) in self.files
         ]
         if len(paths) != 1:
             return None, {}
-        path = paths[0]
+        prefix, path = paths[0]
         try:
             statements = ast.parse((self.root / path).read_bytes()).body
         except (OSError, SyntaxError, ValueError):
@@ -38,7 +70,9 @@ class PythonClassExports:
             while pending:
                 node = pending.pop()
                 if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
-                    destination = "class" if node is direct and isinstance(node, ast.ClassDef) else None
+                    destination = None
+                    if node is direct:
+                        destination = "class" if isinstance(node, ast.ClassDef) else "function"
                     bindings.setdefault(node.name, []).append(destination)
                 elif isinstance(node, (ast.Import, ast.ImportFrom)):
                     for alias in node.names:
@@ -46,7 +80,9 @@ class PythonClassExports:
                         if node is direct and isinstance(node, ast.ImportFrom):
                             try:
                                 source = resolve_name("." * node.level + (node.module or ""), package)
-                                dest = (source, alias.name)
+                                # A relative re-export stays with the package
+                                # that defined it, even inside a nested app.
+                                dest = (source, alias.name, prefix if node.level and project else None)
                             except (ImportError, ValueError):
                                 pass
                         bindings.setdefault(alias.asname or alias.name.split(".")[0], []).append(dest)
@@ -60,8 +96,10 @@ class PythonClassExports:
                     pending.extend(ast.iter_child_nodes(node))
         return path, bindings
 
-    def resolve(self, source_file, module, name):
-        source_module = source_file.removeprefix("src/").removesuffix(".py").replace("/", ".")
+    def resolve(self, source_file, module, name, *, allow_function=False):
+        project = self._scope(source_file)
+        source_module = source_file.removeprefix(project or "src/").removesuffix(".py").replace("/", ".")
+        relative_to = project if project and (not module or module.startswith(".")) else None
         if not module:
             module = source_module.removesuffix(".__init__")
         elif module.startswith("."):
@@ -70,9 +108,9 @@ class PythonClassExports:
             except (ValueError, ImportError):
                 return None
         visited = set()
-        while (module, name) not in visited:
-            visited.add((module, name))
-            path, bindings = self.bindings(module)
+        while (module, name, relative_to) not in visited:
+            visited.add((module, name, relative_to))
+            path, bindings = self.bindings(module, project, relative_to)
             # A change in *any* barrel on this lookup can retarget the original
             # consumer even when the barrel declares no symbols of its own.
             if self.dependencies is not None and path and path != source_file:
@@ -81,7 +119,9 @@ class PythonClassExports:
             if len(candidates) != 1 or "*" in bindings:
                 break
             destination = candidates[0]
-            if destination == "class":
+            if destination in ("class", "function"):
+                if destination == "function" and not allow_function:
+                    return None
                 matches = [
                     sym
                     for sym in self.symbols.get(name, ())
@@ -90,5 +130,5 @@ class PythonClassExports:
                 return matches[0] if len(matches) == 1 else None
             if not destination:
                 break
-            module, name = destination
+            module, name, relative_to = destination
         return None

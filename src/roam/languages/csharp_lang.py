@@ -18,7 +18,14 @@ class _CSharpCommon(LanguageExtractor):
         symbols = []
         self._pending_inherits = []
         self._symbol_kinds = {}
+        self._declared_types = {}
         self._walk_symbols(tree.root_node, source, symbols, parent_name=None)
+        # Only a single, same-file declaration can establish a bare type.
+        # Keep the qualified name to prevent accidental namespace matches.
+        for symbol in symbols:
+            if symbol["kind"] in {"class", "interface", "struct", "enum"}:
+                name = symbol["name"]
+                self._declared_types[name] = None if name in self._declared_types else symbol
         return symbols
 
     def extract_references(self, tree, source: bytes, file_path: str) -> list[dict]:
@@ -41,6 +48,7 @@ class _CSharpCommon(LanguageExtractor):
                 )
             )
         self._pending_inherits = []
+        self._declared_types = {}
         return refs
 
     def get_docstring(self, node, source: bytes) -> str | None:
@@ -233,6 +241,8 @@ class _CSharpTypeSymbolExtractor(_CSharpCommon):
         # generics (type params before base_list, constraints after)
         type_params = self._get_type_params(node, source)
         if type_params:
+            # A bare identifier supplies no type arguments.
+            self._declared_types[name] = None
             sig += type_params
 
         constraints = self._get_constraints(node, source)
@@ -889,10 +899,51 @@ class _CSharpLocalOperatorSymbolExtractor(_CSharpMemberSymbolExtractor):
 class _CSharpReferenceExtractor(_CSharpLocalOperatorSymbolExtractor):
     """Extract imports, calls, inheritance, and type references."""
 
+    def _bare_declared_type(self, node, source, refs, scope_name):
+        annotation = node.child_by_field_name("type")
+        if annotation is None or annotation.type != "identifier" or not scope_name:
+            return
+        name = self.node_text(annotation, source)
+        target = self._declared_types.get(name)
+        if not target:
+            return
+        owner = node.parent.parent
+        if node.type == "parameter" and owner.type not in ("method_declaration", "constructor_declaration"):
+            return
+        # Only direct namespace peers. Skip generic shadowing and nested
+        # types, which would require a wider lexical lookup.
+        parent = owner
+        while parent is not None:
+            if parent.type in (
+                "method_declaration",
+                "class_declaration",
+                "struct_declaration",
+                "record_declaration",
+                "interface_declaration",
+            ):
+                for child in parent.named_children:
+                    if child.type == "type_parameter_list" and any(
+                        p.child_by_field_name("name") is not None
+                        and self.node_text(p.child_by_field_name("name"), source) == name
+                        for p in child.named_children
+                    ):
+                        return
+            parent = parent.parent
+        container = scope_name.rpartition(".")[0] if node.type == "parameter" else scope_name
+        if container.rpartition(".")[0] != target["qualified_name"].rpartition(".")[0]:
+            return
+        ref = self._make_reference(
+            target_name=name, kind="type_ref", line=annotation.start_point[0] + 1, source_name=scope_name
+        )
+        ref["local_target_line"] = target["line_start"]
+        refs.append(ref)
+
     def _walk_refs(self, node, source, refs, scope_name):
         """walk AST for references with scope tracking."""
         current_scope = scope_name
         for child in node.children:
+            if child.type == "parameter" or (child.type == "variable_declaration" and node.type == "field_declaration"):
+                self._bare_declared_type(child, source, refs, current_scope)
             if child.type == "file_scoped_namespace_declaration":
                 ns_name = self._get_namespace_name(child, source)
                 current_scope = f"{scope_name}.{ns_name}" if scope_name else ns_name
@@ -1229,3 +1280,5 @@ class _CSharpReferenceExtractor(_CSharpLocalOperatorSymbolExtractor):
 
 class CSharpExtractor(_CSharpReferenceExtractor):
     """C# symbol and reference extractor."""
+
+    VERSION = "1.1.0"

@@ -2118,7 +2118,9 @@ class Indexer:
         # remainder, preserving correctness on giant repos.
         self._phase5_cache.capture(rel_path, source, tree)
 
-        extractor = self._extractor_for_file(get_extractor, lang, rel_path, verbose)
+        # A JS script still belongs to the component. Use the same SFC
+        # extractor as historical comparisons, including template-only files.
+        extractor = self._extractor_for_file(get_extractor, language or lang, rel_path, verbose)
         if extractor is None:
             return file_id
 
@@ -2287,7 +2289,7 @@ class Indexer:
         if tree is None and parsed_source is None:
             return
 
-        extractor = self._extractor_for_file(get_extractor, lang, rel_path, verbose)
+        extractor = self._extractor_for_file(get_extractor, language or lang, rel_path, verbose)
         if extractor is None:
             return
 

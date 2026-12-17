@@ -442,17 +442,16 @@ if FastMCP is not None:
             "the other presets (core / review / refactor / debug / "
             "architecture / compliance / compile-curated / full) contain, and "
             "selecting one means restarting with ROAM_MCP_PRESET=<name>. "
-            "For multi-symbol verification use `roam_batch_get` instead of N "
-            # W787: canonical MCP tool name is `roam_search_symbol` (bare `roam_search` is not registered)
-            "sequential `roam_uses` / `roam_search_symbol` calls. "
+            "In the core preset, use `roam_batch_search` to find several symbols "
+            "and `roam_uses` to inspect indexed consumers of a symbol. "
+            "Search the source for literal strings and confirm critical references before editing. "
             "Concurrency: tool calls are bounded (default 8 in flight, "
             "tighter for retrieve/taint_classify). When the server is at "
             "capacity, a structured envelope with error_code='RATE_LIMITED' "
             "is returned — back off and retry. Tune via "
             "ROAM_MCP_MAX_CONCURRENT / ROAM_MCP_LIMITS env vars. "
             "Pre-indexes symbols, call graphs, dependencies, architecture, and "
-            "git history into a local SQLite DB. One tool call replaces 5-10 "
-            "Glob/Grep/Read calls. Most tools are read-only; side-effect tools "
+            "git history into a local SQLite DB. Most tools are read-only; side-effect tools "
             "are explicitly marked."
         ),
     )
@@ -11435,7 +11434,8 @@ def changelog(since: str = "", suggest: bool = False, root: str = ".") -> dict:
 @_tool(
     name="roam_affected_tests",
     description=(
-        "List the tests you actually need to run after editing a symbol or file. "
+        "List test candidates after editing a symbol or file. Runtime inputs may affect other tests. "
+        "Run broader checks for unverified configuration paths. "
         "Use when user asks 'which tests do I run?', 'what tests cover X?', or "
         "after Edit/Write. Walks reverse-dependencies with hop distance — closer "
         "hops run first. For a full pre-commit check (blast radius + fitness + "
@@ -11499,10 +11499,10 @@ def test_gaps(changed: bool = True, severity: str = "medium", files: str = "", r
 
 @_tool(
     name="roam_algo",
-    description="Detect suboptimal algorithms with better alternatives and complexity analysis.",
+    description="Review algorithm choices. Use task='repeated-lookup' for first matches and ordered groups.",
 )
-def algo(task: str = "", confidence: str = "", root: str = ".") -> dict:
-    """Detect suboptimal algorithms and suggest better approaches.
+def algo(task: str = "", confidence: str = "", root: str = ".", limit: int | None = None) -> dict:
+    """Review candidates for algorithm changes and their behavioral constraints.
 
     WHEN TO USE: Call this to find code that uses naive algorithms when
     better alternatives exist (e.g., manual sort instead of built-in,
@@ -11513,18 +11513,24 @@ def algo(task: str = "", confidence: str = "", root: str = ".") -> dict:
     ----------
     task:
         Filter by task ID (e.g., "sorting", "membership", "nested-lookup").
-        Empty means all tasks.
+        Empty runs the default detectors. Request repeated-lookup or
+        py-first-result explicitly for the cross-function and key search reviews.
     confidence:
         Filter by confidence level: "high", "medium", or "low".
+    limit:
+        Maximum findings. Omit for the CLI default. If summary.truncated
+        is true, use 0 to request all sites. Large results can be paged by handle.
 
-    Returns: findings grouped by algorithm category, each with current
-    vs. better approach, complexity comparison, and improvement tips.
+    Returns: review findings and guidance. Check summary.partial_success
+    and inspect the workload before treating a candidate as an improvement.
     """
     args = ["algo"]
     if task:
         args.extend(["--task", task])
     if confidence:
         args.extend(["--confidence", confidence])
+    if limit is not None:
+        args.extend(["--limit", str(limit)])
     return _run_roam(args, root)
 
 
@@ -13938,35 +13944,29 @@ def roam_deps(path: str, full: bool = False, multi: bool = False, root: str = ".
 @_tool(
     name="roam_uses",
     description=(
-        "Use for: 'who calls X?' / 'where is Y referenced?' / 'what "
-        "breaks if I rename Z?'. Pick over multi-pattern grep — "
-        "graph-resolved callers, importers, and subclasses grouped by "
-        "edge type, zero comment/string-literal false positives. For 3+ "
-        "symbols use roam_batch_get; for counts only, roam_impact."
+        "Use for: 'who calls X?' Find indexed callers, importers and subclasses. "
+        "Bare names can combine definitions. For Python use Class.method or "
+        "app.py:Class.method to disambiguate. Check base classes for inherited "
+        "methods. Set type_paths=true with an exact definition such as models.ts:Row "
+        "to trace consumers through types. Static edges may miss runtime dispatch."
     ),
 )
-def roam_uses(symbol: str, full: bool = False, root: str = ".") -> dict:
-    """All consumers of a symbol: callers, importers, inheritors.
+def roam_uses(symbol: str, full: bool = False, root: str = ".", type_paths: bool = False) -> dict:
+    """Find indexed direct consumers of a symbol, grouped by relationship.
 
-    WHEN TO USE: this is the right tool for "find every reference to X"
-    queries. Multi-shape regex grep — ``->X|\\.X\\b|'X'|"X"`` — is the
-    standard way to do this with raw text tools, but it produces false
-    positives in comments / docstrings / unrelated string literals,
-    and the agent then has to filter those out. ``roam_uses`` resolves
-    references through the indexed call/import/inherit graph: every
-    result is a real symbol that depends on ``symbol``, grouped by
-    edge type (calls, imports, inheritance, trait usage). Broader
-    than ``roam_impact`` (which counts symbols only); use ``uses``
-    for planning API changes or "what would break if I delete X".
-
-    For verifying multiple symbols (a typical "is X really dead?"
-    sweep), call ``roam_batch_get`` instead — one round-trip resolves
-    up to 50 symbols with full caller/callee metadata.
+    WHEN TO USE: inspect callers, importers and inheritors before changing an API.
+    A bare name can combine multiple definitions. For one Python method,
+    pass ``Class.method``. If ambiguous, inspect the candidates and retry
+    with an exact repository path such as ``app.py:Class.method``.
+    Check base classes for inherited definitions. Static graphs can miss
+    runtime dispatch. An empty list alone cannot establish safe deletion.
 
     Fix D: legacy alias ``name`` is still accepted (translates to
     ``symbol``) with a deprecation warning in ``summary.alias_warnings``.
     """
     args = ["uses", symbol]
+    if type_paths:
+        args.append("--type-paths")
     if full:
         args.append("--full")
     result = _run_roam(args, root)
@@ -13974,7 +13974,7 @@ def roam_uses(symbol: str, full: bool = False, root: str = ".") -> dict:
     # repeatedly call roam_uses learn about the cheaper batch path.
     if isinstance(result, dict):
         summary = result.setdefault("summary", {}) if "summary" in result or True else {}
-        if isinstance(summary, dict):
+        if isinstance(summary, dict) and not type_paths:
             summary.setdefault(
                 "hint",
                 "verifying multiple symbols? call roam_batch_get(names=[...]) for one round-trip",
@@ -20986,20 +20986,22 @@ def roam_magic_numbers(
 @_tool(
     name="roam_rules_suggest",
     description=(
-        "Suggest .roam/rules.yml entries and CI gates from repository history. "
-        "Promotes the review-suggestion capability from roam_guard_rules. "
-        "Returns candidate rules ranked by historical evidence."
+        "Inspect recurring findings and example commits. Set review_import to test "
+        "a specific module against added lines and preview a WARN rule."
     ),
 )
 def roam_rules_suggest(
     tier: str = "team",
     commit_range: str = "",
     root: str = ".",
+    review_import: str = "",
 ) -> dict:
     """Suggest rules from history."""
     args: list[str] = ["rules-suggest", "--tier", tier]
     if commit_range:
-        args.extend(["--commit-range", commit_range])
+        args.extend(["--range", commit_range])
+    if review_import:
+        args.extend(["--review-import", review_import])
     return _run_roam(args, root)
 
 

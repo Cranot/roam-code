@@ -43,6 +43,43 @@ the expanded top-level list. CLI options are not interchangeable with Unix grep:
 Prefer long options in generated commands. A rejected flag is not an analysis
 result: inspect the help and retry with a supported option.
 
+## Share only the evidence needed for the decision
+
+For paired comparisons, prefer `roam --json algo --cases ../pairs.json --counts-only`
+when the recipient only needs totals. Require a successful exit, the expected
+`summary.mode` of `paired_counts`, a fresh index and complete observations.
+Inspect differences and the requested checks separately. Keep detailed
+results and launch logs local. If an aggregate fails, report the missing
+evidence. Obtain permission before sending a detailed report.
+See [sharing guidance](network-boundary.md#before-sharing-evidence).
+
+For a migration, [choose the next legacy observation](concepts/detector-evidence.md#choose-the-next-legacy-observation)
+with `roam --json case-table path:symbol --cases ../pairs.json`. Supply
+candidate predictions under `alternatives`. Check `translation_plan.challenge_ids`
+to test the current port or `selected_ids` to distinguish all separable
+candidates. Verify the input can occur, collect an independent answer
+and rerun. Keep tied candidates and missing observations open. A single
+remaining candidate can still be wrong.
+
+When two workflows end at the same total, repeat the same edit after
+each workflow. Supply `state_key` and `checks` to
+[compare outcomes across histories](concepts/detector-evidence.md#compare-outcomes-across-histories).
+Replay the IDs in `state_report.history_pairs` and check row mismatches
+even when the grouping is unchanged.
+
+For a repeatable comparison across workflows, declare the history and
+action fields in [`followups`](concepts/detector-evidence.md#choose-actions-and-fields-for-the-next-replay).
+Read `followup_report.next`, resolve conflicting repeats or collect the
+named result, then rerun the same pinned plan. Use `selected_ids` to
+reproduce the difference. Keep the full set for checking the repair.
+
+For a [release recheck](concepts/verification-evidence.md#recheck-a-correction-against-the-reviewed-build),
+run `roam --json evidence-doctor --recheck` with the owner's required tests,
+artifact, configuration, test sources and saved pytest reports. Keep
+`failed` separate from `incomplete`. Both can require action. A match
+establishes agreement of supplied evidence. Verify the trusted job and
+actual rollout separately before describing the fix as deployed.
+
 ## Read totals separately from returned results
 
 Grep's JSON summary exposes `total`, `shown`, and `omitted_matches`. With
@@ -123,8 +160,8 @@ Read `summary.state` and `summary.partial_success` before relying on the
 selection. A successful empty comparison reports `no_staged_changes`. A Git
 read failure reports `git_error`. Staged paths absent from the index appear in
 `unindexed_staged_paths`, alongside any test suggestions for paths Roam could
-resolve. Refresh the index and check the remaining paths before treating the
-selection as complete.
+resolve. Refresh the index and check the remaining paths. A clean query
+can still miss runtime inputs.
 
 For shell output, use `roam affected-tests --staged --command`. JSON callers
 can read `test_commands` and `unknown_runner_files` directly. A suggested
@@ -135,6 +172,121 @@ A staged-only request runs preflight. Its summary lists the context and
 effects checks that require a symbol. On a partly indexed change, preflight
 reports overall risk as `UNKNOWN` and gives the indexed subset its own risk
 rating. Inspect the missing paths before relying on that rating.
+
+### Try a release handover with a disposable project
+
+A client asked for **2.0.0**. The build job says **2.0.0** and the
+package still says **1.0.0**. Which test would you look for? If both
+files said **2.0.1**, would you sign off?
+
+Run this as a Python 3.11+ script, or paste it into `python -` and
+end input with Ctrl+D on Unix or Ctrl+Z then Enter on Windows. The
+example creates its own temporary directory and removes it afterwards.
+It reads no customer repository. With Roam installed in that Python
+environment, it also needs Git and makes a local commit in the temporary
+repository. Indexing may require a [parser download](network-boundary.md).
+Use the current development checkout for the new file input suggestions.
+The standalone comparison works with Python alone. Use `python -I -S -`
+to skip installed packages.
+
+```python
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import importlib.util
+import json
+import subprocess
+import sys
+
+with TemporaryDirectory() as folder:
+    root = Path(folder)
+    workflow = ".github/workflows/release.yml"
+    (root / workflow).parent.mkdir(parents=True)
+    (root / "tests").mkdir()
+    (root / "tests/test_release.py").write_text(
+        "from pathlib import Path\n"
+        "import tomllib\n"
+        "root = Path(__file__).resolve().parents[1]\n"
+        "def test_release():\n"
+        "    version = tomllib.loads((root / 'pyproject.toml').read_text())['project']['version']\n"
+        "    assert (root / '.github/workflows/release.yml').read_text().strip() == 'name: ship-' + version\n"
+        "if __name__ == '__main__': test_release()\n"
+    )
+    def run(*cmd, check=True):
+        return subprocess.run(cmd, cwd=root, text=True, capture_output=True, check=check)
+
+    def write_pair(package, job):
+        (root / "pyproject.toml").write_text(f'[project]\nname = "demo"\nversion = "{package}"\n')
+        (root / workflow).write_text(f"name: ship-{job}\n")
+
+    target = "2.0.0"
+    write_pair("1.0.0", "1.0.0")
+    if importlib.util.find_spec("roam"):
+        run("git", "init", "-q")
+        run("git", "add", "tests", "pyproject.toml", workflow)
+        run("git", "-c", "user.name=Demo", "-c", "user.email=demo@example.invalid", "commit", "-qm", "base")
+        write_pair("1.0.0", target)
+        run("git", "add", workflow)
+        run(sys.executable, "-B", "-m", "roam", "index", "--force")
+        out = run(sys.executable, "-B", "-m", "roam", "--json", "affected-tests", "--staged")
+        data = json.loads(out.stdout)
+        print("Suggested files:", data["test_files"])
+        print("Limits:", data["summary"]["verdict"])
+    else:
+        print("Roam unavailable. Running the independent example only.")
+
+    for package, job in [("1.0.0", target), (target, target), ("2.0.1", "2.0.1")]:
+        write_pair(package, job)
+        result = run(sys.executable, "-I", "-B", "tests/test_release.py", check=False)
+        if result.returncode and not result.stderr.strip().endswith("AssertionError"):
+            raise RuntimeError(result.stderr)
+        agree = result.returncode == 0
+        print(package, job, "agree", agree, "requested", agree and package == target)
+```
+
+With this checkout the suggestion includes `tests/test_release.py` and
+a warning about configuration. The example runs the known test directly,
+so you can see the outcome even if your version misses the file.
+
+| Package | Job | Do they agree? | Does the pair match the order? |
+|---|---|---|---|
+| 1.0.0 | 2.0.0 | No | No |
+| 2.0.0 | 2.0.0 | Yes | Yes |
+| 2.0.1 | 2.0.1 | Yes | No |
+
+The workflow file is a label for this exercise. No job ran or artifact
+was published. For a real handover, get the target from the requester.
+Ask the incoming engineer or agent to explain which assertion covers it,
+show a change that the assertion rejects, and preserve the normal release
+checks. If no target was supplied, report agreement and leave acceptance
+open.
+
+### Interpret file input suggestions
+
+On staged changes and exact file targets the development CLI can add a
+`FILE_INPUT` entry. Its `via` field gives one matching input path. Roam
+scans indexed Python and JavaScript tests in the working tree. Keep the
+index current and confirm the files on disk match the change under review.
+The scan can add work in large suites. It recognises a limited set of
+literal Python pathlib reads, path arguments in simple subprocess calls,
+and Node `fs.readFileSync` calls using a relative URL and `import.meta.url`.
+A file argument may be an output. A branch may never run. Computed paths,
+aliases, helpers and changed working directories can defeat the match.
+Calls to imported helpers named `repo_root`, `project_root` or
+`find_project_root` without arguments are treated as possible repository
+roots. Roam does not invoke them to verify the directory.
+
+Check `summary.file_input`, `unverified_config_paths` and
+`uninspected_test_paths` when present. Workflow configuration can require
+broader checks even with a known reader. A false `partial_success` value
+only describes the query. Keep required checks even when the candidate
+list is empty. A plain JavaScript test with an explicit `node:test` import
+can receive a `node --test` suggestion when no project runner takes
+precedence. Review project setup and unknown runners before execution.
+The new file scan is specific to `affected-tests`. Other commands can
+use different selection rules.
+
+For MCP, use the `review` preset and check that `roam_affected_tests`
+appears in the tool list. The default `core` preset omits it.
 
 ### Analyze a committed change in CI
 

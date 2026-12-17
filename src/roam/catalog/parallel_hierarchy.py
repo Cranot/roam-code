@@ -46,6 +46,7 @@ import re
 import sqlite3
 from typing import Optional
 
+from roam.catalog._shared import jaccard as _jaccard
 from roam.catalog._shared import make_smell_finding
 from roam.db.edge_kinds import INHERITANCE_EDGE_KINDS as _CANONICAL_INHERITANCE_EDGE_KINDS
 
@@ -99,15 +100,6 @@ def _tokenize(name: str) -> set[str]:
             if tok:
                 tokens.add(tok)
     return tokens
-
-
-def _jaccard(a: set[str], b: set[str]) -> float:
-    if not a and not b:
-        return 0.0
-    union = a | b
-    if not union:
-        return 0.0
-    return len(a & b) / len(union)
 
 
 def _strip_super_token_overlap(sub_tokens: set[str], super_tokens: set[str]) -> set[str]:

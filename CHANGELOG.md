@@ -7,20 +7,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+When replacing a legacy workflow, two implementations can agree on the final total and still behave differently on the next action. Roam can now compare what happened after each step and help you choose which cases to run again.
+
+**After upgrading**, run `roam index --force` once in each existing project to refresh definitions, call edges and type references.
+
+### Added
+
+- **Compare two implementations on the same inputs.** Give `case-table`, `algo` or `fingerprint` a local JSON file with `--cases`. Your harness runs the code. Roam checks the target source digest, compares the supplied answers and keeps missing results separate from explicit `null` values. Check `summary.differences`, `summary.missing` and `summary.partial_success` even when the command exits successfully.
+- **Choose the next replay.** For example, try saving two carts with the same total but different credits. Supply repeated observations with `followups` to see which actions distinguish the histories, which fields expose a difference and which results vary between runs. The replay plan retains actions with a direct disagreement even when they affect every history in the same way.
+- **Share comparison counts.** On an indexed project, add `--counts-only` to omit case details, paths, identifiers and digests. Review small counts before sharing them.
+- **Test a rounding assumption.** When several rules fit the examples, `roam calc-golden audit --probe-net` can find an amount in a supplied range where their predictions differ. Check the answer independently before adding it to the reference cases.
+- **Trace a type to its consumers.** `roam uses src/models.ts:Item --type-paths` can follow a field through its enclosing interface and an alias to a Vue component. The MCP tool `roam_uses` accepts `type_paths=true`. Direct consumer counts remain separate.
+- **Recheck a reviewed build.** `roam evidence-doctor --recheck` compares saved pytest JUnit results with the required tests, artifact, configuration and test sources. It reports passes, failures and unresolved requirements without executing the tests.
+
+### Changed
+
+- **Algorithm reviews.** `roam algo` shows where a proposed change could alter ordering, duplicate keys, missing values or the timing of reads. Try `roam --json algo --list-tasks --task repeated-lookup` for examples without an index. Check the proposed alternative on your own workload before assuming a speedup.
+- **Test selection.** `affected-tests` can find Python and JavaScript tests that read a changed file by a literal path, including tests that never import it. Verify prioritizes changed tests and direct references to changed definitions when its pytest selection exceeds the file limit. It identifies deferred files and impacted tests that still need another runner or a type checker.
+- **Cross-repository calls.** `roam ws resolve` recognizes typed client calls and literal Laravel route prefixes. It reports ambiguous matches separately and stores an edge only for a unique candidate.
+- **Rule generation.** If you use `roam rules-suggest --write`, choose a module with `--review-import MODULE` first. A warning rule requires matching additions in at least two distinct commits and a complete scan of the requested range. Detector counts alone no longer generate a policy.
+- **Historical review.** PR Replay reports the Git range and commit count across merges, preserves detector severity and withholds recommendations for incomplete scans. Multiple hits in one commit count once toward recurrence.
+- **Runtime evidence.** Trace ingestion uses file paths to distinguish same-named symbols. Runtime hotspots report unmatched observations separately so you can check what contributed to the ranking. Re-ingest existing traces to refresh their matches.
+- **Website and guides.** Explore an interactive code map, follow a release handover and check a saved Django field. PR Replay reports now link to current service availability and describe the existing agreement's credit window.
+
 ### Fixed
 
-- Import verification resolves supported Vitest aliases in test entries and reachable helpers. Results identify the runner config, target file, and import use, including type queries and imports that a transformer can erase.
-- Verify lists impacted tests that still need a native runner or type checker. Its report preserves any pytest failures or passes from the same change.
-- Python call graphs track supported calls through `self`, closures and zero-argument `super()`. Affected-test selection can follow a local subclass to a base class explicitly re-exported by a package. Run `roam index` after upgrading to refresh existing Python edges.
-- Import verification uses the importing TypeScript project's path aliases. For projects that declare Vite it also checks the physical files named by `?raw` and `?url` imports.
-- JavaScript and TypeScript import checks distinguish module specifiers from examples in strings, comments and component markup. Verify reports incomplete source scans and reloads package and path aliases between checks.
-- PR Replay reports the Git range and commit count across merges. Its report links to current service availability and describes the existing agreement's credit window.
-
-- SQLite query budgets apply per statement, and long index builds can finish populating the full-text search index. Doctor distinguishes interrupted builds from FTS inconsistencies.
-- Python local functions are indexed under their enclosing scopes, so callers and complexity can be attributed to the nested definition.
-- JavaScript and TypeScript call graphs now track `super.method()` and `new Child().method()` when the declaring class and its base can be resolved. After upgrading, run `roam index` to refresh existing JS/TS call edges.
-- Staged preflight and affected-test selection match exact Git paths. Mixed changes keep the indexed results and identify any unindexed paths. Staged-only MCP preparation identifies the checks that need a named symbol.
-- Automatic Verify flags definite increases in required argument count on supported TypeScript exports and reports incomplete comparisons. Run the project's type check to establish whether callers accept a changed signature.
+- **Import verification.** Roam follows supported Vitest aliases into reachable helpers, uses the importing TypeScript project's aliases and checks Vite `?raw` and `?url` targets. Results identify runner configuration, target files and import use. Verify reloads aliases between checks, skips examples in strings, comments and component markup, and discloses incomplete scans.
+- **Python call graphs.** Nested functions keep their own callers and complexity. Roam follows supported calls through `self`, closures, zero-argument `super()` and renamed imports. Affected-test selection can follow a local subclass to a base class explicitly re-exported by a package.
+- **JavaScript, TypeScript and PHP references.** Roam resolves supported `super.method()` and `new Child().method()` calls, keeps type imports separate from runtime calls and preserves source locations in Vue and Svelte scripts. PHP static calls respect imports in the enclosing namespace.
+- **Staged review.** Preflight and affected-test selection match exact Git paths and preserve indexed results alongside unindexed paths. Staged-only MCP preparation identifies checks that need a named symbol.
+- **Verification results.** Verify keeps pytest passes and failures visible when other tests still need review. Automatic Verify flags definite increases in required arguments on supported TypeScript exports and reports incomplete comparisons. Run the project's type checker to assess caller compatibility.
+- **Calculation checks.** `roam calc-golden check` reports omitted, invalid and missing cases separately. Duplicate runner responses and a nonzero runner exit leave the comparison incomplete even when the available answers agree.
+- **Graph comparisons.** `roam fingerprint --compare` explains which metrics drove the score. Use a raw `--export` file as the baseline and a separate path for any new export. A failed comparison leaves existing files intact.
+- **Index builds.** SQLite query budgets apply per statement so long builds can finish populating the full-text index. Doctor distinguishes interrupted builds from full-text search inconsistencies.
 
 ## [14.3.0rc2] — 2026-11-27
 

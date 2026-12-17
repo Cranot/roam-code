@@ -27,6 +27,7 @@ import csv
 import json
 import re
 import struct
+from collections import Counter
 from dataclasses import dataclass, field
 from decimal import (
     ROUND_CEILING,
@@ -36,10 +37,11 @@ from decimal import (
     ROUND_HALF_EVEN,
     ROUND_HALF_UP,
     Decimal,
+    DecimalException,
     InvalidOperation,
 )
 from pathlib import Path
-from typing import Callable, Iterator
+from typing import Callable, Iterator, Literal
 
 # ---------------------------------------------------------------------------
 # Minimal DBF reader (dBase III / Visual FoxPro), read-only, stdlib-only
@@ -604,27 +606,69 @@ class CheckResult:
     replayed: int
     passed: int
     failures: list[dict]
-    buckets: dict[str, dict]  # bucket -> {replayed, passed}
+    buckets: dict[str, dict]
     missing: int = 0  # runner mode: cases sent but never answered — a runner defect
+    invalid: int = 0  # selected but not fully comparable
+    runner_exit_code: int | None = None
 
     @property
     def failed(self) -> int:
         return self.replayed - self.passed
 
+    def bucket(self, name: str) -> dict[str, int]:
+        if name not in self.buckets:
+            self.buckets[name] = dict(total=0, replayed=0, passed=0, failed=0, missing=0, invalid=0, omitted=0)
+        return self.buckets[name]
 
-def _compare_case(expect: dict[str, str], got: dict, tolerance: Decimal) -> tuple[bool, dict]:
-    """Cent-exact (|Δ| <= tolerance) comparison of every expected output field."""
+    def record(
+        self, case: GoldenCase, state: Literal["passed", "failed", "invalid", "missing"], deltas: dict, limit: int
+    ) -> None:
+        """Only complete comparisons contribute to the pass rate."""
+        bucket = self.bucket(case.bucket)
+        bucket["total"] += 1
+        bucket[state] += 1
+        if state == "missing":
+            self.missing += 1
+        elif state == "invalid":
+            self.invalid += 1
+        else:
+            self.replayed += 1
+            bucket["replayed"] += 1
+            if state == "passed":
+                self.passed += 1
+        if deltas and len(self.failures) < limit:
+            self.failures.append(
+                {"id": case.id, "bucket": case.bucket, "inputs": case.inputs, "state": state, "deltas": deltas}
+            )
+
+
+def _compare_case(
+    expect: dict[str, str], got: dict, tolerance: Decimal
+) -> tuple[Literal["passed", "failed", "invalid"], dict]:
+    """Keep actual differences alongside any missing or uncheckable fields."""
+    if not expect:
+        return "invalid", {"expect": "no expected fields"}
     deltas: dict[str, str] = {}
-    ok = True
+    invalid = False
     for key, want_s in expect.items():
         want = to_decimal(want_s)
-        got_v = to_decimal(str(got.get(key))) if got.get(key) is not None else None
-        if want is None:
-            continue
-        if got_v is None or abs(got_v - want) > tolerance:
-            ok = False
-            deltas[key] = f"want {want} got {got.get(key)!r}"
-    return ok, deltas
+        got_v = to_decimal(got.get(key, ""))
+        if want is None or not want.is_finite():
+            invalid = True
+            deltas[key] = "expected field missing or not a finite number"
+        elif got_v is None or not got_v.is_finite():
+            invalid = True
+            deltas[key] = "result field missing or not a finite number"
+        else:
+            try:
+                if abs(got_v - want) > tolerance:
+                    deltas[key] = f"want {want} got {got.get(key)!r}"
+            except DecimalException:
+                invalid = True
+                deltas[key] = "difference outside decimal range"
+    if invalid:
+        return "invalid", deltas
+    return ("failed" if deltas else "passed"), deltas
 
 
 def check_with_rule(
@@ -642,18 +686,16 @@ def check_with_rule(
     for c in cases:
         base = to_decimal(c.inputs.get(base_key, ""))
         rate = resolve_rate(c, rate_key, rate_map)
-        if base is None or rate is None:
+        if base is None or rate is None or not base.is_finite() or not rate.is_finite():
+            result.record(c, "invalid", {"inputs": f"check {base_key}, {rate_key} and rate mapping"}, max_failures)
             continue
-        got = {target_key: str(predict(rule, base, rate))}
-        result.replayed += 1
-        b = result.buckets.setdefault(c.bucket, {"replayed": 0, "passed": 0})
-        b["replayed"] += 1
-        ok, deltas = _compare_case({target_key: c.expect.get(target_key, "")}, got, tolerance)
-        if ok:
-            result.passed += 1
-            b["passed"] += 1
-        elif len(result.failures) < max_failures:
-            result.failures.append({"id": c.id, "bucket": c.bucket, "inputs": c.inputs, "deltas": deltas})
+        try:
+            got = {target_key: str(predict(rule, base, rate))}
+        except DecimalException:
+            result.record(c, "invalid", {target_key: "prediction outside decimal range"}, max_failures)
+            continue
+        state, deltas = _compare_case({target_key: c.expect.get(target_key, "")}, got, tolerance)
+        result.record(c, state, deltas, max_failures)
     return result
 
 
@@ -669,11 +711,13 @@ def check_with_runner(
     Contract: the runner is spawned ONCE; it receives one JSON object per line
     on stdin ``{"id": N, "inputs": {...}}`` and must emit one JSON object per
     line on stdout ``{"id": N, "<expect-field>": value, ...}`` (any order).
+    The response id identifies the case and cannot double as an output.
     One process for the whole corpus — 100k cases must not mean 100k spawns.
 
     Every case is sent, so a case the runner never answers is a RUNNER DEFECT,
     counted in ``missing`` (the caller gates on it — a runner that silently
-    drops the hard buckets must never read green). Duplicate ids: last wins.
+    drops the hard buckets must never read green). Duplicate ids make
+    the association between the request and its answer ambiguous.
     """
     import subprocess
 
@@ -693,45 +737,41 @@ def check_with_runner(
     )
     try:
         proc = subprocess.run(runner_argv, input=payload, capture_output=True, text=True, timeout=timeout, check=False)
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        result.missing = len(cases)
-        result.failures.append({"id": -1, "bucket": "-", "inputs": {}, "deltas": {"runner": f"failed to run: {exc}"}})
+    except (OSError, subprocess.TimeoutExpired, UnicodeError) as exc:
+        reason = {"runner": f"failed to run: {exc}"}
+        for case in cases:
+            result.record(case, "missing", reason, max_failures)
         return result
+    result.runner_exit_code = proc.returncode
     got_by_id: dict[int, dict] = {}
+    duplicates = {case_id for case_id, n in Counter(c.id for c in cases).items() if n > 1}
     for line in proc.stdout.splitlines():
         line = line.strip()
         if not line:
             continue
         try:
             d = json.loads(line)
-            got_by_id[int(d["id"])] = d
+            if not isinstance(d, dict):
+                continue
+            raw_id = d.pop("id")
+            if type(raw_id) is not int and not (isinstance(raw_id, str) and raw_id.isdecimal()):
+                continue
+            case_id = int(raw_id)
+            if case_id in got_by_id:
+                duplicates.add(case_id)
+            got_by_id[case_id] = d
         except (ValueError, KeyError, TypeError):
             continue
-    missing_ids: list[int] = []
     for c in cases:
         got = got_by_id.get(c.id)
         if got is None:
-            missing_ids.append(c.id)
+            result.record(c, "missing", {"runner": "case never answered"}, max_failures)
             continue
-        result.replayed += 1
-        b = result.buckets.setdefault(c.bucket, {"replayed": 0, "passed": 0})
-        b["replayed"] += 1
-        ok, deltas = _compare_case(c.expect, got, tolerance)
-        if ok:
-            result.passed += 1
-            b["passed"] += 1
-        elif len(result.failures) < max_failures:
-            result.failures.append({"id": c.id, "bucket": c.bucket, "inputs": c.inputs, "deltas": deltas})
-    result.missing = len(missing_ids)
-    if missing_ids and len(result.failures) < max_failures:
-        result.failures.append(
-            {
-                "id": missing_ids[0],
-                "bucket": "-",
-                "inputs": {},
-                "deltas": {"runner": f"{len(missing_ids)} case(s) never answered; first ids: {missing_ids[:10]}"},
-            }
-        )
+        if c.id in duplicates:
+            result.record(c, "invalid", {"runner": "duplicate case id"}, max_failures)
+            continue
+        state, deltas = _compare_case(c.expect, got, tolerance)
+        result.record(c, state, deltas, max_failures)
     if (result.replayed == 0 or proc.returncode != 0) and proc.stderr:
         # a crashing/failing runner must leave a diagnostic, not just a count
         result.failures.append(

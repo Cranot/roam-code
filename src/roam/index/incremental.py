@@ -95,6 +95,70 @@ def python_extractor_refresh_paths(conn, manifest: dict | None) -> set[str]:
     }
 
 
+def _changed_django_roots(current, stored, added, modified, removed):
+    """Revisit importers when a launcher or a competing module appears or disappears."""
+    roots = {p.removesuffix("manage.py") for p in (*added, *modified, *removed) if p.endswith("/manage.py")}
+    changes = {p for p in (*added, *removed) if p.endswith(".py")}
+    if not changes or not stored:
+        return roots
+    paths = current | stored
+    for launcher in paths:
+        if not launcher.endswith("/manage.py"):
+            continue
+        project = launcher.removesuffix("manage.py")
+        if project in roots:
+            continue
+        # Compare file and package forms under the exact roots used by the
+        # resolver. A previous ambiguous lookup left no dependency to follow.
+        for path in changes:
+            for prefix in ("", "src/", project):
+                if not path.startswith(prefix):
+                    continue
+                stem = path.removeprefix(prefix).removesuffix(".py").removesuffix("/__init__")
+                bases = ("", "src/", project) if prefix == project else (project,)
+                alternatives = {base + stem + suffix for base in bases for suffix in (".py", "/__init__.py")}
+                if (alternatives - {path}) & paths:
+                    roots.add(project)
+                    break
+            if project in roots:
+                break
+    return roots
+
+
+def _changed_js_alias_roots(current, stored, added, removed):
+    """Find nested @/ source trees gaining or losing a competing outer file.
+
+    An added target has no incoming edges, and an ambiguous alias previously
+    had no resolved target. In both cases the normal neighbor walk misses it.
+    """
+
+    def split(path):
+        prefix, _, relative = ("/" + path).rpartition("/src/")
+        stem = os.path.splitext(relative)[0].removesuffix(".d").removesuffix("/index")
+        return PurePosixPath(prefix.lstrip("/")), stem
+
+    changed = {split(path) for path in (*added, *removed) if path.startswith("src/") or "/src/" in path}
+    if not changed:
+        return {}
+    names = {name for _, name in changed}
+    owners = {}
+    for path in current | stored:
+        if not (path.startswith("src/") or "/src/" in path):
+            continue
+        prefix, name = split(path)
+        if name in names:
+            owners.setdefault(name, set()).add(prefix)
+    roots = {}
+    for name, prefixes in owners.items():
+        for prefix in prefixes:
+            if any(
+                outer in prefixes and ((prefix, name) in changed or (outer, name) in changed)
+                for outer in prefix.parents
+            ):
+                roots.setdefault(prefix, set()).add(os.fsencode("@/" + name))
+    return roots
+
+
 def get_index_changed_files(
     conn,
     file_paths: list[str],
@@ -149,6 +213,19 @@ def get_index_changed_files(
             }
             if changed_dirs:
                 refresh_paths = {path for path in family_paths if PurePosixPath(path).parent.as_posix() in changed_dirs}
+        alias_roots = _changed_js_alias_roots(current_set, stored_set, added, removed)
+        if alias_roots:
+            for path in family_paths & current_set:
+                groups = [alias_roots[p] for p in PurePosixPath(path).parents if p in alias_roots]
+                if not groups:
+                    continue
+                try:
+                    source = (root / path).read_bytes()
+                except OSError:
+                    refresh_paths.add(path)
+                    continue
+                if any(alias in source for aliases in groups for alias in aliases):
+                    refresh_paths.add(path)
     if has_python:
         refresh_paths.update(python_extractor_refresh_paths(conn, previous))
 
@@ -166,4 +243,16 @@ def get_index_changed_files(
             # File disappeared between discovery and check
             removed.append(path)
 
+    # A nested Django launcher can establish or retire an import root even
+    # when no previous edge existed to invalidate its consumers.
+    changed_roots = _changed_django_roots(current_set, stored_set, added, modified, removed) if has_python else set()
+    if changed_roots:
+        modified = sorted(
+            set(modified)
+            | {
+                path
+                for path in (current_set & stored_set) - set(removed)
+                if path.endswith(".py") and path.startswith(tuple(changed_roots))
+            }
+        )
     return added, modified, removed

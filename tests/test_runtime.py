@@ -5,6 +5,7 @@ from __future__ import annotations
 import inspect
 import json
 import os
+import sqlite3
 import sys
 from pathlib import Path
 
@@ -321,6 +322,157 @@ class TestIngestOtelTrace:
 # ---------------------------------------------------------------------------
 # Unit tests: symbol matching
 # ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def trace_identities():
+    from roam.runtime.trace_ingest import ensure_runtime_table
+
+    conn = sqlite3.connect(":memory:")
+    ensure_runtime_table(conn)
+    conn.executemany(
+        "INSERT INTO files(id, path) VALUES (?, ?)",
+        [(1, "a/service.py"), (2, "b/service.py"), (3, "pkg/view.py"), (4, "view.py")],
+    )
+    conn.executemany(
+        "INSERT INTO symbols(id, file_id, name, qualified_name, kind) VALUES (?, ?, ?, ?, 'function')",
+        [
+            (1, 1, "score", "score"),
+            (2, 2, "score", "score"),
+            (3, 3, "render", "Card.render"),
+            (4, 3, "render", "List.render"),
+            (5, 1, "fresh", "fresh"),
+            (6, 3, "title", "title"),
+            (7, 4, "title", "title"),
+        ],
+    )
+    try:
+        yield conn
+    finally:
+        conn.close()
+
+
+class TestRuntimeIdentity:
+    @pytest.mark.parametrize(
+        ("name", "path", "expected"),
+        [
+            ("score", None, None),
+            ("score", "service.py", None),
+            ("score", "missing/service.py", None),
+            ("score", "a/service.py", 1),
+            ("score", r"C:\repo\b\service.py", 2),
+            ("score", "/srv/a/service.py", 1),
+            ("score", "ba/service.py", None),
+            ("score", "%/service.py", None),
+            ("score", "_/service.py", None),
+            ("fresh", "service.py", 5),
+            ("fresh", "b/service.py", None),
+            ("fresh", "./a/service.py", 5),
+            ("fresh", "/repo/foreign/service.py", None),
+            ("render", "pkg/view.py", None),
+            ("Card.render", "pkg/view.py", 3),
+            ("List.render", None, 4),
+            ("rend", None, None),
+            ("title", "/srv/pkg/view.py", None),
+            ("", None, None),
+        ],
+    )
+    def test_only_unique_literal_bindings(self, trace_identities, name, path, expected):
+        from roam.runtime.trace_ingest import match_trace_to_symbol
+
+        assert match_trace_to_symbol(trace_identities, name, path) == expected
+
+    @pytest.mark.parametrize("reverse", [False, True])
+    def test_generic_preserves_siblings_and_unassigned_observations(self, trace_identities, tmp_path, reverse):
+        from roam.runtime.trace_ingest import ingest_generic_trace
+
+        conn = trace_identities
+        path = tmp_path / "trace.json"
+        rows = [
+            {"function": "score", "file": "a/service.py", "call_count": 8000, "p99_ms": 411},
+            {"function": "score", "file": "b/service.py", "call_count": 1, "p99_ms": 1},
+            {"function": "score", "call_count": 500},
+            {"function": "score", "file": "other/service.py", "call_count": 8},
+            {"function": "unseen", "file": "x.py", "call_count": 42},
+        ]
+        path.write_text(json.dumps(rows[::-1] if reverse else rows), encoding="utf-8")
+        results = ingest_generic_trace(conn, str(path))
+
+        def stored():
+            return conn.execute(
+                "SELECT symbol_id, file_path, call_count FROM runtime_stats ORDER BY call_count DESC"
+            ).fetchall()
+
+        expected = [
+            (1, "a/service.py", 8000),
+            (None, None, 500),
+            (None, "x.py", 42),
+            (None, "other/service.py", 8),
+            (2, "b/service.py", 1),
+        ]
+        assert stored() == expected
+        assert {r["call_count"]: r["resolution"] for r in results} == {
+            8000: "file",
+            1: "file",
+            500: "ambiguous",
+            8: "path_mismatch",
+            42: "not_found",
+        }
+        ingest_generic_trace(conn, str(path))
+        assert stored() == expected
+        # A re-index sets the old symbol FK to NULL. Reuse its exact file slot.
+        conn.execute("UPDATE runtime_stats SET symbol_id=NULL WHERE symbol_id=1")
+        path.write_text(json.dumps([{**rows[0], "file": r"C:\repo\a\service.py", "call_count": 777}]), encoding="utf-8")
+        ingest_generic_trace(conn, str(path))
+        assert stored() == [(1, "a/service.py", 777), *expected[1:]]
+
+    @pytest.mark.parametrize("reverse", [False, True])
+    def test_otel_resolves_paths_before_aggregating(self, trace_identities, tmp_path, reverse):
+        from roam.runtime.trace_ingest import ingest_otel_trace
+
+        def span(file, latency, key="code.filepath"):
+            return {
+                "name": "score",
+                "startTimeUnixNano": 1,
+                "endTimeUnixNano": latency * 1_000_000 + 1,
+                "attributes": [{"key": key, "value": {"stringValue": file}}] if file else [],
+            }
+
+        spans = [
+            span("a/service.py", 10),
+            span("b/service.py", 200, "code.file.path"),
+            span(r"C:\repo\a\service.py", 20, "code.function.file"),
+            span(None, 999),
+        ]
+        path = tmp_path / "otel.json"
+        path.write_text(json.dumps({"resourceSpans": [{"scopeSpans": [{"spans": spans[::-1] if reverse else spans}]}]}))
+        results = ingest_otel_trace(trace_identities, str(path))
+        assert len(results) == 3
+        assert {r["symbol_id"]: (r["call_count"], r["p50_latency_ms"], r["resolution"]) for r in results} == {
+            1: (2, 15, "file"),
+            2: (1, 200, "file"),
+            None: (1, 999, "ambiguous"),
+        }
+        assert trace_identities.execute("SELECT COUNT(*), SUM(call_count) FROM runtime_stats").fetchone() == (3, 4)
+
+    @pytest.mark.parametrize("reverse", [False, True])
+    def test_otel_mixed_evidence_cannot_turn_a_conflict_into_a_match(self, trace_identities, tmp_path, reverse):
+        from roam.runtime.trace_ingest import ingest_otel_trace
+
+        a = {"key": "code.filepath", "value": {"stringValue": "a/service.py"}}
+        b = {"key": "code.file.path", "value": {"stringValue": "b/service.py"}}
+        spans = [
+            {"name": "fresh", "attributes": [a]},
+            {"name": "fresh"},
+            {"name": "score", "attributes": [b, a] if reverse else [a, b]},
+        ]
+        path = tmp_path / "otel.json"
+        path.write_text(json.dumps({"resourceSpans": [{"scopeSpans": [{"spans": spans[::-1] if reverse else spans}]}]}))
+        results = ingest_otel_trace(trace_identities, str(path))
+        assert {r["symbol_name"]: (r["symbol_id"], r["call_count"], r["resolution"]) for r in results} == {
+            "fresh": (5, 2, "name"),
+            "score": (None, 1, "ambiguous"),
+        }
 
 
 class TestMatchTraceToSymbol:

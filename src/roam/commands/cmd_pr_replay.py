@@ -160,15 +160,12 @@ def _run_postmortem(commit_range: str, *, limit: int) -> dict:
         ["--json", "postmortem", "--limit", str(limit), "--", commit_range],
         catch_exceptions=False,
     )
-    if not result.output:
+    text = result.stdout
+    if not text:
         return {
             "summary": {"verdict": "postmortem returned no output", "commits_scanned": 0},
             "commits": [],
         }
-    # ``click.progressbar`` writes to stdout, so the captured output may have
-    # progress chrome ("Replaying detectors\n") prefixed before the JSON.
-    # Find the first ``{`` and try to parse from there.
-    text = result.output
     brace = text.find("{")
     if brace > 0:
         text = text[brace:]
@@ -183,244 +180,45 @@ def _run_postmortem(commit_range: str, *, limit: int) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# Review-suggestion heuristics (BUILD-PRIORITIES P1.2).
-#
-# Every paid PR Replay should double as discovery for a Roam Review
-# subscription. The block below converts the Replay's empirical findings
-# into a four-part configuration suggestion:
-#
-#   1. recurring_risk_classes        — which detector classes keep firing
-#   2. suggested_roam_rules_yml      — a starter ``.roam/rules.yml`` preview
-#   3. suggested_ci_gates            — concrete CI invocations to wire
-#   4. what_review_would_have_blocked — per-PR rationale for what stops
-#
-# Heuristics only — no LLM, no mock data. If a detector isn't in the rule
-# template map we leave it out rather than fabricate a rule.
-# ---------------------------------------------------------------------------
-
-# Detector class → starter ``.roam/rules.yml`` snippet. Each entry pairs a
-# concrete-noun rationale with a copy-pasteable rule body. The template
-# bodies mirror the four pattern types documented in
-# ``templates/examples/.roam-rules.yml``: import_from, function_call,
-# class_inherit, decorator_use. We use BLOCK for high-severity-leaning
-# detectors and WARN for the lighter-touch classes.
-_DETECTOR_RULE_TEMPLATES: dict[str, dict] = {
-    "clones-not-edited": {
-        "rationale": "Clones-not-edited keeps firing — paired blocks edited inconsistently.",
-        "rule_yaml": (
-            "  - id: gate-clones-not-edited\n"
-            "    description: Block PRs that edit one clone of a pair without touching its sibling\n"
-            "    pattern: clone_pair_partial_edit\n"
-            "    severity: BLOCK\n"
-        ),
-        "ci_gate": "roam clones --persist && roam critique --check clones-not-edited",
-        "ci_rationale": "Persisted clone pairs make critique flag partial edits on every PR.",
-    },
-    "impact": {
-        "rationale": "High blast-radius changes shipped without a preflight gate.",
-        "rule_yaml": (
-            "  - id: gate-high-blast-radius\n"
-            "    description: Require preflight verdict before merging changes to high-blast symbols\n"
-            "    pattern: preflight_required\n"
-            "    severity: BLOCK\n"
-        ),
-        "ci_gate": "roam preflight --ci --gate-on high",
-        "ci_rationale": "preflight exits 5 on high-blast changes — wires directly into CI.",
-    },
-    "intent": {
-        "rationale": "Intent-drift findings — diff and commit message disagree.",
-        "rule_yaml": (
-            "  - id: gate-intent-drift\n"
-            "    description: Flag PRs where the diff scope exceeds the commit-message intent\n"
-            "    pattern: intent_alignment\n"
-            "    severity: WARN\n"
-        ),
-        "ci_gate": "roam critique --check intent",
-        "ci_rationale": "Critique's intent check surfaces scope creep without false positives.",
-    },
-    "cycles": {
-        "rationale": "Dependency cycles introduced on recent PRs.",
-        "rule_yaml": (
-            "  - id: gate-no-new-cycles\n"
-            "    description: Block PRs that introduce a new strongly-connected component\n"
-            "    pattern: cycle_delta\n"
-            "    severity: BLOCK\n"
-        ),
-        "ci_gate": "roam diff --gate-on cycles",
-        "ci_rationale": "Diff-level cycle delta catches new SCCs before they land.",
-    },
-    "fan-out": {
-        "rationale": "Fan-out spikes — single symbols pulling in many dependencies.",
-        "rule_yaml": (
-            "  - id: gate-fan-out-threshold\n"
-            "    description: Warn when added symbols exceed the fan-out threshold\n"
-            "    pattern: fan_out_limit\n"
-            "    severity: WARN\n"
-        ),
-        "ci_gate": "roam fan --gate-on fan-out",
-        "ci_rationale": "fan command gates outbound-edge spikes at PR time.",
-    },
-    "fan-in": {
-        "rationale": "Fan-in spikes — heavily-depended-on symbols changed without review.",
-        "rule_yaml": (
-            "  - id: gate-fan-in-threshold\n"
-            "    description: Block edits to symbols above the fan-in threshold without preflight\n"
-            "    pattern: fan_in_limit\n"
-            "    severity: BLOCK\n"
-        ),
-        "ci_gate": "roam fan --gate-on fan-in",
-        "ci_rationale": "fan command flags central-symbol edits before they ship.",
-    },
-    "file-complexity": {
-        "rationale": "Cognitive complexity over threshold on changed files.",
-        "rule_yaml": (
-            "  - id: gate-file-complexity\n"
-            "    description: Warn when changed files exceed the cognitive-complexity threshold\n"
-            "    pattern: complexity_limit\n"
-            "    severity: WARN\n"
-        ),
-        "ci_gate": "roam complexity --ci --gate-on high",
-        "ci_rationale": "complexity command exits 5 on threshold breaches.",
-    },
-    "file-length": {
-        "rationale": "Oversize files keep landing in PRs.",
-        "rule_yaml": (
-            "  - id: gate-file-length\n"
-            "    description: Warn when changed files exceed the size budget\n"
-            "    pattern: file_length_limit\n"
-            "    severity: WARN\n"
-        ),
-        "ci_gate": "roam guard --gate-on file-length",
-        "ci_rationale": "guard command checks size deltas at PR time.",
-    },
-    "test-file-exists": {
-        "rationale": "Source files added without corresponding tests.",
-        "rule_yaml": (
-            "  - id: gate-test-coverage-presence\n"
-            "    description: Block source additions that ship without a sibling test file\n"
-            "    pattern: test_file_required\n"
-            "    severity: BLOCK\n"
-        ),
-        "ci_gate": "roam test-pyramid --gate-on missing-tests",
-        "ci_rationale": "test-pyramid surfaces source-without-test deltas on the PR diff.",
-    },
-    "god-class": {
-        "rationale": "God-class growth — classes accreting responsibilities.",
-        "rule_yaml": (
-            "  - id: gate-god-class\n"
-            "    description: Warn on edits that grow a class past the god-class threshold\n"
-            "    pattern: god_class_limit\n"
-            "    severity: WARN\n"
-        ),
-        "ci_gate": "roam smells --gate-on god-class",
-        "ci_rationale": "smells command flags god-class growth as it happens.",
-    },
-    "deep-inheritance": {
-        "rationale": "Deepening inheritance chains in recent PRs.",
-        "rule_yaml": (
-            "  - id: gate-deep-inheritance\n"
-            "    description: Warn when class inheritance depth exceeds threshold\n"
-            "    pattern: inheritance_depth_limit\n"
-            "    severity: WARN\n"
-        ),
-        "ci_gate": "roam smells --gate-on deep-inheritance",
-        "ci_rationale": "smells command surfaces inheritance-depth spikes pre-merge.",
-    },
-    "layer-violation": {
-        "rationale": "Architectural-layer violations — imports crossing the wrong boundary.",
-        "rule_yaml": (
-            "  - id: gate-no-layer-violations\n"
-            "    description: Block imports that cross the declared architectural layers\n"
-            "    pattern: import_from\n"
-            "    severity: BLOCK\n"
-        ),
-        "ci_gate": "roam pr-analyze --rules .roam/rules.yml",
-        "ci_rationale": "pr-analyze enforces import_from / layer rules on every PR diff.",
-    },
-    "orphan-symbols": {
-        "rationale": "Orphan symbols accumulating — code added with no callers.",
-        "rule_yaml": (
-            "  - id: gate-orphan-symbols\n"
-            "    description: Warn when PR adds symbols that no other module references\n"
-            "    pattern: orphan_check\n"
-            "    severity: WARN\n"
-        ),
-        "ci_gate": "roam orphan-imports --gate-on new-orphans",
-        "ci_rationale": "orphan-imports catches dead-on-arrival additions.",
-    },
-}
-
-
-def _recurring_risk_classes(by_detector: list[dict]) -> list[dict]:
-    recurring: list[dict] = []
-    for row in by_detector:
-        if row["total_findings"] >= 2 or row["commits_with_finding"] >= 2:
-            recurring.append(
-                {
-                    "class": row["detector"],
-                    "total_findings": row["total_findings"],
-                    "commits_with_finding": row["commits_with_finding"],
-                }
-            )
+# A replay measures observations, not the team's policy. Count commits
+# separately from findings and retain examples for checking each claim.
+def _recurring_risk_classes(by_detector: list[dict], commits: list[dict]) -> list[dict]:
+    examples: dict[str, list[str]] = defaultdict(list)
+    for commit in commits:
+        sha = commit.get("sha") or commit.get("short_sha")
+        if not sha:
+            continue
+        for kind in commit.get("kinds") or []:
+            parsed = _parse_detector_kind(kind)
+            if parsed and parsed[1] > 0:
+                seen = examples[parsed[0]]
+                if len(seen) < 2 and sha not in seen:
+                    seen.append(sha)
+    recurring = [
+        {
+            "class": row["detector"],
+            "total_findings": row["total_findings"],
+            "commits_with_finding": row["commits_with_finding"],
+            "example_commits": examples[row["detector"]],
+        }
+        for row in by_detector
+        if row["commits_with_finding"] >= 2
+    ]
+    recurring.sort(key=lambda row: (-row["commits_with_finding"], -row["total_findings"], row["class"]))
     return recurring[:10]
 
 
-def _review_rules_preview(recurring: list[dict]) -> tuple[str | None, list[str]]:
-    rule_bodies: list[str] = []
-    matched_detectors: list[str] = []
-    for row in recurring:
-        tpl = _DETECTOR_RULE_TEMPLATES.get(row["class"])
-        if not tpl:
-            continue
-        rule_bodies.append(tpl["rule_yaml"])
-        matched_detectors.append(row["class"])
-    if not rule_bodies:
-        return None, matched_detectors
-    header = (
-        "# Generated by `roam pr-replay` — preview, not enforcement.\n"
-        "# Drop at .roam/rules.yml then run `roam pr-analyze` to gate.\n"
-        "# Rules below cover the detector classes that recurred in "
-        "this replay window.\n"
-        "rules:\n"
-    )
-    return header + "".join(rule_bodies), matched_detectors
-
-
-def _detector_ci_gate(row: dict, seen_gates: set[str]) -> dict | None:
-    tpl = _DETECTOR_RULE_TEMPLATES.get(row["class"])
-    if not tpl:
-        return None
-    gate = tpl["ci_gate"]
-    if gate in seen_gates:
-        return None
-    seen_gates.add(gate)
-    return {
-        "gate": gate,
-        "detector": row["class"],
-        "rationale": tpl["ci_rationale"],
-    }
-
-
 def _review_ci_gates(recurring: list[dict]) -> list[dict]:
-    ci_gates: list[dict] = []
-    seen_gates: set[str] = set()
-    for row in recurring:
-        gate = _detector_ci_gate(row, seen_gates)
-        if gate is not None:
-            ci_gates.append(gate)
-    umbrella_gate = "roam critique --ci"
-    if umbrella_gate not in seen_gates:
-        ci_gates.append(
-            {
-                "gate": umbrella_gate,
-                "detector": "*",
-                "rationale": (
-                    "critique exits 5 on any high-severity finding — single "
-                    "step gates every PR against the full detector set."
-                ),
-            }
-        )
-    return ci_gates[:10]
+    if not recurring:
+        return []
+    return [
+        {
+            "gate": "roam critique --input review.patch",
+            "detector": "*",
+            "rationale": "Save the intended unified diff as review.patch. Check the index and detector coverage. "
+            "Critique exits 5 for high severity. This general check cannot guarantee a particular finding.",
+        }
+    ]
 
 
 def _blocked_review_commit(commit: dict) -> dict | None:
@@ -434,7 +232,7 @@ def _blocked_review_commit(commit: dict) -> dict | None:
         "date": commit.get("date"),
         "subject": (commit.get("subject") or "")[:80],
         "high_findings": high,
-        "rationale": f"BLOCK verdict on {top_kinds}",
+        "rationale": f"Meets the high-severity BLOCK threshold. Reported checks include {top_kinds}",
     }
 
 
@@ -453,32 +251,13 @@ def _build_review_suggestions(
     commits: list[dict],
     tier: str,
 ) -> dict | None:
-    """Derive a four-part Roam Review configuration suggestion.
-
-    Returns ``None`` (explicit absence per CLAUDE.md Pattern 1) when the
-    Replay produced no detector hits — there's nothing concrete to
-    suggest. Returns a dict with up to five keys when there's data:
-
-      * ``recurring_risk_classes`` — detectors with ≥2 findings OR ≥2 PRs
-      * ``suggested_roam_rules_yml`` — preview ``.roam/rules.yml`` body
-      * ``suggested_ci_gates`` — concrete ``roam <cmd>`` gate invocations
-      * ``what_review_would_have_blocked`` — per-PR block rationale (high
-        severity only — medium-only PRs would get a REVIEW verdict, not
-        BLOCK, and live in the Per-PR section already)
-      * ``upgrade_pitch`` — single-line marketing nudge
-
-    Each suggestion is bounded (max 10 items) so the block stays
-    digestible even on a Deep tier with dozens of detector classes.
-
-    All suggestions are *heuristic* — derived from data already in the
-    Replay, no LLM call, no external lookup. Detectors we don't have a
-    rule template for are silently skipped rather than mocked.
+    """Recommend a patch check only for repeated commits. Counts alone cannot
+    supply the source and target required by an enforceable sidecar rule.
     """
     if not by_detector:
         return None
 
-    recurring = _recurring_risk_classes(by_detector)
-    suggested_yaml, matched_detectors = _review_rules_preview(recurring)
+    recurring = _recurring_risk_classes(by_detector, commits)
     suggestions: dict = {
         "recurring_risk_classes": recurring,
         "suggested_ci_gates": _review_ci_gates(recurring),
@@ -487,14 +266,6 @@ def _build_review_suggestions(
             "See https://roam-code.com/pricing for the planned Roam Review service and current availability."
         ),
     }
-    # Only include the YAML preview when we actually matched a template —
-    # absent rather than a header-only-no-rules string (Pattern 1).
-    if suggested_yaml is not None:
-        suggestions["suggested_roam_rules_yml"] = suggested_yaml
-        suggestions["suggested_rules_cover_detectors"] = matched_detectors
-
-    # Tier hint — useful for the upgrade-pitch differentiation (sample
-    # leads to Team, Team leads to Deep, Deep leads to Review).
     suggestions["replay_tier"] = tier
     return suggestions
 
@@ -571,9 +342,7 @@ def _aggregate_by_detector(commits: list[dict]) -> list[dict]:
 #   diff between the rendered output and the template flags any drift.
 # * Findings clustering for "Suggested Review configuration" reuses the
 #   ``_aggregate_by_detector`` aggregator — same detector vocabulary the
-#   existing Replay markdown already surfaces. Detector classes with ≥2
-#   findings *or* ≥2 commits-with-finding become "recurring risk classes",
-#   matching ``_build_review_suggestions``'s threshold.
+#   existing Replay markdown already surfaces. Recurrence requires two commits.
 # * Warnings returned by the W176 collector are logged to stderr (one line
 #   per warning) but never fail the command — PR Replay has no ``--strict``
 #   flag and the surface contract (``--evidence`` / ``--markdown`` /
@@ -2665,7 +2434,9 @@ def _append_suggested_rules(out: list[str], rules_yaml: str | None) -> None:
         out.append(rules_yaml.rstrip())
         out.append("```")
     else:
-        out.append("_No rule templates matched the recurring detectors._")
+        out.append(
+            "_Detector counts alone cannot determine an import policy. To test a chosen module, run `roam rules-suggest --help`._"
+        )
     out.append("")
 
 
@@ -2703,22 +2474,21 @@ def _append_blocked_review_table(out: list[str], would_block: list[dict]) -> Non
 def _append_review_configuration(out: list[str], *, evidence, review_suggestions: dict | None) -> None:
     out.append("## Suggested Review configuration")
     out.append("")
-    total_findings = len(evidence.findings)
     if review_suggestions is None:
-        out.append(
-            "_No recurring detector hits in this replay window — no Review "
-            "configuration to suggest. Run a longer range (`--tier deep` or "
-            "`--range HEAD~90..HEAD`) for a more representative sample._"
-        )
-        out.append("")
+        out.extend(["_No review suggestions available for this window._", ""])
+        return
+    if review_suggestions.get("state") == "incomplete":
+        out.extend(["_Incomplete replay. Review the observed findings before choosing a gate._", ""])
+        _append_recurring_risk_classes(out, review_suggestions.get("recurring_risk_classes") or [])
         return
     would_block = review_suggestions.get("what_review_would_have_blocked") or []
-    out.append(
-        f"Based on this replay's findings, the following Review configuration "
-        f"would have caught {len(would_block)} of {total_findings} findings "
-        f"before merge:"
+    out.extend(
+        [
+            "Review the commits below against the current index. The threshold is hypothetical. "
+            "The replay cannot establish which changes an earlier CI configuration would have stopped.",
+            "",
+        ]
     )
-    out.append("")
     _append_recurring_risk_classes(out, review_suggestions.get("recurring_risk_classes") or [])
     _append_suggested_rules(out, review_suggestions.get("suggested_roam_rules_yml"))
     _append_suggested_gates(out, review_suggestions.get("suggested_ci_gates") or [])
@@ -3249,7 +3019,13 @@ def _append_executive_summary(out: list[str], *, summary: dict, commits: list[di
     commits_with = summary.get("commits_with_findings", 0)
     total_high = summary.get("total_high", 0)
     total_medium = summary.get("total_medium", 0)
-    if commits_with == 0:
+    if summary.get("partial_success"):
+        out.append(
+            "**Verdict:** Incomplete replay. Inspect the reported gaps before interpreting the observed findings."
+        )
+        for warning in (summary.get("warnings_out") or [])[:5]:
+            out.append(f"- {_escape_cell_text(str(warning))}")
+    elif commits_with == 0:
         out.append(
             f"**Verdict:** Clean window. The current detector set returned no findings across {commits_scanned} commits."
         )
@@ -3263,6 +3039,8 @@ def _append_executive_summary(out: list[str], *, summary: dict, commits: list[di
     out.append(f"- Commits with findings: **{commits_with}**")
     out.append(f"- High-severity findings: **{total_high}**")
     out.append(f"- Medium-severity findings: **{total_medium}**")
+    if summary.get("total_low"):
+        out.append(f"- Low-severity findings: **{summary['total_low']}**")
     out.append("")
     return commits_scanned
 
@@ -4604,6 +4382,11 @@ def pr_replay_cmd(
         else:
             click.echo(report_md)
         ctx.exit(EXIT_PARTIAL)
+    if summary.get("partial_success") or postmortem.get("partial_success"):
+        summary = {**summary, "partial_success": True}
+        _w607ah_warnings_out.extend(summary.get("warnings_out") or ["pr_replay_postmortem_incomplete"])
+        if "incomplete" not in str(summary.get("verdict")).lower():
+            summary["verdict"] = "Incomplete replay. Inspect the observed commits and warnings."
     by_detector = (
         _run_check_ah(
             "aggregate_by_detector",
@@ -4720,6 +4503,10 @@ def pr_replay_cmd(
         default=None,
     )
 
+    if review_suggestions and summary.get("partial_success"):
+        review_suggestions["suggested_ci_gates"] = []
+        review_suggestions["what_review_would_have_blocked"] = []
+        review_suggestions["state"] = "incomplete"
     evidence_json_target: Path | None = None
     markdown_companion_target: Path | None = None
     if evidence_bundle_dir:
@@ -4842,7 +4629,9 @@ def pr_replay_cmd(
         _classify_pr_replay_risk,
         default=None,
     )
-    _score_classification_state = "unknown" if _ca_score_probe is None else "classified"
+    _score_classification_state = (
+        "unknown" if _ca_score_probe is None or summary.get("partial_success") else "classified"
+    )
 
     # W607-CA -- severity_normalize boundary. Additive ``normalize_risk_level``
     # + ``risk_rank`` over the inner-derived domain level. Floors to ``"low"``

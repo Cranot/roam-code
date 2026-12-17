@@ -599,6 +599,20 @@ class TestInternalFunctions:
 
         assert _jaccard(set(), set()) == 1.0
 
+    def test_set_similarity_keeps_each_callers_empty_policy(self):
+        from roam.catalog.clones_cross_layer import _jaccard as layers
+        from roam.catalog.parallel_hierarchy import _jaccard as hierarchies
+        from roam.commands.cmd_duplicates import _jaccard as duplicates
+        from roam.retrieve.learned_ranker import _token_overlap
+
+        subsets = [{str(i) for i in range(5) if mask & (1 << i)} for mask in range(32)]
+        for a in subsets:
+            for b in subsets:
+                ratio = len(a & b) / len(a | b) if a or b else 0.0
+                assert layers(a, b) == hierarchies(a, b) == ratio
+                assert _token_overlap(" ".join(a), " ".join(b)) == ratio
+                assert duplicates(a, b) == (ratio if a or b else 1.0)
+
     def test_union_find_basic(self):
         """Union-Find should cluster connected elements."""
         from roam.commands.cmd_duplicates import _UnionFind

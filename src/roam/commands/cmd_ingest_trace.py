@@ -15,6 +15,7 @@ plan + W1224-audit memo.
 from __future__ import annotations
 
 import json
+from collections import Counter
 
 import click
 
@@ -183,7 +184,8 @@ def ingest_trace_cmd(ctx, trace_file, otel_file, jaeger_file, zipkin_file, gener
         # type-mismatched root (e.g. an OTel doc handed to the generic
         # ingester); both surfaces are routed through the same envelope.
         try:
-            results = ingester(conn, path)
+            warnings = []
+            results = ingester(conn, path, warnings_out=warnings)
         except (json.JSONDecodeError, OSError, ValueError) as exc:
             _emit_parse_error(json_mode, path, str(exc))
             ctx.exit(EXIT_ERROR)
@@ -193,7 +195,17 @@ def ingest_trace_cmd(ctx, trace_file, otel_file, jaeger_file, zipkin_file, gener
     matched = sum(1 for r in results if r["matched"])
     unmatched = total - matched
 
-    verdict = f"{total} spans ingested, {matched} matched to symbols, {unmatched} unmatched"
+    resolutions = Counter(r["resolution"] for r in results)
+    distinct = len({r["symbol_id"] for r in results if r["matched"]})
+    wrong_format = any(w.startswith(f"trace_ingest_{fmt}_corrupt:") for w in warnings)
+    if not total:
+        state = "wrong_format" if wrong_format else "empty_trace"
+        verdict = f"{state.replace('_', ' ').capitalize()} for {fmt}. No runtime observations ingested."
+    else:
+        state = "unresolved" if unmatched else "matched"
+        verdict = f"{total} runtime observations, {matched} matched to {distinct} symbols, {unmatched} unmatched"
+        if unmatched:
+            verdict += ". Unmatched observations excluded from symbol ranking."
 
     if json_mode:
         click.echo(
@@ -205,11 +217,18 @@ def ingest_trace_cmd(ctx, trace_file, otel_file, jaeger_file, zipkin_file, gener
                         "total": total,
                         "matched": matched,
                         "unmatched": unmatched,
+                        "matched_symbols": distinct,
+                        "resolution_counts": dict(resolutions),
+                        "state": state,
+                        "partial_success": not total or unmatched > 0,
+                        "total_definition": "Generic entries or per-operation trace groups in this import",
                         "format": fmt,
                     },
                     spans=[
                         {
                             "symbol_name": r["symbol_name"],
+                            "symbol_id": r["symbol_id"],
+                            "resolution": r["resolution"],
                             "file_path": r["file_path"],
                             "call_count": r["call_count"],
                             "p50_latency_ms": r["p50_latency_ms"],
@@ -225,17 +244,21 @@ def ingest_trace_cmd(ctx, trace_file, otel_file, jaeger_file, zipkin_file, gener
                 )
             )
         )
+        if wrong_format:
+            ctx.exit(EXIT_ERROR)
         return
 
     # Text output
     click.echo(f"VERDICT: {verdict}\n")
+    if wrong_format:
+        ctx.exit(EXIT_ERROR)
 
     if results:
         rows = []
         for r in results:
             err_pct = f"{r['error_rate'] * 100:.0f}%" if r["error_rate"] else "0%"
             p99_str = f"p99={r['p99_latency_ms']:.0f}ms" if r["p99_latency_ms"] is not None else "p99=n/a"
-            status = "MATCHED" if r["matched"] else "UNMATCHED"
+            status = "MATCHED" if r["matched"] else r["resolution"].upper()
             file_str = r["file_path"] or "-"
             rows.append(
                 [

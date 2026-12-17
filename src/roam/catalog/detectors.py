@@ -27,7 +27,7 @@ from typing import Any, Callable, Iterable, Mapping
 
 from roam.catalog._shared import is_test_path as _shared_is_test_path
 from roam.catalog._shared import loc as _loc
-from roam.catalog.tasks import best_way
+from roam.catalog.tasks import REVIEW_TASKS, best_way, get_tip
 from roam.catalog.versions import detector_version as _detector_version_for_task
 from roam.db.edge_kinds import CALL_EDGE_KINDS
 from roam.db.findings import (
@@ -36,7 +36,7 @@ from roam.db.findings import (
     CONFIDENCE_STATIC_ANALYSIS,
     CONFIDENCE_STRUCTURAL,
 )
-from roam.languages import JS_FAMILY_LANGUAGES
+from roam.languages import JS_FAMILY_LANGUAGES, get_language_for_file
 from roam.observability import log_swallowed
 from roam.output._severity import severity_rank
 
@@ -65,6 +65,7 @@ __all__ = [
     "QUERY_COST_HIGH",
     # Detector functions (alphabetical).
     "detect_async_blocking_sleep",
+    "detect_avoid_materialization",
     "detect_branching_recursion",
     "detect_broad_except_swallow",
     "detect_busy_wait",
@@ -82,6 +83,7 @@ __all__ = [
     "detect_nested_lookup",
     "detect_quadratic_string",
     "detect_regex_in_loop",
+    "detect_repeated_lookup",
     "detect_serial_await_loop",
     "detect_sort_to_select",
     "detect_string_reverse",
@@ -153,6 +155,7 @@ def algorithm_detector(
     confidence_basis: str = "heuristic",
     query_cost: str = QUERY_COST_LOW,
     version: str | None = None,
+    explicit_only: bool = False,
 ) -> Callable[[Callable[..., list[dict]]], Callable[..., list[dict]]]:
     """Register an algorithm-catalog detector with metadata.
 
@@ -169,6 +172,8 @@ def algorithm_detector(
         One of ``low``, ``medium``, ``high`` — rough indicator of DB load.
     version : str | None
         Explicit detector version, or the canonical task version by default.
+    explicit_only : bool
+        Run only when the caller selects this task or detector by name.
     """
     if confidence_basis not in _CONFIDENCE_BASES:
         raise ValueError(f"confidence_basis must be one of {sorted(_CONFIDENCE_BASES)}, got {confidence_basis!r}")
@@ -183,6 +188,7 @@ def algorithm_detector(
             "confidence_basis": confidence_basis,
             "query_cost": query_cost,
             "version": version if version is not None else _detector_version_for_task(task_id),
+            **({"explicit_only": True} if explicit_only else {}),
             "function": fn,
         }
         return fn
@@ -219,7 +225,7 @@ def list_detector_surface() -> list[dict[str, Any]]:
         entries.append(row)
 
     try:
-        from roam.catalog.python_idioms import PYTHON_IDIOM_DETECTORS
+        from roam.catalog.python_idioms import EXPLICIT_PYTHON_TASKS, PYTHON_IDIOM_DETECTORS
         from roam.catalog.versions import detector_version
 
         for task_id, _way_id, detect_fn in PYTHON_IDIOM_DETECTORS:
@@ -229,7 +235,8 @@ def list_detector_surface() -> list[dict[str, Any]]:
                     "task_id": task_id,
                     "languages": ("python",),
                     "confidence_basis": CONFIDENCE_HEURISTIC,
-                    "query_cost": QUERY_COST_LOW,
+                    "query_cost": QUERY_COST_HIGH if task_id in EXPLICIT_PYTHON_TASKS else QUERY_COST_LOW,
+                    **({"explicit_only": True} if task_id in EXPLICIT_PYTHON_TASKS else {}),
                     "version": detector_version(task_id),
                     "source": "python_idioms",
                 }
@@ -248,7 +255,7 @@ def list_detector_surface() -> list[dict[str, Any]]:
                 {
                     "name": getattr(detect_fn, "__name__", ""),
                     "task_id": task_id,
-                    "languages": ("javascript", "typescript"),
+                    "languages": JS_FAMILY_LANGUAGES,
                     "confidence_basis": CONFIDENCE_HEURISTIC,
                     "query_cost": QUERY_COST_LOW,
                     "version": detector_version(task_id),
@@ -383,6 +390,8 @@ def _finding(
 
     if evidence:
         finding["evidence"] = evidence
+    if task_id in REVIEW_TASKS:
+        finding["review_only"] = True
     if fix:
         finding["fix"] = fix
     return finding
@@ -1663,6 +1672,7 @@ _IO_RECEIVER_HINTS = {
     "session",
     "cursor",
     "db",
+    "database",
     "conn",
     "connection",
     "repo",
@@ -1827,10 +1837,23 @@ def _io_receiver_hint(call: str) -> str:
 
 
 def _io_receiver_is_ioish(call: str) -> bool:
-    recv = _io_receiver_hint(call)
-    if not recv:
+    if "." not in call:
         return False
-    return any(h in recv for h in _IO_RECEIVER_HINTS)
+    # idByCode and path_offsets contain "db" and "fs" across unrelated
+    # words. Retain the original case until camel-case boundaries are split.
+    receiver = call.rsplit(".", 1)[0]
+    parts = re.split(r"[\W_]+|(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])", receiver)
+    return any(part.lower() in _IO_RECEIVER_HINTS for part in parts)
+
+
+def _io_loop_calls(row) -> list[str]:
+    """Keep ambiguous leaves only when the index also saw them without a receiver."""
+    qualified = _json_list(_row_value(row, "calls_in_loops_qualified", ""))
+    covered = {_call_leaf(call) for call in qualified if "." in call}
+    # A bare get() and data.get() can coexist. In that case the qualified
+    # column contains both strings. Legacy signals have no such column.
+    redundant = (covered & _IO_AMBIGUOUS_BARE) - set(qualified)
+    return [call for call in _iter_loop_calls(row) if call not in redundant]
 
 
 # ---- D3: Framework profiles -----------------------------------------------
@@ -2334,10 +2357,51 @@ def _io_classify_call(
     named_level = _classify_named_io_call(c)
     if named_level:
         return named_level, None
+    if "." in c and _call_leaf(c) in _IO_AMBIGUOUS_BARE:
+        # Preserve evidence for an unresolved awaited call. A different
+        # receiver with the same leaf in this function is insufficient.
+        if _call_leaf(c) == "query" or (snippet and re.search(rf"\bawait\s+{re.escape(c)}\s*\(", snippet)):
+            return "ambiguous", None
     ambiguous_level = _classify_ambiguous_bare_call(c, conn, r)
     if ambiguous_level:
         return ambiguous_level, None
     return None, None
+
+
+def _python_io_offset(snippet: str, calls: list[str]) -> int | None:
+    """Locate the highest-priority indexed call in this function's repeating work."""
+    from roam.catalog.python_idioms import _loop_context
+
+    try:
+        tree = ast.parse(textwrap.dedent(snippet))
+    except (SyntaxError, ValueError, RecursionError):
+        return None
+    if not tree.body or not isinstance(tree.body[0], (ast.FunctionDef, ast.AsyncFunctionDef)):
+        return None
+
+    exact: dict[str, int] = {}
+    dynamic: dict[str, int] = {}
+    for node, loop in _loop_context(tree.body[0]):
+        if loop is None or not isinstance(node, ast.Call):
+            continue
+        target = node.func
+        attrs = []
+        while isinstance(target, ast.Attribute):
+            attrs.append(target.attr)
+            target = target.value
+        if isinstance(target, ast.Name):
+            name = ".".join([target.id, *reversed(attrs)])
+            exact[name] = min(exact.get(name, node.lineno), node.lineno)
+        elif attrs:
+            # A dynamic receiver such as factory().get can leave only the
+            # leaf in the index. Prefer an actual bare get if one exists.
+            name = attrs[0]
+            dynamic[name] = min(dynamic.get(name, node.lineno), node.lineno)
+    for sites in (exact, dynamic):
+        for name in calls:
+            if name in sites:
+                return sites[name] - 1
+    return None
 
 
 def _io_derived_match_line(
@@ -2348,6 +2412,9 @@ def _io_derived_match_line(
 ) -> int | None:
     if match_line is not None or not snippet or not calls:
         return match_line
+    if row["file_path"].lower().endswith((".py", ".pyw", ".pyi")):
+        offset = _python_io_offset(snippet, calls)
+        return row["line_start"] + offset if offset is not None and row["line_start"] else None
     first_call = calls[0]
     leaf = _call_leaf(first_call) or first_call
     if not leaf:
@@ -2417,7 +2484,7 @@ def _io_level_reason_and_confidence(
     elif level == "medium":
         reason = f"I/O-like call ({', '.join(reason_calls)}) inside loop (may be N+1){reason_suffix}"
     else:
-        reason = f"Ambiguous bare call ({', '.join(reason_calls)}) inside loop (possible I/O, review manually)"
+        reason = f"Unresolved call ({', '.join(reason_calls)}) inside loop. Confirm whether it performs I/O."
     confidence = {"high": "high", "medium": "medium"}.get(level, "low")
     if level in {"high", "medium"} and guard_applies:
         confidence = _lower_confidence(confidence)
@@ -2464,16 +2531,18 @@ def _io_emit_finding(
 ) -> dict:
     """Build the finding dict for one of high/medium/ambiguous result branches.
 
-    M1 (match_line): pin location at the first I/O call site in the snippet
-    rather than the function declaration.
+    M1 (match_line): prefer a matching call in the loop for Python. Mark
+    symbol-level fallback explicitly when the call cannot be located.
     M4 (dev_gated): note when the body sits inside a DEV gate.
     M6 (suppress hint): every emitted finding carries `to_suppress` evidence.
     """
     fix_text = "; ".join(sorted(fixes)) if fixes else None
-    # M1: try to find the line of the first I/O call inside the snippet.
+    # M1: prefer the strongest matching loop call in this symbol.
     all_calls = high_calls + medium_calls + ambiguous_calls
     derived_match_line = _io_derived_match_line(match_line, snippet, all_calls, r)
     common_evidence_extras = _io_common_evidence_extras(dev_gated)
+    if derived_match_line is None and r["file_path"].lower().endswith((".py", ".pyw", ".pyi")):
+        common_evidence_extras["location_basis"] = "symbol_start"
     suppress_hint = (
         "wrap the loop in a batch/eager guard (e.g. `with()` or `map()`+`Promise.all`), OR "
         "add `# roam: ignore-math[io-in-loop]` on the function line if the call is intentional"
@@ -2521,20 +2590,49 @@ def _io_emit_finding(
     )
     if level == "ambiguous":
         finding["precision"] = "low"
+    # Inspect the complete buckets, not the truncated evidence sample.
+    # A get() alongside open() is often a local mapping lookup. Neither
+    # establishes database round trips or justifies a fetch_many template.
+    file_calls = {"open", "read_text", "read_bytes"}
+    leaves = {_call_leaf(c) for c in all_calls}
+    if (
+        (level == "ambiguous" or r["file_path"].lower().endswith((".py", ".pyw")))
+        and all_calls
+        and not high_calls
+        and not frameworks
+        and not fixes
+        and (level == "ambiguous" or all(_call_leaf(c) in file_calls | {"get"} for c in medium_calls))
+    ):
+        finding.update(review_only=True, suggested_way="")
+        if leaves & file_calls:
+            finding.update(
+                reason="Open or read call in a loop. Confirm the receiver and whether paths differ.",
+                tip="For file reads, check path identity, freshness and resource lifetime before reusing data.",
+                fix="Compare two files with different bytes, then change one file and repeat. Check errors per path.",
+            )
+        else:
+            finding.update(
+                reason=f"Loop call ({', '.join(evidence_io_calls[:2])}). Confirm the receiver and whether it performs I/O.",
+                tip="Distinguish local lookups from remote calls before considering a batch.",
+                fix="Trace two different keys and one repeat. Count external requests and check per-item errors.",
+            )
+        marker = "#" if r["file_path"].lower().endswith((".py", ".pyw", ".rb")) else "//"
+        finding["evidence"]["to_suppress"] = (
+            f"Use {marker} roam: ignore-math[io-in-loop] for intentional per-item calls."
+        )
     return finding
 
 
 @algorithm_detector(
     task_id="io-in-loop",
-    languages=("python", "javascript", "typescript", "php", "ruby", "go", "java", "csharp"),
+    languages=("python", *JS_FAMILY_LANGUAGES, "php", "ruby", "go", "java", "c_sharp"),
     confidence_basis="structural",
     query_cost=QUERY_COST_HIGH,
 )
 def detect_io_in_loop(conn: sqlite3.Connection) -> list[dict]:
     """Database query, HTTP request, or file I/O inside a loop — N+1 pattern.
 
-    One of the most impactful performance anti-patterns in web applications.
-    Each iteration incurs a full I/O round trip.
+    Receiver names provide hints. Confirm actual per-iteration requests.
     """
     try:
         rows = conn.execute(
@@ -2570,7 +2668,7 @@ def detect_io_in_loop(conn: sqlite3.Connection) -> list[dict]:
             _row_value(r, "line_end", None),
         )
         guard_hints = _guard_hints_from_source(language, snippet)
-        calls = _iter_loop_calls(r)
+        calls = _io_loop_calls(r)
         if not calls:
             continue
 
@@ -2670,8 +2768,52 @@ _LIST_PREPEND_DEQUE_OPS = {"popleft", "appendleft", "extendleft"}
 _LIST_PREPEND_FRONT_OPS = _LIST_PREPEND_SHIFT_OPS | _LIST_PREPEND_DEQUE_OPS
 
 
+def _python_front_insert(row: sqlite3.Row) -> dict | None:
+    from roam.catalog.python_idioms import _loop_context
+
+    snippet = _read_symbol_source(row["file_path"], row["line_start"], row["line_end"])
+    try:
+        tree = ast.parse(textwrap.dedent(snippet))
+    except (SyntaxError, ValueError, RecursionError):
+        return None
+    if not tree.body or not isinstance(tree.body[0], (ast.FunctionDef, ast.AsyncFunctionDef)):
+        return None
+    lines = [
+        node.lineno
+        for node, repeated in _loop_context(tree.body[0])
+        if repeated
+        and isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "insert"
+        and len(node.args) == 2
+        and not node.keywords
+        and isinstance(node.args[0], ast.Constant)
+        and type(node.args[0].value) is int
+        and node.args[0].value == 0
+    ]
+    if not lines:
+        return None
+    finding = _finding(
+        "list-prepend",
+        "insert-front",
+        row,
+        "Repeated insert(0, item) can shift a list. Confirm the receiver and its size.",
+        "medium",
+        match_line=row["line_start"] + min(lines) - 1,
+        snippet=snippet,
+        matched_patterns=["insert at index zero in loop"],
+        fix="Check order, pre-existing items and any caller-visible mutations.",
+    )
+    finding.update(review_only=True, tip="For a growing list, compare deque.appendleft() including conversion cost.")
+    return finding
+
+
 def _list_prepend_finding_for_row(r: sqlite3.Row) -> dict | None:
     calls = _iter_loop_calls(r)
+    # Python pop(0) can delete a dictionary key. Only the receiver-aware
+    # py-pop0-queue check should diagnose it. A deque is already efficient.
+    if r["file_path"].lower().endswith((".py", ".pyw", ".pyi")):
+        return _python_front_insert(r) if _call_in(calls, {"insert"}) else None
     front_calls = _call_in(calls, _LIST_PREPEND_FRONT_OPS)
     if front_calls and all(_call_leaf(c) in _LIST_PREPEND_DEQUE_OPS for c in front_calls):
         return None
@@ -2704,12 +2846,11 @@ def _list_prepend_finding_for_row(r: sqlite3.Row) -> dict | None:
     query_cost=QUERY_COST_MEDIUM,
 )
 def detect_list_prepend(conn: sqlite3.Connection) -> list[dict]:
-    """insert(0, x), unshift(), or pop(0) inside a loop — O(n) per op
-    due to array shifting, O(n^2) total."""
+    """Review front insertions and shifts. Python pop(0) has its own queue check."""
     try:
         rows = conn.execute(
             "SELECT s.id, s.name, s.qualified_name, s.kind, f.path as file_path, "
-            "s.line_start, ms.front_ops_in_loop, "
+            "s.line_start, s.line_end, ms.front_ops_in_loop, "
             "ms.calls_in_loops, ms.calls_in_loops_qualified "
             "FROM symbols s "
             "JOIN files f ON s.file_id = f.id "
@@ -2721,7 +2862,7 @@ def detect_list_prepend(conn: sqlite3.Connection) -> list[dict]:
         # Fallback for older indexes without front_ops_in_loop.
         rows = conn.execute(
             "SELECT s.id, s.name, s.qualified_name, s.kind, f.path as file_path, "
-            "s.line_start, ms.calls_in_loops, '' as calls_in_loops_qualified "
+            "s.line_start, s.line_end, ms.calls_in_loops, '' as calls_in_loops_qualified "
             "FROM symbols s "
             "JOIN files f ON s.file_id = f.id "
             "JOIN math_signals ms ON ms.symbol_id = s.id "
@@ -2739,6 +2880,475 @@ def detect_list_prepend(conn: sqlite3.Connection) -> list[dict]:
     return results
 
 
+def _python_selection_finding(row, snippet: str, call: ast.Call, sub: ast.Subscript, *, in_place: bool) -> dict | None:
+    """Describe the observed use separately from any proposed optimization."""
+    if not isinstance(sub.ctx, ast.Load):
+        return None
+    if len(call.args) != (0 if in_place else 1) or any(isinstance(a, ast.Starred) for a in call.args):
+        return None
+    keywords = {kw.arg: kw.value for kw in call.keywords}
+    if set(keywords) - {"key", "reverse"}:
+        return None
+    order = keywords.get("reverse", ast.Constant(False))
+    reverse = order.value if isinstance(order, ast.Constant) and type(order.value) is bool else None
+    arg = sub.slice
+    index = None
+    if isinstance(arg, ast.Slice):
+        if arg.lower is not None or arg.step is not None or arg.upper is None:
+            return None
+        if not (
+            isinstance(arg.upper, ast.Name)
+            or (isinstance(arg.upper, ast.Constant) and type(arg.upper.value) is int and arg.upper.value > 0)
+        ):
+            return None
+        position = "prefix"
+    else:
+        negative = isinstance(arg, ast.UnaryOp) and isinstance(arg.op, ast.USub)
+        number = arg.operand if negative else arg
+        if not isinstance(number, ast.Constant) or type(number.value) is not int:
+            return None
+        index = -number.value if negative else number.value
+        position = {0: "first", -1: "last"}.get(index, "interior")
+
+    candidate = None
+    if in_place:
+        tip = "Check whether callers rely on the receiver being reordered by .sort()."
+        check = "Try [3, 1, 2] and compare both the selection and the input after the call."
+    elif position == "interior":
+        tip = f"Preserve rank [{index}]. An extreme can return a different record."
+        check = "Compare the chosen record on distinct and tied values, including short inputs."
+    elif reverse is None:
+        tip = "The sort direction is dynamic. Confirm which end of the ordering the caller needs."
+        check = "Run both reverse settings with unequal values, ties and empty input."
+    elif position == "prefix":
+        candidate = "heapq.nlargest" if reverse else "heapq.nsmallest"
+        tip = f"Compare {candidate} for small nonnegative k with the same key and stable ordering."
+        check = (
+            "Compare k=0, boundary ties and k near the input size. Check negative slices separately. "
+            "Measure on ordered, reversed and shuffled inputs."
+        )
+    else:
+        candidate = "max" if (position == "last") != reverse else "min"
+        if position == "last":
+            tip = f"The last tied record wins here. {candidate}() takes the first. Compare only if ties are interchangeable."
+        else:
+            tip = f"Compare {candidate}() with the same key if only the first record is needed."
+        check = "Try [] (IndexError versus ValueError) and two distinct records with equal keys. Compare identity."
+
+    selection = {
+        "position": position,
+        "index": index,
+        "in_place": in_place,
+        "keyed": "key" in keywords,
+        "reverse": reverse,
+        "candidate": candidate,
+    }
+    finding = _finding(
+        "sort-to-select",
+        "full-sort",
+        row,
+        f"Observed {'a .sort() method' if in_place else 'sorted()'} followed by {position} selection",
+        "medium",
+        evidence={"selection": selection},
+        match_line=row["line_start"] + call.lineno - 1,
+        snippet=snippet,
+        matched_patterns=[f"sort then {position}"],
+        fix=check,
+    )
+    finding["tip"] = tip
+    if candidate is None:
+        finding["suggested_way"] = ""
+    return finding
+
+
+def _python_sort_selections(row, snippet: str) -> list[dict]:
+    """Bind the subscript to its producer. No arbitrary alias or control-flow inference."""
+    try:
+        tree = ast.parse(textwrap.dedent(snippet))
+    except (SyntaxError, ValueError, RecursionError):
+        return []
+    if not tree.body or not isinstance(tree.body[0], (ast.FunctionDef, ast.AsyncFunctionDef)):
+        return []
+    fn = tree.body[0]
+    # Avoid attributing a nested function's sort to its parent, or a local
+    # replacement for sorted to the builtin.
+    pending = list(fn.body)
+    shadowed = any(isinstance(arg, ast.arg) and arg.arg == "sorted" for arg in ast.walk(fn.args))
+    nodes = []
+    while pending:
+        node = pending.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            shadowed |= node.name == "sorted"
+            continue
+        if isinstance(node, ast.Lambda):
+            continue
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store) and node.id == "sorted":
+            shadowed = True
+        if isinstance(node, ast.alias) and (node.asname or node.name) == "sorted":
+            shadowed = True
+        nodes.append(node)
+        pending.extend(ast.iter_child_nodes(node))
+
+    def builtin_sort(expr):
+        return (
+            not shadowed and isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name) and expr.func.id == "sorted"
+        )
+
+    hits: list[tuple[int, int, dict]] = []
+    for node in nodes:
+        if isinstance(node, ast.Subscript) and builtin_sort(node.value):
+            hit = _python_selection_finding(row, snippet, node.value, node, in_place=False)
+            if hit:
+                hits.append((node.value.lineno, node.value.col_offset, hit))
+    # Require the sole use in the next return/assignment to be a subscript
+    # of this name. A subsequent projection such as rows[0][1] is fine.
+    from collections import Counter
+
+    reads = Counter(n.id for n in ast.walk(fn) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load))
+    scopes = (ast.Lambda, ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
+    for block in [fn, *nodes]:
+        for field in ("body", "orelse", "finalbody"):
+            body = getattr(block, field, None)
+            if not isinstance(body, list):
+                continue
+            for stmt, consumer in zip(body, body[1:]):
+                if not isinstance(consumer, (ast.Return, ast.Assign)) or consumer.value is None:
+                    continue
+                if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and builtin_sort(stmt.value):
+                    target = stmt.targets[0]
+                    if not isinstance(target, ast.Name):
+                        continue
+                    name, in_place = target.id, False
+                elif isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
+                    method = stmt.value.func
+                    if not (
+                        isinstance(method, ast.Attribute)
+                        and method.attr == "sort"
+                        and isinstance(method.value, ast.Name)
+                    ):
+                        continue
+                    name, in_place = method.value.id, True
+                else:
+                    continue
+                uses = list(ast.walk(consumer.value))
+                if any(isinstance(n, scopes) for n in uses) or (not in_place and reads[name] != 1):
+                    continue
+                if sum(isinstance(n, ast.Name) and n.id == name for n in uses) != 1:
+                    continue
+                sub = next(
+                    (
+                        n
+                        for n in uses
+                        if isinstance(n, ast.Subscript) and isinstance(n.value, ast.Name) and n.value.id == name
+                    ),
+                    None,
+                )
+                if sub is None:
+                    continue
+                hit = _python_selection_finding(row, snippet, stmt.value, sub, in_place=in_place)
+                if hit:
+                    hits.append((stmt.value.lineno, stmt.value.col_offset, hit))
+
+    # Keep the first site's old identity. Disambiguate additional same-line
+    # sites by source order, independent of indentation and confidence sorting.
+    seen: Counter[int] = Counter()
+    ordered = []
+    for line, _, hit in sorted(hits, key=lambda item: item[:2]):
+        seen[line] += 1
+        if seen[line] > 1:
+            hit["evidence"]["selection"]["occurrence"] = seen[line]
+        ordered.append(hit)
+    return ordered
+
+
+def _js_array_args(call):
+    """Keep normal argument lists distinct from tagged template calls."""
+    args = call.child_by_field_name("arguments")
+    if not args or args.type != "arguments":
+        return None
+    return [n for n in args.named_children if n.type != "comment"]
+
+
+def _js_selection_use(value):
+    """Only a subscript or method on this exact value can select from the sort."""
+    parent = value.parent
+    while parent and parent.type in ("parenthesized_expression", "non_null_expression"):
+        value, parent = parent, parent.parent
+    if not parent or parent.has_error or parent.child_by_field_name("object") != value:
+        return None
+    if parent.type == "subscript_expression":
+        index = parent.child_by_field_name("index")
+        # A subscript on the left of an assignment is not a request for one result.
+        use = parent
+        while use.parent and use.parent.type in ("parenthesized_expression", "non_null_expression"):
+            use = use.parent
+        owner = use.parent
+        if owner and owner.type in ("assignment_expression", "augmented_assignment_expression", "for_in_statement"):
+            if owner.child_by_field_name("left") == use:
+                return None
+        if owner and owner.type in ("update_expression", "unary_expression"):
+            return None
+        if index and index.type == "number" and re.fullmatch(rb"[0-9]{1,10}", index.text):
+            number = int(index.text)
+            return ("first" if number == 0 else "interior"), number, "subscript"
+        # In JavaScript [-1] is an ordinary property. The last index requires
+        # the length of the very same array.
+        if index and index.type == "binary_expression" and value.type == "identifier":
+            bound = index.child_by_field_name("left")
+            if (
+                bound.type == "member_expression"
+                and bound.child_by_field_name("object").text == value.text
+                and bound.child_by_field_name("property").text == b"length"
+                and index.child_by_field_name("operator").text == b"-"
+                and index.child_by_field_name("right").text == b"1"
+            ):
+                return "last", -1, "length"
+        return None
+    if parent.type != "member_expression":
+        return None
+    call = parent.parent
+    if not call or call.type != "call_expression" or call.has_error or call.child_by_field_name("function") != parent:
+        return None
+    method = parent.child_by_field_name("property").text
+    args = _js_array_args(call)
+    if args is None:
+        return None
+    if method == b"slice" and len(args) == 2 and args[0].text == b"0":
+        if args[1].type == "identifier" or re.fullmatch(rb"[1-9][0-9]*", args[1].text):
+            return "prefix", None, "slice"
+    if method == b"at" and len(args) == 1 and args[0].text in (b"0", b"-1"):
+        return ("first" if args[0].text == b"0" else "last"), int(args[0].text), "at"
+    if method == b"pop" and not args and call.parent and call.parent.type != "expression_statement":
+        return "last", -1, "pop"
+    return None
+
+
+def _js_adjacent_selection(call, receiver, in_place):
+    """Follow a local binding to a single selection in the next statement."""
+    stmt = call.parent
+    if stmt.type == "variable_declarator" and stmt.child_by_field_name("value") == call:
+        name = stmt.child_by_field_name("name")
+        stmt = stmt.parent
+        if not name or name.type != "identifier" or stmt.type != "lexical_declaration" or stmt.named_child_count != 1:
+            return None
+    elif in_place and stmt.type == "expression_statement" and receiver.type == "identifier":
+        name = receiver
+    else:
+        return None
+    consumer = stmt.next_named_sibling
+    if not consumer or consumer.has_error or consumer.type not in ("return_statement", "lexical_declaration"):
+        return None
+    # Decline other uses, including nested captures and object shorthand.
+    pending = [consumer]
+    reads = []
+    while pending:
+        node = pending.pop()
+        if node.type in ("arrow_function", "function_expression", "function_declaration", "method_definition"):
+            return None
+        if node.type in ("identifier", "shorthand_property_identifier") and node.text == name.text:
+            reads.append(node)
+        pending.extend(reversed(node.named_children))
+    if not reads:
+        return None
+    use = _js_selection_use(reads[0])
+    if not use or len(reads) != (2 if use[2] == "length" else 1):
+        return None
+    later = consumer.next_named_sibling
+    while later:
+        if re.search(rb"(?<![\w$])" + re.escape(name.text) + rb"(?![\w$])", later.text):
+            return None
+        later = later.next_named_sibling
+    return use
+
+
+def _js_sort_calls(source, grammar):
+    """A comparator indexing a tuple says nothing about the consumer."""
+    from roam.parser_pack import get_parser
+
+    root = get_parser(grammar).parse(source).root_node
+    for match in re.finditer(rb"\b(?:sort|toSorted)\b", source):
+        token = root.descendant_for_byte_range(*match.span())
+        if token is None or token.type != "property_identifier":
+            continue
+        callee = token.parent
+        if callee.type != "member_expression" or callee.child_by_field_name("property") != token:
+            continue
+        call = callee.parent
+        if call.type != "call_expression" or call.child_by_field_name("function") != callee or call.has_error:
+            continue
+        args = _js_array_args(call)
+        if args is None or len(args) > 1 or any(n.type == "spread_element" for n in args):
+            continue
+        in_place = token.text == b"sort"
+        use = _js_selection_use(call) or _js_adjacent_selection(call, callee.child_by_field_name("object"), in_place)
+        if not use:
+            continue
+        position, index, access = use
+        selection = {
+            "position": position,
+            "index": index,
+            "access": access,
+            "in_place": in_place,
+            "comparator": bool(args),
+            "reverse": None,
+            "candidate": None,
+        }
+        yield token.start_point.row, token.text.decode(), selection
+
+
+def _js_sort_selections(rows):
+    """Parse each script once. Vue watchers may belong only to the component."""
+    from collections import Counter
+
+    from roam.languages.js_imports import _script_regions
+
+    path, language = rows[0]["file_path"], rows[0]["language"]
+    text = _read_symbol_source(path, None, None)
+    if "sort" not in text and "toSorted" not in text:
+        return
+    component = next((r for r in rows if r["kind"] == "component" and language in ("vue", "svelte")), None)
+    candidates = sorted(
+        (r for r in rows if r["kind"] != "component" and r["line_start"] and r["line_end"]),
+        key=lambda r: (r["line_end"] - r["line_start"], r["id"]),
+    )
+    lines = text.splitlines()
+    seen = Counter()
+    for script, grammar, offset in _script_regions(text.encode("utf-8"), language):
+        if grammar in ("unsupported", "external") or (b"sort" not in script and b"toSorted" not in script):
+            continue
+        for relative_line, operation, selection in _js_sort_calls(script, grammar):
+            line = relative_line + offset + 1
+            row = next((r for r in candidates if r["line_start"] <= line <= r["line_end"]), component)
+            if row is None:
+                continue
+            seen[line] += 1
+            if seen[line] > 1:
+                selection["occurrence"] = seen[line]
+            snippet = text if row is component else "\n".join(lines[row["line_start"] - 1 : row["line_end"]])
+            yield _js_selection_finding(row, snippet, line, operation, selection)
+
+
+def _js_selection_finding(row, snippet, line, operation, selection):
+    position, access = selection["position"], selection["access"]
+    hit = _finding(
+        "sort-to-select",
+        "full-sort",
+        row,
+        f"Observed .{operation}() followed by {position} selection via {access}",
+        "medium",
+        evidence={"selection": selection},
+        match_line=line,
+        snippet=snippet,
+        matched_patterns=[f"{operation} then {position}"],
+        fix="Check stable ties, undefined values, empty inputs and the final array order.",
+    )
+    tip = "Check comparator effects." if selection["comparator"] else "Check default string ordering."
+    if selection["in_place"]:
+        tip += " Check whether callers rely on .sort() reordering the input."
+    if access == "pop":
+        tip += " Preserve removal of the last item."
+    if position == "prefix":
+        tip += " Compare small and large prefixes, including negative slice bounds."
+    hit.update(suggested_way="", tip=tip)
+    return hit
+
+
+def _php_boundary_use(statement, receiver):
+    """Only direct endpoint reads in the next statement. A full-array use defeats the inference."""
+    use = statement.next_named_sibling
+    while use is not None and use.type == "comment":
+        use = use.next_named_sibling
+    if use is None or use.has_error:
+        return None
+    later = use.next_named_sibling
+    while later is not None:
+        if receiver in later.text:
+            return None
+        later = later.next_named_sibling
+    if use.type == "expression_statement":
+        assign = use.named_children[0]
+        if assign.type != "assignment_expression" or assign.child_by_field_name("left").type != "variable_name":
+            return None
+        if assign.child_by_field_name("left").text == receiver:
+            return None
+        use = assign.child_by_field_name("right")
+    elif use.type != "return_statement":
+        return None
+    positions = set()
+    stack = [use]
+    while stack:
+        node = stack.pop()
+        if node.type in {"anonymous_function", "arrow_function", "assignment_expression", "update_expression"}:
+            return None
+        if node.type == "variable_name" and node.text == receiver:
+            return None
+        if node.type == "subscript_expression" and len(node.named_children) == 2:
+            array, index = node.named_children
+            if array.text == receiver:
+                if index.text == b"0":
+                    positions.add("first")
+                elif re.fullmatch(rb"count\s*\(\s*" + re.escape(receiver) + rb"\s*\)\s*-\s*1", index.text):
+                    positions.add("last")
+                else:
+                    return None
+                continue
+        stack.extend(node.named_children)
+    return "boundaries" if len(positions) == 2 else next(iter(positions), None)
+
+
+def _php_sort_selections(row, snippet):
+    """Bind standalone PHP sort/rsort to reads of the same reindexed array."""
+    from roam.parser_pack import get_parser
+
+    method = row["kind"] == "method"
+    prefix = b"<?php class Fixture {\n" if method else b"<?php\n"
+    source = prefix + snippet.encode() + (b"\n}" if method else b"")
+    root = get_parser("php").parse(source).root_node
+    for match in re.finditer(rb"\br?sort\b", source):
+        token = root.descendant_for_byte_range(*match.span())
+        if token is None or token.type != "name" or token.parent.type != "function_call_expression":
+            continue
+        call = token.parent
+        statement = call.parent
+        if call.has_error or statement.type != "expression_statement" or statement.parent.type != "compound_statement":
+            continue
+        if statement.parent.parent.type not in {"function_definition", "method_declaration"}:
+            continue
+        args = [n.text for n in call.child_by_field_name("arguments").named_children if n.type != "comment"]
+        if len(args) not in (1, 2) or not re.fullmatch(rb"\$[a-zA-Z_]\w*", args[0]):
+            continue
+        mode = args[1] if len(args) == 2 else b"SORT_REGULAR"
+        if not re.fullmatch(rb"SORT_(?:REGULAR|NUMERIC|STRING|LOCALE_STRING|NATURAL)", mode):
+            continue
+        position = _php_boundary_use(statement, args[0])
+        if not position:
+            continue
+        selection = {
+            "position": position,
+            "index": 0 if position == "first" else None,
+            "access": "subscript",
+            "in_place": True,
+            "mode": mode.decode(),
+            "reverse": token.text == b"rsort",
+            "candidate": None,
+        }
+        operation = token.text.decode()
+        hit = _finding(
+            "sort-to-select",
+            "full-sort",
+            row,
+            f"Observed {operation}({args[0].decode()}, {mode.decode()}) followed by {position} selection",
+            "medium",
+            evidence={"selection": selection},
+            match_line=row["line_start"] + token.start_point.row - 1,
+            snippet=snippet,
+            matched_patterns=[f"{operation} then {position}"],
+            fix="Check empty inputs, ties, reindexing and whether the caller observes the reordered array.",
+        )
+        hit.update(suggested_way="", tip=f"Preserve {mode.decode()} comparisons and the in-place sort effects.")
+        yield hit
+
+
 @algorithm_detector(
     task_id="sort-to-select",
     languages=(),
@@ -2746,18 +3356,17 @@ def detect_list_prepend(conn: sqlite3.Connection) -> list[dict]:
     query_cost=QUERY_COST_HIGH,
 )
 def detect_sort_to_select(conn: sqlite3.Connection) -> list[dict]:
-    """Calling sort on a collection and then only using the first/last element.
-
-    O(n log n) sort when min()/max() is O(n), or heapq.nsmallest is O(n log k).
-    Detection: function calls sort AND has subscript access, but does NOT
-    iterate the full sorted result.
+    """Review sorts followed by a selection. Python, PHP and JS-family reviews
+    bind the selection to the producer. Others use a broader pattern.
+    Neither establishes that the sorted order is disposable.
     """
     rows = conn.execute(
         "SELECT s.id, s.name, s.qualified_name, s.kind, f.path as file_path, "
-        "s.line_start, s.line_end "
+        "s.line_start, s.line_end, f.language "
         "FROM symbols s "
         "JOIN files f ON s.file_id = f.id "
-        "WHERE s.kind IN ('function', 'method')"
+        "WHERE s.kind IN ('function', 'method') "
+        f"OR (f.language IN {_JS_FAMILY_SQL_TUPLE} AND s.kind IN ('component', 'constant', 'variable'))"
     ).fetchall()
 
     sorted_index_re = re.compile(r"\bsorted\s*\([^)]*\)\s*\[\s*(?:-?\d+|:\s*[^]\n]+)\s*\]")
@@ -2781,11 +3390,24 @@ def detect_sort_to_select(conn: sqlite3.Connection) -> list[dict]:
     iteration_after_sort_re = re.compile(r"\bsort(?:ed)?\s*\(.*?\b(map|forEach|filter|reduce|return)\b", re.DOTALL)
 
     results = []
+    js_files = {}
     for r in rows:
         if _is_test_path(r["file_path"]):
             continue
+        if r["language"] in JS_FAMILY_LANGUAGES:
+            js_files.setdefault(r["file_path"], []).append(r)
+            continue
         snippet = _read_symbol_source(r["file_path"], r["line_start"], r["line_end"])
         if not snippet:
+            continue
+
+        if r["file_path"].lower().endswith((".py", ".pyi", ".pyw")):
+            if "sort" in snippet and "[" in snippet:
+                results.extend(_python_sort_selections(r, snippet))
+            continue
+        if r["language"] == "php":
+            if "sort" in snippet and "[" in snippet:
+                results.extend(_php_sort_selections(r, snippet))
             continue
 
         match_line = _find_match_line(snippet, sort_call_line_re, r["line_start"])
@@ -2830,35 +3452,67 @@ def detect_sort_to_select(conn: sqlite3.Connection) -> list[dict]:
                     snippet=snippet,
                 )
             )
+    for owners in js_files.values():
+        results.extend(_js_sort_selections(owners))
     return results
 
 
-# JS/TS-specific: serial-await inside a for-of loop is a
-# Promise.all opportunity. Each `await` round-trips before the next call
-# starts, so 100 awaits = 100x the latency of one. The fix is
-# `await Promise.all(items.map(item => fetch(item)))`. Distinct from
-# io-in-loop because the per-item call may not match a known I/O leaf
-# (custom async helpers); the `await` itself is the signal.
-_RE_FOR_OF = re.compile(
-    r"\bfor\s*(?:await\s*)?\s*\(\s*(?:const|let|var)\s+\w+\s+of\s+",
-)
-_RE_AWAIT_IN_BODY = re.compile(r"\bawait\s+[\w$.]+\s*\(")
+def _parse_call_slice(snippet: str, language: str, *, method: bool):
+    """Parse a Python or JS-family symbol without shifting its source lines."""
+    from roam.parser_pack import get_parser
+
+    if language == "python":
+        snippet = textwrap.dedent(snippet)
+    elif method:
+        snippet = "class Fixture { " + snippet + "\n}"
+    source = snippet.encode("utf-8")
+    # These are symbol slices from script blocks, without component markup.
+    grammar = {"jsx": "javascript", "vue": "tsx", "svelte": "tsx"}.get(language, language)
+    return source, get_parser(grammar).parse(source).root_node
+
+
+def _serial_await_line(snippet: str, language: str, *, method: bool) -> int | None:
+    """Return a zero-based line for a call owned by an ordinary for-of."""
+    from roam.index.complexity import _FUNCTION_NODES, _LOOP_NODES
+
+    if "await" not in snippet or "for" not in snippet:
+        return None
+    source, root = _parse_call_slice(snippet, language, method=method)
+    for match in re.finditer(rb"\bawait\b", source):
+        token = root.descendant_for_byte_range(match.start(), match.start() + 5)
+        if token is None or token.type != "await":
+            continue
+        expr = token.parent
+        if expr is None or expr.type != "await_expression" or expr.has_error or not expr.named_children:
+            continue
+        call = expr.named_children[-1]
+        if call.type != "call_expression":
+            continue
+        callee = call.child_by_field_name("function")
+        if callee is None or callee.text.startswith(b"Promise.") or callee.text in (b"setTimeout", b"setImmediate"):
+            continue
+        owner = expr.parent
+        while owner is not None and owner.type not in _LOOP_NODES and owner.type not in _FUNCTION_NODES:
+            owner = owner.parent
+        if owner is None or owner.type != "for_in_statement":
+            continue
+        op = owner.child_by_field_name("operator")
+        body = owner.child_by_field_name("body")
+        if op is None or op.type != "of" or any(c.type == "await" for c in owner.children):
+            continue
+        if body is not None and body.start_byte <= token.start_byte < body.end_byte:
+            return token.start_point[0]
+    return None
 
 
 @algorithm_detector(
     task_id="serial-await-loop",
-    languages=("javascript", "typescript"),
+    languages=JS_FAMILY_LANGUAGES,
     confidence_basis="structural",
     query_cost=QUERY_COST_MEDIUM,
 )
 def detect_serial_await_loop(conn: sqlite3.Connection) -> list[dict]:
-    """`for (... of ...) { await x() }` — serial-await N+1 (Promise.all opportunity).
-
-    Only fires for JS/TS. Two signals:
-    1. The function body contains a `for ... of ...` (or `for await ... of`) header.
-    2. The body has at least one `await call()` line.
-    Skips when body uses `Promise.all`/`Promise.allSettled` (already batched).
-    """
+    """Find serial calls for review. Syntax cannot prove independence."""
     rows = conn.execute(
         "SELECT s.id, s.name, s.qualified_name, s.kind, f.path AS file_path, "
         "f.language AS language, s.line_start, s.line_end, ms.loop_depth "
@@ -2881,40 +3535,19 @@ def detect_serial_await_loop(conn: sqlite3.Connection) -> list[dict]:
         )
         if not snippet:
             continue
-        if not _RE_FOR_OF.search(snippet):
-            continue
-        if not _RE_AWAIT_IN_BODY.search(snippet):
-            continue
-        # Already-batched: Promise.all / Promise.allSettled in the body.
-        if "Promise.all" in snippet:
-            continue
-        # Skip benign awaited identifiers that aren't I/O (await timeout(0),
-        # await Promise.resolve, await new Promise(...)). Conservative: only
-        # fire when the awaited callee is a method/function name on a value,
-        # not a literal Promise constructor call.
-        awaited = next(
-            (
-                m
-                for m in re.finditer(
-                    r"\bawait\s+(?!new\s+Promise|Promise\.|setTimeout|setImmediate)[\w$.]+\s*\(", snippet
-                )
-                if _match_is_in_loop(snippet, m.start(), "typescript")
-            ),
-            None,
-        )
-        if awaited is None:
+        line = _serial_await_line(snippet, r["language"], method=r["kind"] == "method")
+        if line is None:
             continue
         results.append(
             _finding(
                 "serial-await-loop",
                 "for-of-await",
                 r,
-                "for-of loop with serial `await` — each iteration waits for the previous "
-                "(use Promise.all for parallel I/O)",
+                "This for-of loop waits for a call before continuing. Check whether iterations are independent.",
                 "medium",
                 snippet=snippet,
-                match_line=(r["line_start"] or 1) + snippet[: awaited.start()].count("\n"),
-                matched_patterns=["for-of header", "await-call in body", "no Promise.all batch"],
+                match_line=(r["line_start"] or 1) + line,
+                matched_patterns=["for-of header", "await-call in body"],
             )
         )
     return results
@@ -2926,7 +3559,7 @@ def detect_serial_await_loop(conn: sqlite3.Connection) -> list[dict]:
 # request throughput in async web servers (FastAPI, aiohttp, Sanic).
 @algorithm_detector(
     task_id="async-blocking-sleep",
-    languages=("python", "javascript", "typescript"),
+    languages=("python",),
     confidence_basis="structural",
     query_cost=QUERY_COST_MEDIUM,
 )
@@ -3154,7 +3787,7 @@ _RE_USEEFFECT_WITH_DEPS = re.compile(
 
 @algorithm_detector(
     task_id="useeffect-missing-deps",
-    languages=("javascript", "typescript"),
+    languages=JS_FAMILY_LANGUAGES,
     confidence_basis="structural",
     query_cost=QUERY_COST_LOW,
 )
@@ -3403,6 +4036,398 @@ def detect_unremoved_event_listener(conn: sqlite3.Connection) -> list[dict]:
     return results
 
 
+def _php_materialized_before(loop, receiver):
+    """Require a visible collection source, never infer a query from firstWhere."""
+    previous = loop.prev_named_sibling
+    while previous is not None:
+        if receiver in previous.text:
+            expr = (
+                previous.named_children[0]
+                if previous.type == "expression_statement" and previous.named_children
+                else None
+            )
+            if expr is not None and expr.type == "assignment_expression":
+                left = expr.child_by_field_name("left")
+                value = expr.child_by_field_name("right")
+                if left.text == receiver:
+                    if value.type == "function_call_expression":
+                        return value.child_by_field_name("function").text == b"collect"
+                    if value.type != "member_call_expression" or value.child_by_field_name("name").text != b"get":
+                        return False
+                    while value.type == "member_call_expression":
+                        value = value.child_by_field_name("object")
+                    return value.type == "scoped_call_expression" and value.child_by_field_name("name").text == b"query"
+            if re.search(re.escape(receiver) + rb"\s*(?:\[|=(?!=)|->)", previous.text):
+                return False
+        previous = previous.prev_named_sibling
+    return False
+
+
+def _php_lookup_key(call, outer):
+    """Recognize only two-argument firstWhere and a strict array_filter arrow predicate."""
+    args = [n for n in call.child_by_field_name("arguments").named_children if n.type != "comment"]
+    if len(args) != 2 or any(len(n.named_children) != 1 for n in args):
+        return None
+    left, right = (arg.named_children[0] for arg in args)
+    if call.type == "member_call_expression":
+        receiver = call.child_by_field_name("object")
+        if call.child_by_field_name("name").text != b"firstWhere" or right.text != outer:
+            return None
+        field = left
+        missing = "null"
+    else:
+        if call.child_by_field_name("function").text != b"array_filter" or right.type != "arrow_function":
+            return None
+        receiver = left
+        params = right.child_by_field_name("parameters").named_children
+        body = right.child_by_field_name("body")
+        if len(params) != 1 or params[0].type != "simple_parameter" or body.type != "binary_expression":
+            return None
+        item = params[0].child_by_field_name("name").text
+        if item == outer or body.child_by_field_name("operator").text != b"===":
+            return None
+        sub = body.child_by_field_name("left")
+        if body.child_by_field_name("right").text != outer or sub.type != "subscript_expression":
+            return None
+        if len(sub.named_children) != 2 or sub.named_children[0].text != item:
+            return None
+        field = sub.named_children[1]
+        missing = "empty"
+    if (
+        receiver.type != "variable_name"
+        or receiver.text == outer
+        or not re.fullmatch(rb"""['"][A-Za-z_]\w*['"]""", field.text)
+    ):
+        return None
+    return receiver, field.text[1:-1].decode(), missing
+
+
+def _php_repeated_lookups(text):
+    """Keep the loop, receiver and matching key in the same lexical scope."""
+    from roam.parser_pack import get_parser
+
+    source = text.encode("utf-8")
+    tree = get_parser("php").parse(source)
+    root = tree.root_node
+    if root.has_error:
+        raise ValueError("Incomplete PHP syntax tree")
+    for match in re.finditer(rb"\b(?:firstWhere|array_filter)\b", source):
+        token = root.descendant_for_byte_range(*match.span())
+        if token is None or token.type != "name":
+            continue
+        call = token.parent
+        if call.type not in ("member_call_expression", "function_call_expression"):
+            continue
+        loop = call.parent
+        while loop and loop.type not in (
+            "foreach_statement",
+            "for_statement",
+            "while_statement",
+            "do_statement",
+            "anonymous_function",
+            "arrow_function",
+            "function_definition",
+            "method_declaration",
+        ):
+            loop = loop.parent
+        if not loop or loop.type != "foreach_statement":
+            continue
+        body = loop.child_by_field_name("body")
+        if body is None or call.start_byte < body.start_byte:
+            continue
+        header = [n for n in loop.named_children if n.type != "comment" and n != body]
+        if len(header) != 2:
+            continue
+        target = header[1]
+        if target.type == "pair":
+            target = target.named_children[-1]
+        if target.type != "variable_name":
+            continue
+        lookup = _php_lookup_key(call, target.text)
+        if not lookup:
+            continue
+        receiver, field, missing = lookup
+        # Reject rebindings, mutations and unknown uses of this receiver in the loop.
+        if receiver.text in header[1].text or len(re.findall(re.escape(receiver.text) + rb"\b", body.text)) != 1:
+            continue
+        if re.search(re.escape(target.text) + rb"\s*(?:=(?!=)|\+\+|--|[-+*/.]=)", body.text):
+            continue
+        if missing == "null" and not _php_materialized_before(loop, receiver.text):
+            continue
+        row, col = call.start_point
+        yield row + 1, col + 1, receiver.text.decode(), field, missing
+
+
+def _lookup_sites(text, language):
+    from roam.catalog import js_idioms, python_idioms
+
+    if language == "python":
+        return python_idioms.first_match_lookups(ast.parse(text))
+    if language == "php":
+        return _php_repeated_lookups(text)
+    return js_idioms.first_match_lookups(text, language)
+
+
+def _review_source_sites(conn, report_name, triggers, extract):
+    """Share file scope, source availability and symbol binding across opt-in reviews."""
+    from roam.catalog.python_idioms import _SCAN_REPORTS, SourceMismatch, _file_text
+
+    report = {
+        "files_selected": 0,
+        "files_checked": 0,
+        "unreadable": 0,
+        "unparsed": 0,
+        "unbound_sites": 0,
+        "stale_files": 0,
+        "missing_hashes": 0,
+    }
+    reports = _SCAN_REPORTS.get()
+    if reports is not None:
+        reports[report_name] = report
+    files = conn.execute(
+        f"SELECT id, path, language, hash FROM files WHERE language IN {_JS_FAMILY_SQL_TUPLE} "
+        "OR language IN ('python', 'php') ORDER BY path"
+    )
+    for fid, path, lang, digest in files:
+        if _is_test_path(path) or (_DETECTOR_SCOPE_PATHS is not None and path not in _DETECTOR_SCOPE_PATHS):
+            continue
+        report["files_selected"] += 1
+        if not digest:
+            report["missing_hashes"] += 1
+            continue
+        try:
+            text = _file_text(conn, fid, expected_hash=digest)
+        except SourceMismatch:
+            report["stale_files"] += 1
+            continue
+        if text is None:
+            report["unreadable"] += 1
+            continue
+        tokens = triggers.get(lang, triggers["js"])
+        haystack = text.lower() if lang == "php" else text
+        if not any(token in haystack for token in tokens):
+            report["files_checked"] += 1
+            continue
+        try:
+            sites = list(extract(text, lang))
+        except (SyntaxError, ValueError, RecursionError, RuntimeError, ImportError, OSError):
+            report["unparsed"] += 1
+            continue
+        report["files_checked"] += 1
+        for line, column, *details in sites:
+            symbol = conn.execute(
+                "SELECT id, name, qualified_name, kind, line_start, ? AS file_path FROM symbols "
+                "WHERE file_id = ? AND ? BETWEEN line_start AND line_end "
+                "AND kind IN ('function','method','constant','variable','property') "
+                "ORDER BY line_end - line_start, id LIMIT 1",
+                (path, fid, line),
+            ).fetchone()
+            if symbol is None and lang in ("vue", "svelte"):
+                # Top-level reactive callbacks can belong to the component alone.
+                symbol = conn.execute(
+                    "SELECT id, name, qualified_name, kind, line_start, ? AS file_path FROM symbols "
+                    "WHERE file_id = ? AND kind = 'component' ORDER BY id LIMIT 1",
+                    (path, fid),
+                ).fetchone()
+            if symbol is None:
+                report["unbound_sites"] += 1
+                continue
+            yield symbol, lang, line, column, details
+
+
+@algorithm_detector(
+    task_id="repeated-lookup",
+    languages=("python", "php", *JS_FAMILY_LANGUAGES),
+    confidence_basis="structural",
+    query_cost=QUERY_COST_HIGH,
+    explicit_only=True,
+)
+def detect_repeated_lookup(conn: sqlite3.Connection) -> list[dict]:
+    """Find repeated key searches and distinguish first matches from ordered groups."""
+    findings = []
+    triggers = {"python": ("next",), "php": ("firstwhere", "array_filter"), "js": ("find",)}
+    for symbol, lang, line, column, details in _review_source_sites(conn, "lookup_scan", triggers, _lookup_sites):
+        receiver, field, missing = details
+        demand = "all" if missing == "empty" else "first"
+        equality = {
+            "empty": "strict",
+            "undefined": "strict",
+            "null": "firstWhere",
+            "default": "python_equality",
+            "raises": "python_equality",
+        }[missing]
+        detail = dict(receiver=receiver, field=field, demand=demand, missing=missing, equality=equality, column=column)
+        what = "all matching rows" if demand == "all" else "the first matching row"
+        hint = (
+            "Compare ordered buckets. Keep duplicates and original keys where observed."
+            if demand == "all"
+            else "Compare a first-wins index. Keep the earliest duplicate."
+        )
+        if lang == "php":
+            hint += " Check key coercion and the receiver type."
+        elif lang == "python":
+            hint += " Confirm the iterable can be replayed and the keys are hashable."
+        else:
+            hint += " Confirm an array receiver and test NaN and missing keys."
+        finding = _finding(
+            "repeated-lookup",
+            "repeated-scan",
+            symbol,
+            f"Repeated search of {receiver} by {field} for {what}.",
+            "medium",
+            match_line=line,
+            evidence={"lookup": detail},
+            matched_patterns=["loop key", "collection search", f"{demand} match"],
+            fix="Test duplicates, misses, key equality and observable effects before indexing.",
+        )
+        finding["suggested_way"] = ""
+        finding["tip"] = hint + " Measure build cost and memory against the original scan."
+        findings.append(finding)
+    return findings
+
+
+def _php_first_fields(text):
+    """Match the two-argument free function only. A PHP limit counts returned fields."""
+    from roam.catalog.python_idioms import _separator_digest
+    from roam.parser_pack import get_parser
+
+    source = text.encode("utf-8")
+    root = get_parser("php").parse(source).root_node
+    if root.has_error:
+        raise ValueError("Incomplete PHP syntax tree")
+    calls = []
+    for match in re.finditer(rb"\bexplode\b", source, re.I):
+        name = root.descendant_for_byte_range(*match.span())
+        if name is None or name.type != "name":
+            continue
+        call = name.parent
+        # A local declaration or imported alias can replace the built-in.
+        if call.type in ("function_definition", "namespace_use_clause") or (
+            call.type == "qualified_name" and call.parent.type == "namespace_use_clause"
+        ):
+            return
+        if call.type != "function_call_expression" or name != call.child_by_field_name("function"):
+            continue
+        read = call.parent
+        if (
+            read.type != "subscript_expression"
+            or len(read.named_children) != 2
+            or read.named_children[0] != call
+            or read.named_children[1].text != b"0"
+        ):
+            continue
+        args = call.child_by_field_name("arguments").named_children
+        if len(args) != 2 or any(a.type != "argument" or len(a.named_children) != 1 for a in args):
+            continue
+        sep, value = (a.named_children[0] for a in args)
+        if (
+            value.type != "variable_name"
+            or sep.type not in ("string", "encapsed_string")
+            or not sep.named_children
+            or any(n.type != "string_content" for n in sep.named_children)
+        ):
+            continue
+        row, col = call.start_point
+        calls.append((row + 1, col + 1, value.text.decode(), "free_function", _separator_digest(sep.text)))
+    yield from calls
+
+
+def _operation_sites(text, language):
+    if language == "python":
+        from roam.catalog.python_idioms import partial_result_sites
+
+        yield from partial_result_sites(ast.parse(text))
+        return
+    from roam.catalog.js_idioms import first_field_sites
+
+    sites = _php_first_fields(text) if language == "php" else first_field_sites(text, language)
+    for line, column, receiver, basis, separator_digest in sites:
+        yield (
+            line,
+            column,
+            {
+                "kind": "first_field",
+                "receiver": receiver,
+                "basis": basis,
+                "separator_digest": separator_digest,
+            },
+        )
+
+
+def _operation_advice(detail, lang):
+    if detail["kind"] == "union_size":
+        a, b = detail["operands"]
+        count = detail["intersection"]
+        tip = (
+            f"Compare len({a}) + len({b}) - {count} with building the union."
+            if count
+            else f"Compute len({a} & {b}) once. Subtract that count from len({a}) + len({b}) for the union size."
+        )
+        return (
+            f"Only the size of {a} | {b} is used after counting their intersection.",
+            tip,
+            "Confirm ordinary sets, stable contents and side-effect-free equality. Preserve empty inputs and guards.",
+        )
+    receiver = detail["receiver"]
+    detail["limit"] = 2 if lang == "php" else 1
+    if lang == "php":
+        tip = f"Compare explode($sep, {receiver}, 2)[0]. A limit of 1 returns the entire input."
+    elif lang == "python":
+        tip = f"Compare {receiver}.split(sep, 1)[0]. For large tails, find the separator and slice only on a hit."
+    else:
+        tip = f"Compare {receiver}.split(sep, 1)[0]. The limit counts returned fields."
+    return (
+        f"Only the first field of {receiver} is read after an unlimited split.",
+        tip,
+        "Keep the original separator. Confirm built-in string behavior. Test missing and repeated separators and short inputs.",
+    )
+
+
+@algorithm_detector(
+    task_id="avoid-materialization",
+    languages=("python", "php", *JS_FAMILY_LANGUAGES),
+    confidence_basis="structural",
+    query_cost=QUERY_COST_HIGH,
+    explicit_only=True,
+)
+def detect_avoid_materialization(conn: sqlite3.Connection) -> list[dict]:
+    """Find temporary collections used only for a count or a first field."""
+    findings = []
+    triggers = {"python": ("split", "|"), "php": ("explode",), "js": ("split",)}
+    for symbol, lang, line, column, details in _review_source_sites(conn, "operation_scan", triggers, _operation_sites):
+        (detail,) = details
+        detail["column"] = column
+        reason, tip, check = _operation_advice(detail, lang)
+        finding = _finding(
+            "avoid-materialization",
+            "full-intermediate",
+            symbol,
+            reason,
+            "medium",
+            match_line=line,
+            evidence={"operation": detail},
+            fix=check,
+            matched_patterns=[detail["kind"], "full intermediate"],
+        )
+        finding.update(suggested_way="", tip=tip)
+        findings.append(finding)
+    return findings
+
+
+def _js_membership_calls(row, calls):
+    """Keep identifiable array-like lookups, excluding DOM contains and string operations."""
+    loop_calls = set(_json_list(_row_value(row, "calls_in_loops_qualified", "")))
+    for call in calls:
+        receiver, _, method = call.rpartition(".")
+        # A bare leaf can come from a string literal, array literal or a cast.
+        # There is no stable collection binding to index from that evidence.
+        if not receiver or method not in {"includes", "indexOf", "lastIndexOf"}:
+            continue
+        if any(f"{receiver}.{op}" in loop_calls for op in ("split", "charAt", "startsWith", "endsWith", "trim")):
+            continue
+        yield call
+
+
 @algorithm_detector(
     task_id="loop-lookup",
     languages=(),
@@ -3412,8 +4437,8 @@ def detect_unremoved_event_listener(conn: sqlite3.Connection) -> list[dict]:
 def detect_loop_lookup(conn: sqlite3.Connection) -> list[dict]:
     """.index(), .indexOf(), .contains(), .includes() called inside a loop.
 
-    Each call is O(m) linear scan on the lookup collection, total O(n*m).
-    Pre-building a set gives O(1) per lookup, O(n+m) total.
+    For whole-array membership, compare a scan with the cost of constructing
+    and querying a set. Confirm receiver type and equality before substituting.
     """
     legacy_signals = False
     try:
@@ -3455,13 +4480,15 @@ def detect_loop_lookup(conn: sqlite3.Connection) -> list[dict]:
         if _is_test_path(r["file_path"]):
             continue
         lookup_calls = _json_list(_row_value(r, "loop_lookup_calls", ""))
+        if lookup_calls and get_language_for_file(r["file_path"]) in JS_FAMILY_LANGUAGES:
+            lookup_calls = list(_js_membership_calls(r, lookup_calls))
         if lookup_calls:
             results.append(
                 _finding(
                     "loop-lookup",
                     "method-scan",
                     r,
-                    f"Linear lookup ({', '.join(lookup_calls[:2])}) called on invariant collection",
+                    f"Repeated lookup ({', '.join(lookup_calls[:2])}). Confirm a stable collection and membership semantics.",
                     "high",
                 )
             )
@@ -3491,6 +4518,27 @@ def detect_loop_lookup(conn: sqlite3.Connection) -> list[dict]:
 # ---------------------------------------------------------------------------
 
 
+def _first_recursive_line(snippet: str, row: sqlite3.Row) -> int | None:
+    """Anchor a review at a matching call, excluding calls on other objects."""
+    from roam.index.complexity import _call_receiver_node, _call_target_name
+
+    start = row["line_start"]
+    if not snippet or start is None:
+        return start
+    if row["language"] != "python" and row["language"] not in JS_FAMILY_LANGUAGES:
+        return _find_first_keyword_line(snippet, (row["name"] + "(",), start)
+    source, root = _parse_call_slice(snippet, row["language"], method=row["kind"] == "method")
+    stack = [root]
+    while stack:
+        node = stack.pop()
+        if node.type in {"call", "call_expression"} and _call_target_name(node, source) == row["name"]:
+            receiver = _call_receiver_node(node)
+            if receiver is None or receiver.text in (b"self", b"cls", b"this"):
+                return start + node.start_point[0]
+        stack.extend(reversed(node.named_children))
+    return start
+
+
 @algorithm_detector(
     task_id="branching-recursion",
     languages=(),
@@ -3498,11 +4546,7 @@ def detect_loop_lookup(conn: sqlite3.Connection) -> list[dict]:
     query_cost=QUERY_COST_MEDIUM,
 )
 def detect_branching_recursion(conn: sqlite3.Connection) -> list[dict]:
-    """Functions with 2+ self-call sites and no memoization.
-
-    Generalizes fibonacci to any branching recursion: tree traversals,
-    divide-and-conquer, DP problems.  O(2^n) -> O(n) with memoization.
-    """
+    """Find multiple self-call sites for review. They may visit disjoint inputs."""
     # `self_call_count` may be absent on an index built by an older roam. That
     # now surfaces through the orchestrator's `failed_detectors` (W1332) rather
     # than as a silent empty result -- a stale index the user should reindex is
@@ -3550,7 +4594,7 @@ def detect_branching_recursion(conn: sqlite3.Connection) -> list[dict]:
     _MEMO_COLLECTION_GENERIC = re.compile(r"\b(?:Set|Map|WeakSet|WeakMap)\s*<")
     _MEMO_COLLECTION_LITERAL = re.compile(r"\bnew\s+(?:Set|Map|WeakSet|WeakMap)\b")
     _MEMO_VAR_NAME = re.compile(r"\b(?:visited|seen|memo|cache|memoised|memoized)\b\s*[:=]")
-    _MEMO_DECORATOR = re.compile(r"@(?:lru_cache|cache|memoize|memoise|functools\.lru_cache)\b")
+    _MEMO_DECORATOR = re.compile(r"^\s*@(?:(?:functools\.)?(?:lru_cache|cache)|memoize|memoise)(?=\s|\(|$)", re.M)
 
     def _has_explicit_depth_guard(language: str | None, snippet: str) -> bool:
         """Return True for bounded-recursion guards that cap traversal depth."""
@@ -3629,29 +4673,25 @@ def detect_branching_recursion(conn: sqlite3.Connection) -> list[dict]:
         )
         if _has_explicit_depth_guard(_row_value(r, "language", ""), snippet):
             continue
-        if _has_memo_collection(snippet):
-            # M2: function carries its own Set/Map/WeakSet — already memoised.
+        searchable = snippet
+        if r["language"] == "python" and snippet:
+            from roam.catalog.python_idioms import _strip_strings_and_comments
+
+            searchable = _strip_strings_and_comments(snippet)
+        if _has_memo_collection(searchable):
             continue
-        # M1: pin the location at the first self-call line if we can find it,
-        # not the function declaration. The detector flagged because
-        # self_call_count >= 2; the first occurrence of `name(` (or shorthand
-        # `name(`) inside the body is the most informative anchor.
-        match_line = _find_first_keyword_line(snippet, (r["name"] + "(",), r["line_start"])
+        match_line = _first_recursive_line(snippet, r)
         results.append(
             _finding(
                 "branching-recursion",
                 "naive-branching",
                 r,
-                f"Branching recursion ({r['self_call_count']} self-calls) without memoization",
+                f"{r['self_call_count']} self-call sites. Check whether they ever compute the same state.",
                 "high",
                 evidence={
                     "self_call_count": r["self_call_count"],
-                    "guard_check": "no depth/budget guard found in body, no memo Set/Map detected",
-                    "to_suppress": (
-                        "add `if (depth > N) return` early-return guard, OR pass a "
-                        "Set/Map/WeakSet for memoisation/cycle-tracking, OR add "
-                        "`# roam: ignore-math[branching-recursion]` to the function line"
-                    ),
+                    "guard_check": "No recognised guard or memoization pattern in the available evidence.",
+                    "to_suppress": "For intentional recursion, use roam: ignore-math[branching-recursion] on the reported line.",
                 },
                 match_line=match_line,
                 snippet=snippet,
@@ -3712,6 +4752,64 @@ _RE_FILTER_LENGTH_BOOL = re.compile(
 _RE_MAP_FIND = re.compile(
     r"\.\s*map\s*\([^)]*\)\s*\.\s*find\s*\(",
 )
+
+
+def _python_hoist_sites(tree: ast.Module, candidates: set[str]) -> dict[str, int]:
+    """Corroborate indexed names at actual loop sites in this function.
+
+    The index deduplicates callees, losing the association with arguments.
+    A with-as handle, comprehension target or other name assigned in the
+    loop can change both a receiver and an argument nested inside a call.
+    Consider each outer loop separately. This conservatively treats names
+    bound by nested loops as varying throughout the enclosing loop.
+    """
+    scopes = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
+    loops = (ast.For, ast.AsyncFor, ast.While)
+    stream_methods = {"open", "read", "readline", "readlines", "read_text", "read_bytes"}
+
+    def walk(body, *, stop_at_loop=False):
+        pending = list(body)
+        while pending:
+            node = pending.pop()
+            if isinstance(node, scopes):
+                continue
+            yield node
+            if not (stop_at_loop and isinstance(node, loops)):
+                pending.extend(ast.iter_child_nodes(node))
+
+    def depends_on_iteration(call: ast.Call, varying: set[str]) -> bool:
+        # A stable path or handle does not make the file contents or stream
+        # position stable. Check nested inputs as well as the outer call.
+        for node in ast.walk(call):
+            if isinstance(node, ast.Name) and node.id in varying:
+                return True
+            if isinstance(node, ast.Call):
+                if isinstance(node.func, ast.Attribute) and node.func.attr in stream_methods:
+                    return True
+                if ast.unparse(node.func) in {"open", "json.load", "pickle.load", "tomllib.load"}:
+                    return True
+        return False
+
+    sites: dict[str, int] = {}
+    if not tree.body or not isinstance(tree.body[0], (ast.FunctionDef, ast.AsyncFunctionDef)):
+        return sites
+    for loop in walk(tree.body[0].body, stop_at_loop=True):
+        if not isinstance(loop, loops):
+            continue
+        # A for-loop iterable and the loop's else block are evaluated at most once.
+        target = loop.test if isinstance(loop, ast.While) else loop.target
+        varying = {
+            n.id
+            for n in walk([target, *loop.body])
+            if isinstance(n, ast.Name) and isinstance(n.ctx, (ast.Store, ast.Del))
+        }
+        for call in walk(loop.body):
+            if not isinstance(call, ast.Call) or not isinstance(call.func, (ast.Name, ast.Attribute)):
+                continue
+            name = ast.unparse(call.func)
+            if name in candidates and not depends_on_iteration(call, varying):
+                sites[name] = min(sites.get(name, call.lineno), call.lineno)
+    return sites
 
 
 @algorithm_detector(
@@ -3865,10 +4963,13 @@ def detect_loop_invariant_call(conn: sqlite3.Connection) -> list[dict]:
         snippet = _read_symbol_source(r["file_path"], r["line_start"], r["line_end"])
         raised_constructors: set[str] = set()
         try:
-            tree = ast.parse(snippet)
+            tree = ast.parse(textwrap.dedent(snippet))
         except (SyntaxError, ValueError):
             tree = None
+        sites = None
         if tree is not None:
+            if snippet and r["file_path"].lower().endswith((".py", ".pyi")):
+                sites = _python_hoist_sites(tree, set(inv_calls))
             for raise_node in (node for node in ast.walk(tree) if isinstance(node, ast.Raise)):
                 if isinstance(raise_node.exc, ast.Call):
                     rendered = ast.unparse(raise_node.exc.func).lower()
@@ -3877,6 +4978,8 @@ def detect_loop_invariant_call(conn: sqlite3.Connection) -> list[dict]:
         flagged = []
         heavyweight_hits = []
         for c in inv_calls:
+            if sites is not None and c not in sites:
+                continue
             call_full = (c or "").lower()
             call_leaf = _call_leaf(c).lower()
             if (
@@ -3909,8 +5012,12 @@ def detect_loop_invariant_call(conn: sqlite3.Connection) -> list[dict]:
                 + (f" — heavyweight parse ({', '.join(heavyweight_hits[:2])})" if heavyweight_hits else ""),
                 confidence,
                 matched_patterns=matched_patterns,
-                match_line=_find_first_keyword_line(
-                    snippet, tuple(_call_leaf(call) + "(" for call in flagged), r["line_start"]
+                match_line=(
+                    r["line_start"] + min(sites[call] for call in flagged) - 1
+                    if sites is not None and r["line_start"] is not None
+                    else _find_first_keyword_line(
+                        snippet, tuple(_call_leaf(call) + "(" for call in flagged), r["line_start"]
+                    )
                 ),
                 snippet=snippet,
             )
@@ -4532,6 +5639,9 @@ def detect_string_concat_loop(conn: sqlite3.Connection) -> list[dict]:
 _CONFIDENCE_ORDER = ["low", "medium", "high"]
 
 _DETECTOR_METADATA = {
+    # These opt-in reviews observe consumption. A hot path or a large input needs separate evidence.
+    "avoid-materialization": {"precision": "medium", "impact": "low", "tags": ["collections", "allocation"]},
+    "repeated-lookup": {"precision": "medium", "impact": "medium", "tags": ["collections", "nxm"]},
     "async-fire-and-forget-task": {"precision": "medium", "impact": "high", "tags": ["async", "correctness"]},
     "async-nested-run": {"precision": "medium", "impact": "medium", "tags": ["async"]},
     "chained-collection-walk": {"precision": "medium", "impact": "low", "tags": ["collections", "performance"]},
@@ -4555,7 +5665,7 @@ _DETECTOR_METADATA = {
     "regex-in-loop": {"precision": "high", "impact": "high", "tags": ["string", "regex"]},
     "io-in-loop": {"precision": "high", "impact": "high", "tags": ["io", "n+1"]},
     "list-prepend": {"precision": "high", "impact": "high", "tags": ["collections", "front-shift"]},
-    "sort-to-select": {"precision": "high", "impact": "medium", "tags": ["ordering"]},
+    "sort-to-select": {"precision": "medium", "impact": "medium", "tags": ["ordering"]},
     "loop-lookup": {"precision": "high", "impact": "high", "tags": ["collections", "lookup"]},
     "branching-recursion": {"precision": "high", "impact": "high", "tags": ["recursion", "dp"]},
     "quadratic-string": {"precision": "high", "impact": "high", "tags": ["string", "quadratic"]},
@@ -4750,30 +5860,23 @@ def _load_runtime_traces(conn, symbol_ids: list[int], context: dict[int, dict]) 
     Optional table for legacy DB compatibility; absence is expected and
     logged, not raised (see the W661/W679 notes on the handler below).
     """
+    from roam.runtime.hotspots import runtime_observations
+
     try:
-        for chunk in _chunked(symbol_ids):
-            ph = ",".join("?" for _ in chunk)
-            rows = conn.execute(
-                f"SELECT symbol_id, SUM(call_count) AS total_calls, "
-                f"MAX(p99_latency_ms) AS p99_ms, MAX(error_rate) AS max_err, "
-                f"MAX(otel_db_system) AS db_system, "
-                f"MAX(otel_db_operation) AS db_operation, "
-                f"MAX(otel_db_statement_type) AS db_statement_type "
-                f"FROM runtime_stats "
-                f"WHERE symbol_id IN ({ph}) "
-                f"GROUP BY symbol_id",
-                chunk,
-            ).fetchall()
-            for r in rows:
-                sid = r["symbol_id"]
-                if sid not in context:
-                    continue
-                context[sid]["runtime_call_count"] = int(r["total_calls"] or 0)
-                context[sid]["runtime_p99_latency_ms"] = r["p99_ms"]
-                context[sid]["runtime_error_rate"] = float(r["max_err"] or 0.0)
-                context[sid]["runtime_otel_db_system"] = r["db_system"]
-                context[sid]["runtime_otel_db_operation"] = r["db_operation"]
-                context[sid]["runtime_otel_db_statement_type"] = r["db_statement_type"]
+        for sid, row in runtime_observations(conn, symbol_ids).items():
+            if sid not in context:
+                continue
+            context[sid]["runtime_call_count"] = int(row["call_count"] or 0)
+            context[sid]["runtime_p99_latency_ms"] = row["p99_latency_ms"]
+            context[sid]["runtime_error_rate"] = float(row["error_rate"] or 0.0)
+            for key in (
+                "trace_source",
+                "observation_count",
+                "otel_db_system",
+                "otel_db_operation",
+                "otel_db_statement_type",
+            ):
+                context[sid][f"runtime_{key}"] = row[key]
     except (sqlite3.Error, KeyError, TypeError) as exc:
         # W679: narrowed from `except Exception` per the W662 allowlist plan
         # ("re-audit to narrow to (sqlite3.Error, KeyError) once the runtime
@@ -4867,6 +5970,9 @@ def _build_evidence(context: dict) -> dict:
     runtime_db_statement_type = context.get("runtime_otel_db_statement_type")
     if runtime_calls > 0 or runtime_p99 is not None:
         evidence["runtime"] = {
+            "trace_source": context.get("runtime_trace_source"),
+            "observation_count": context.get("runtime_observation_count", 1),
+            "selection": "max_runtime_score_per_symbol",
             "call_count": runtime_calls,
             "p99_latency_ms": runtime_p99,
             "error_rate": runtime_error,
@@ -4907,7 +6013,14 @@ def _build_evidence_path(finding: dict, context: dict) -> list[str]:
                     runtime_db_operation or "n/a",
                 )
             )
-    path.append(f"Recommendation: replace `{finding['detected_way']}` with `{finding['suggested_way']}`.")
+    # Idioms can share one catalogue ID for the problem and its remedy.
+    suggested = finding.get("suggested_way")
+    if finding.get("review_only") or finding.get("task_id") in REVIEW_TASKS:
+        path.append(finding.get("tip") or get_tip(finding["task_id"], suggested))
+    elif suggested and suggested != finding["detected_way"]:
+        path.append(f"Recommendation: replace `{finding['detected_way']}` with `{suggested}`.")
+    elif finding.get("fix"):
+        path.append(f"Recommendation: {finding['fix'].splitlines()[0]}")
     return path
 
 
@@ -5000,7 +6113,16 @@ def _calibrate_finding(finding: dict, context: dict | None) -> dict:
     elif precision == "low":
         caller_threshold = 12
 
-    if (not ambiguous_io_only) and caller_count >= caller_threshold and (precision == "high" or signal_count >= 2):
+    # Workload affects priority via _impact_score. Frequency cannot settle
+    # a review question about identity, ordering, effects or multiplicity.
+    review = finding.get("review_only") or finding.get("task_id") in REVIEW_TASKS
+    if review:
+        if finding["confidence"] == "high":
+            finding["confidence"] = "medium"
+            finding.setdefault("evidence", {})["calibration_floor"] = (
+                "Review required. Workload can increase priority while the rewrite still needs verification."
+            )
+    elif (not ambiguous_io_only) and caller_count >= caller_threshold and (precision == "high" or signal_count >= 2):
         finding["confidence"] = _boost_confidence(finding["confidence"])
         finding["reason"] += f" (hot: {caller_count} callers)"
     elif caller_count == 0 and runtime_calls == 0:
@@ -5013,12 +6135,10 @@ def _calibrate_finding(finding: dict, context: dict | None) -> dict:
         or runtime_error >= 0.02
     )
     if runtime_hot:
-        finding["confidence"] = _boost_confidence(finding["confidence"])
-        runtime_very_hot = (
-            runtime_calls >= 5000 or (runtime_p99 is not None and runtime_p99 >= 800) or runtime_error >= 0.05
-        )
-        if runtime_very_hot:
+        if not review:
             finding["confidence"] = _boost_confidence(finding["confidence"])
+            if runtime_calls >= 5000 or (runtime_p99 is not None and runtime_p99 >= 800) or runtime_error >= 0.05:
+                finding["confidence"] = _boost_confidence(finding["confidence"])
         rt_bits = []
         if runtime_calls:
             rt_bits.append(f"{runtime_calls} calls")
@@ -5040,25 +6160,6 @@ def _calibrate_finding(finding: dict, context: dict | None) -> dict:
         finding["confidence"] = _lower_confidence(finding["confidence"])
         finding["reason"] += " (bounded loop)"
 
-    # M8 — confidence calibration floor.
-    # Categories where the FP-fix is heuristic-only (no AST-level proof)
-    # cap at 'medium' regardless of caller-count or runtime boost. Real-world
-    # calibration on a Vue 3 + Laravel codebase showed "high confidence" branching-recursion
-    # was 0/1 true positive; same pattern likely on sort-then-subscript when
-    # the result is also iterated.
-    _MEDIUM_FLOOR_TASKS = {"branching-recursion", "sort-to-select"}
-    if finding.get("task_id") in _MEDIUM_FLOOR_TASKS and finding.get("confidence") == "high":
-        # Only floor when there's no strong runtime signal — runtime-hot code
-        # earns the high-confidence boost.
-        if not runtime_hot:
-            finding["confidence"] = "medium"
-            evidence_dict = finding.setdefault("evidence", {}) if isinstance(finding.get("evidence"), dict) else {}
-            if isinstance(evidence_dict, dict):
-                evidence_dict["calibration_floor"] = (
-                    "category capped at 'medium' — heuristic-only detection has high FP rate; "
-                    "use --confidence high to skip these"
-                )
-
     return finding
 
 
@@ -5075,8 +6176,10 @@ def _apply_profile(findings: list[dict], profile: str) -> list[dict]:
     if profile == _PROFILE_AGGRESSIVE:
         for f in findings:
             evidence = f.get("evidence", {})
-            if f.get("confidence") == "low" and (
-                int(evidence.get("signal_count", 0) or 0) >= 2 or _has_strong_runtime(evidence)
+            if (
+                not f.get("review_only")
+                and f.get("confidence") == "low"
+                and (int(evidence.get("signal_count", 0) or 0) >= 2 or _has_strong_runtime(evidence))
             ):
                 f["confidence"] = "medium"
         return findings
@@ -5106,6 +6209,8 @@ def _apply_profile(findings: list[dict], profile: str) -> list[dict]:
 # ---------------------------------------------------------------------------
 
 _MATH_DETECTORS = [
+    ("avoid-materialization", "full-intermediate", detect_avoid_materialization),
+    ("repeated-lookup", "repeated-scan", detect_repeated_lookup),
     ("sorting", "manual-sort", detect_manual_sort),
     ("search-sorted", "linear-scan", detect_linear_search),
     ("manual-power", "loop-multiply", detect_manual_power),
@@ -5375,6 +6480,8 @@ def run_detectors(
     ``return_meta=True``.
     """
     global _ACTIVE_FRAMEWORK_PROFILE, _INCLUDE_TESTS_OVERRIDE, _DETECTOR_SCOPE_PATHS
+    from roam.catalog.python_idioms import file_text_scan
+
     # S2/S3/ caches scoped to a single `run_detectors`
     # invocation. Without this reset, fixture tests that rewrite the
     # same path between runs would see stale content.
@@ -5403,12 +6510,19 @@ def run_detectors(
         # explicit ``--only`` selection, but never execute on the default sold
         # surface. This is intentionally a small default-exclude gate rather
         # than a second detector-registration framework.
-        from roam.catalog.python_idioms import EXPERIMENTAL_PYTHON_IDIOM_DETECTOR_NAMES
+        from roam.catalog.python_idioms import EXPERIMENTAL_PYTHON_IDIOM_DETECTOR_NAMES, EXPLICIT_PYTHON_TASKS
 
         detector_entries = [
             entry
             for entry in detector_entries
             if getattr(entry[2], "__name__", "") not in EXPERIMENTAL_PYTHON_IDIOM_DETECTOR_NAMES
+            and (
+                task_filter == entry[0]
+                or (
+                    entry[0] not in EXPLICIT_PYTHON_TASKS
+                    and not _DETECTOR_REGISTRY.get(getattr(entry[2], "__name__", ""), {}).get("explicit_only")
+                )
+            )
         ]
     # W1057 (Pattern 1D + Pattern 2): diff user-supplied --only/--exclude against
     # the registry-derived authoritative detector-name set so unknown names
@@ -5429,9 +6543,10 @@ def run_detectors(
     if scope_ids is not None:
         _idiom_scope_reset, _js_idiom_scope_reset, _catalog_scope_applied = _apply_detector_scopes(conn, scope_ids)
     try:
-        findings, failed_detectors, executed, executed_tasks = _execute_detectors(
-            conn, detector_entries, task_filter, only_set, exclude_set
-        )
+        with file_text_scan() as reports:
+            findings, failed_detectors, executed, executed_tasks = _execute_detectors(
+                conn, detector_entries, task_filter, only_set, exclude_set
+            )
 
         # Catalog detectors query the whole index, so scope their findings by
         # file_id here (idiom detectors are already scoped at the source via
@@ -5485,6 +6600,7 @@ def run_detectors(
         if return_meta:
             meta = {
                 "detectors_executed": executed,
+                **reports,
                 "detectors_failed": len(failed_detectors),
                 "failed_detectors": failed_detectors,
                 "profile": profile_key,

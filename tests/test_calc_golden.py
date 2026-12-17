@@ -176,6 +176,86 @@ def test_audit_counts_unexplained_residuals():
     assert any(r["expected"] == "2.41" for b in report["buckets"] for r in b["residual_examples"])
 
 
+def _probe_audit(tmp_path, args, *, cases=None, text=False):
+    from roam.cli import cli
+
+    if cases is None:
+        cases = [
+            GoldenCase(1, "all", {"net": "1.00", "rate": "0.5"}, {"vat": "0.01"}),
+            GoldenCase(2, "all", {"net": "2.00", "rate": "20"}, {"vat": "0.40"}),
+        ]
+    corpus = tmp_path / "audit.jsonl"
+    write_corpus(cases, corpus)
+    flags = [] if text else ["--json"]
+    result = CliRunner().invoke(
+        cli,
+        [*flags, "calc-golden", "audit", str(corpus), "--base", "net", "--rate", "rate", "--target", "vat", *args],
+    )
+    assert result.exit_code == 0, result.output
+    return result.output if text else json.loads(result.output)["summary"]
+
+
+def test_audit_probe_first_disagreement_is_a_question(tmp_path):
+    plain = _probe_audit(tmp_path, [])
+    assert "net_probe" not in plain
+    args = ["--probe-net", "0.00", "1.00", "0.4"]
+    audit = _probe_audit(tmp_path, args)
+    assert audit["buckets"] == plain["buckets"]
+    probe = audit["net_probe"]
+    # 0.00 ties. 0.01 * 0.4% = 0.00004 separates the two surviving rules.
+    assert probe["state"] == "proposed" and probe["tested"] == 2
+    assert probe["inputs"] == {"net": "0.01", "rate": "0.4"}
+    assert probe["predictions"] == {"half_up": "0.00", "ceil": "0.01"}
+    assert "expect" not in probe and "expected" not in probe
+    assert "independent" in audit["verdict"]
+    rendered = _probe_audit(tmp_path, args, text=True)
+    assert "net=0.01" in rendered and "half_up=0.00" in rendered and "ceil=0.01" in rendered
+    # The independent test contract fixes this value. Re-auditing it breaks the tie.
+    cases = read_corpus(tmp_path / "audit.jsonl")
+    cases.append(GoldenCase(3, "all", probe["inputs"], {"vat": "0.00"}))
+    confirmed = _probe_audit(tmp_path, args, cases=cases)["net_probe"]
+    assert confirmed["state"] == "no_tie" and confirmed["rules"] == ["half_up"]
+
+
+def test_audit_probe_declared_interval_and_mapping(tmp_path):
+    args = ["--rate-map", "0.5=0.5,20=20,p=0.4", "--probe-net", "1", "1.00", "p"]
+    probe = _probe_audit(tmp_path, args)["net_probe"]
+    assert probe["inputs"] == {"net": "1.00", "rate": "p"}
+    assert probe["rate_pct"] == "0.4" and probe["tested"] == 1
+    assert probe["predictions"] == {"half_up": "0.00", "ceil": "0.01"}
+    flat = _probe_audit(tmp_path, ["--probe-net", "1.00", "1.01", "100"])["net_probe"]
+    assert flat["state"] == "no_split" and flat["tested"] == 2
+    assert "inputs" not in flat
+
+
+def test_audit_probe_abstains_when_uncertain_or_already_decided(tmp_path):
+    args = ["--probe-net", "1.00", "1.10", "0.4"]
+    rows = _corpus_for_rule("half_even")
+    assert _probe_audit(tmp_path, args, cases=rows)["net_probe"]["state"] == "no_tie"
+    for cases in (
+        [],
+        [*rows, GoldenCase(80, "10", {}, {})],
+        [*rows, GoldenCase(80, "other", rows[0].inputs, rows[0].expect)],
+        [GoldenCase(1, "10", rows[0].inputs, rows[0].expect, derived=("net",))],
+    ):
+        summary = _probe_audit(tmp_path, args, cases=cases)
+        assert summary["partial_success"] is True
+        assert summary["net_probe"]["state"] == "unavailable"
+        assert "inputs" not in summary["net_probe"]
+
+
+@pytest.mark.parametrize("domain", [("0.001", "0.5", "1"), ("2", "1", "2"), ("1", "101", "1"), ("1", "2", "NaN")])
+def test_audit_probe_rejects_bad_domains(tmp_path, domain):
+    corpus = tmp_path / "c.jsonl"
+    write_corpus(_corpus_for_rule("half_up"), corpus)
+    result = CliRunner().invoke(
+        calc_golden,
+        ["audit", str(corpus), "--base", "net", "--rate", "rate", "--target", "vat", "--probe-net", *domain],
+    )
+    assert result.exit_code == 2
+    assert "probe domain" in result.output
+
+
 def test_audit_rate_map_resolves_codes():
     cases = [GoldenCase(id=0, bucket="1", inputs={"net": "100.00", "rate": "1"}, expect={"vat": "24.00"})]
     report = audit_corpus(cases, "net", "rate", "vat", rate_map={"1": "24"})
@@ -324,6 +404,172 @@ def test_cli_check_requires_exactly_one_oracle(tmp_path):
     write_corpus([GoldenCase(id=0, bucket="b", inputs={"x": "1"}, expect={"y": "2"})], corpus)
     runner = CliRunner()
     assert runner.invoke(calc_golden, ["check", str(corpus)], obj={"json": True}).exit_code != 0
+
+
+def _check_json(tmp_path, rows, *args, target="amount", runner=None):
+    corpus = tmp_path / "cases.jsonl"
+    write_corpus(rows, corpus)
+    if runner is None:
+        mode = ["--rule", "half_up", "--base", "base", "--rate", "rate", "--target", target]
+    else:
+        script = tmp_path / "runner.py"
+        script.write_text(runner, encoding="utf-8")
+        mode = ["--runner", f'"{sys.executable}" "{script}"']
+    cmd = ["check", str(corpus), *mode, *args]
+    result = CliRunner().invoke(calc_golden, cmd, obj={"json": True})
+    assert result.exit_code in (0, 5), (result.output, result.exception)
+    return result.exit_code, json.loads(result.stdout), cmd
+
+
+@pytest.mark.parametrize("value", [None, "", "unknown", "NaN", "Infinity"])
+def test_check_invalid_expectation_is_not_a_comparison(tmp_path, value):
+    row = GoldenCase(1, "a", {"base": "100", "rate": "20"}, {"amount": value})
+    code, data, _ = _check_json(tmp_path, [row])
+    assert code == 5
+    summary = data["summary"]
+    assert summary["partial_success"] and summary["gate_failed"]
+    assert summary["replayed"] == summary["passed"] == 0
+    assert summary["invalid"] == 1
+    assert "amount" in data["failures"][0]["deltas"]
+
+
+def test_check_target_identity_and_empty_corpus(tmp_path):
+    row = GoldenCase(1, "a", {"base": "0", "rate": "20"}, {"amount": "0.00", "other": "9"})
+    code, data, _ = _check_json(tmp_path, [row], target="amont")
+    assert code == 5 and data["summary"]["passed"] == 0
+    assert "amont" in data["failures"][0]["deltas"]
+    code, data, _ = _check_json(tmp_path, [row])
+    assert code == 0 and data["summary"]["full_corpus_checked"]
+    assert data["summary"]["passed"] == 1 and not data["summary"]["partial_success"]
+    assert data["summary"]["target"] == "amount" and "amount" in data["summary"]["verdict"]
+    code, data, _ = _check_json(tmp_path, [row], target="other")
+    assert code == 5 and not data["summary"]["partial_success"] and data["summary"]["target"] == "other"
+    code, data, _ = _check_json(tmp_path, [])
+    assert code == 5 and data["summary"]["partial_success"] and not data["summary"]["full_corpus_checked"]
+
+
+def test_check_partial_rule_preserves_observations_by_bucket(tmp_path):
+    rows = [
+        GoldenCase(1, "good", {"base": "100", "rate": "20"}, {"amount": "20"}),
+        GoldenCase(2, "mixed", {"base": "100", "rate": "20"}, {"amount": "30"}),
+        GoldenCase(3, "mixed", {"base": "100", "rate": "missing"}, {"amount": "20"}),
+        GoldenCase(4, "skipped", {"base": "NaN", "rate": "20"}, {"amount": "20"}),
+    ]
+    code, data, cmd = _check_json(tmp_path, rows)
+    s = data["summary"]
+    assert code == 5 and s["partial_success"]
+    assert (s["total"], s["replayed"], s["passed"], s["failed"], s["invalid"]) == (4, 2, 1, 1, 2)
+    assert s["buckets"]["mixed"]["invalid"] == 1
+    assert s["buckets"]["skipped"]["replayed"] == 0
+    assert s["buckets"]["skipped"]["total"] == 1
+    assert "incomplete" in s["verdict"].lower()
+    text = CliRunner().invoke(calc_golden, cmd)
+    assert "skipped:" in text.output and "invalid" in text.output
+    code, data, _ = _check_json(tmp_path, rows[:2])
+    assert code == 5 and not data["summary"]["partial_success"] and data["summary"]["full_corpus_checked"]
+
+
+def test_check_sample_discloses_omitted_cases(tmp_path):
+    rows = [
+        GoldenCase(
+            i, "other" if i % 2 == 0 else "kept", {"base": "100", "rate": "20"}, {"amount": "19" if i == 4 else "20"}
+        )
+        for i in range(1, 5)
+    ]
+    code, data, cmd = _check_json(tmp_path, rows, "--sample", "2")
+    s = data["summary"]
+    assert code == 0 and s["sampled"] and not s["full_corpus_checked"]
+    assert (s["total"], s["replayed"], s["corpus_total"], s["omitted"]) == (2, 2, 4, 2)
+    assert s["buckets"]["other"]["omitted"] == 2 and s["buckets"]["other"]["replayed"] == 0
+    assert "sample" in s["verdict"].lower() and "2 of 4" in s["verdict"]
+    assert "2 of 4" in data["agent_contract"]["facts"][0]
+    assert "2 of 4" in CliRunner().invoke(calc_golden, cmd).output
+    code, data, _ = _check_json(tmp_path, rows, "--sample", "4")
+    assert code == 5 and data["summary"]["failed"] == 1 and not data["summary"]["sampled"]
+
+
+def test_check_runner_needs_every_expected_field_and_response(tmp_path):
+    rows = [
+        GoldenCase(1, "a", {}, {"amount": "20"}),
+        GoldenCase(2, "a", {}, {"amount": "20", "other": "?"}),
+        GoldenCase(3, "b", {}, {}),
+        GoldenCase(4, "c", {}, {"amount": "20"}),
+    ]
+    replies = "import json\nfor i in [3, 1, 2]: print(json.dumps({'id': i, 'amount': '20'}))\n"
+    code, data, _ = _check_json(tmp_path, rows, runner=replies)
+    s = data["summary"]
+    assert code == 5 and s["partial_success"]
+    assert (s["replayed"], s["passed"], s["invalid"], s["missing"]) == (1, 1, 2, 1)
+    assert s["buckets"]["b"]["invalid"] == 1 and s["buckets"]["c"]["missing"] == 1
+    assert "other" in next(f["deltas"] for f in data["failures"] if f["id"] == 2)
+
+
+def test_check_nonzero_runner_cannot_certify_even_matching_rows(tmp_path):
+    row = GoldenCase(1, "matched", {}, {"amount": "20"})
+    reply = """print('{"id": 1, "amount": "20"}')\n"""
+    code, data, _ = _check_json(tmp_path, [row], runner=reply + "raise SystemExit(7)\n")
+    s = data["summary"]
+    assert code == 5 and s["partial_success"] and s["runner_exit_code"] == 7
+    assert s["passed"] == 1 and "exit 7" in s["verdict"]
+    code, data, _ = _check_json(tmp_path, [row], runner=reply)
+    assert code == 0 and data["summary"]["full_corpus_checked"]
+
+
+@pytest.mark.parametrize("reply", ['{"id": 1}', '{"id": 1, "amount": "NaN"}'])
+def test_check_incomplete_runner_fields(tmp_path, reply):
+    row = GoldenCase(1, "a", {}, {"amount": "20"})
+    code, data, _ = _check_json(tmp_path, [row], runner=f"print({reply!r})\n")
+    assert code == 5 and data["summary"]["invalid"] == 1
+    assert data["summary"]["replayed"] == 0
+
+
+def test_check_runner_id_is_a_correlation_key_only(tmp_path):
+    row = GoldenCase(1, "a", {}, {"id": "1"})
+    code, data, _ = _check_json(tmp_path, [row], runner="""print('{"id": 1}')""")
+    assert code == 5 and data["summary"]["invalid"] == 1
+    assert data["summary"]["replayed"] == 0
+    assert "id" in data["failures"][0]["deltas"]
+
+
+def test_check_runner_duplicate_answers_are_ambiguous(tmp_path):
+    row = GoldenCase(1, "a", {}, {"amount": "20"})
+    reply = """print('{"id": 1, "amount": "19"}')\nprint('{"id": 1, "amount": "20"}')\n"""
+    code, data, _ = _check_json(tmp_path, [row], runner=reply)
+    assert code == 5 and data["summary"]["invalid"] == 1
+    assert data["summary"]["passed"] == 0
+    code, data, _ = _check_json(tmp_path, [row, row], runner=reply.splitlines()[1])
+    assert code == 5 and data["summary"]["invalid"] == 2
+
+
+def test_check_runner_preserves_ordinary_mismatch_alongside_incomplete_field(tmp_path):
+    row = GoldenCase(1, "a", {}, {"amount": "19", "other": "?"})
+    code, data, _ = _check_json(tmp_path, [row], runner="""print('{"id": 1, "amount": "20"}')""")
+    assert code == 5 and data["summary"]["invalid"] == 1
+    assert set(data["failures"][0]["deltas"]) == {"amount", "other"}
+
+
+@pytest.mark.parametrize("tol", ["NaN", "Infinity"])
+def test_check_requires_finite_tolerance(tmp_path, tol):
+    corpus = tmp_path / "c.jsonl"
+    write_corpus([GoldenCase(1, "a", {"base": "100", "rate": "20"}, {"amount": "19"})], corpus)
+    result = CliRunner().invoke(
+        calc_golden,
+        [
+            "check",
+            str(corpus),
+            "--rule",
+            "half_up",
+            "--base",
+            "base",
+            "--rate",
+            "rate",
+            "--target",
+            "amount",
+            "--tolerance",
+            tol,
+        ],
+    )
+    assert result.exit_code == 2 and "finite" in result.output
 
 
 def test_to_decimal_exactness():

@@ -378,6 +378,10 @@ def test_score_classify_clean_path_stamps_classified(cli_runner, pr_replay_proje
     Mirror of the W607-BW discipline that the sentinel disambiguates a
     real classified verdict from a degraded "unknown" floor.
     """
+    from roam.cli import cli
+
+    persisted = cli_runner.invoke(cli, ["--json", "clones", "--persist"])
+    assert persisted.exit_code == 0, persisted.output
     result = _invoke_pr_replay(cli_runner, pr_replay_project, "--tier", "sample")
     assert result.exit_code in (0, 5), result.output
     data = _json.loads(result.output)

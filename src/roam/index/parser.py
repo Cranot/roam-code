@@ -280,34 +280,11 @@ def read_source(path: Path) -> bytes | None:
         return None
 
 
-def _preprocess_vue(source: bytes) -> tuple[bytes, str]:
-    """Extract <script> blocks from a Vue SFC and return (processed_source, effective_language).
+def _preprocess_vue(source: bytes, *, skipped: list[bytes] | None = None) -> tuple[bytes, str]:
+    """Return executable Vue or Svelte scripts at their original byte offsets."""
+    from roam.languages.js_imports import component_script_source
 
-    Handles both <script> and <script setup> blocks.
-    Preserves line numbers by replacing non-script regions with blank lines.
-    """
-    text = source.decode("utf-8", errors="replace")
-    effective_lang = "javascript"
-
-    # Find all <script...>...</script> regions
-    script_pattern = re.compile(
-        r"<script(?P<attrs>\s[^>]*)?>(?P<body>.*?)</script>",
-        re.DOTALL,
-    )
-
-    # Blank non-script text while preserving source positions and line numbers.
-    output = ["\n" if ch == "\n" else " " for ch in text]
-
-    for match in script_pattern.finditer(text):
-        attrs = match.group("attrs") or ""
-        if 'lang="ts"' in attrs or "lang='ts'" in attrs or 'lang="tsx"' in attrs:
-            effective_lang = "typescript"
-
-        start, end = match.span("body")
-        output[start:end] = text[start:end]
-
-    processed = "".join(output)
-    return processed.encode("utf-8"), effective_lang
+    return component_script_source(source, skipped=skipped)
 
 
 def parse_file(path: Path, language: str | None = None, *, source: bytes | None = None):
@@ -339,7 +316,16 @@ def parse_file(path: Path, language: str | None = None, *, source: bytes | None 
 
     # Vue/Svelte SFC: extract <script> blocks and route to TS/JS
     if language in ("vue", "svelte"):
-        source, language = _preprocess_vue(source)
+        try:
+            skipped = []
+            source, language = _preprocess_vue(source, skipped=skipped)
+            if skipped:
+                record_parse_issue(path, "parse_error")
+                log.warning("Partial component script in %s, skipped languages %r", path, skipped)
+        except (LanguageNotFoundError, LookupError, ValueError) as exc:
+            record_parse_issue(path, "parse_error")
+            log.warning("Component script unavailable: %s (%s)", path, exc)
+            return None, None, None
 
     # Resolve grammar alias (e.g. apex → java, sfxml → html)
     plugin_alias = _plugin_grammar_aliases().get(language)
@@ -357,6 +343,10 @@ def parse_file(path: Path, language: str | None = None, *, source: bytes | None 
 
     try:
         tree = parser.parse(source)
+        if tree is not None and grammar in {"typescript", "tsx"}:
+            from roam.languages.js_module_use import recover_import_type_tree
+
+            tree = recover_import_type_tree(source, grammar, tree)
     except ValueError as e:
         record_parse_issue(path, "parse_error")
         log.warning("Parse error in %s: %s", path, e)
@@ -470,10 +460,15 @@ def scan_template_references(
     # This handles multi-line attribute values like :class="cn(\n  isRowFocused(row)\n)"
     # where the opening " and closing " are on different lines.
     for pattern in expr_patterns:
+        # Each finditer pass starts over. Count only the interval since the
+        # previous start, including newlines inside a previous multiline match.
+        previous_start = 0
+        line_num = start_line
         for match in pattern.finditer(template_content):
             expr = match.group(1)
-            # Compute line number from match position
-            line_num = start_line + template_content[: match.start()].count("\n")
+            current_start = match.start()
+            line_num += template_content.count("\n", previous_start, current_start)
+            previous_start = current_start
             for ident_match in ident_re.finditer(expr):
                 name = ident_match.group(1)
                 if name in known_symbols and name not in seen:

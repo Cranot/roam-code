@@ -374,6 +374,10 @@ def _format_pct_list(pcts: list[float]) -> str:
     stale_sensitive=True,
 )
 @click.command()
+@click.option(
+    "--counts-only", is_flag=True, help="With --cases, emit aggregate evidence only. Requires an existing index."
+)
+@click.option("--cases", metavar="FILE", help="Fingerprint paired input/output observations instead of graph topology.")
 @click.option("--compact", is_flag=True, help="Single-line summary output")
 @click.option(
     "--export",
@@ -387,7 +391,7 @@ def _format_pct_list(pcts: list[float]) -> str:
     "compare_path",
     type=click.Path(exists=True),
     default=None,
-    help="Compare with a saved fingerprint JSON file",
+    help="Compare with a raw --export file. Use a separate path for a new export.",
 )
 @click.option(
     "--persist",
@@ -403,7 +407,7 @@ def _format_pct_list(pcts: list[float]) -> str:
     ),
 )
 @click.pass_context
-def fingerprint(ctx, compact, export_path, compare_path, persist):
+def fingerprint(ctx, compact, export_path, compare_path, persist, cases=None, counts_only=False):
     """Topology fingerprint for cross-repo comparison.
 
     Unlike ``capsule`` (which exports the raw graph as portable JSON),
@@ -415,7 +419,13 @@ def fingerprint(ctx, compact, export_path, compare_path, persist):
     distribution, and anti-patterns.
 
     Use --export to save and --compare to diff against another repo.
+    A score compares eight topology metrics. Review the largest contributor
+    before interpreting a change. Identical metrics can hide different behavior.
     """
+    if cases is not None or counts_only:
+        from roam.commands.cmd_case_table import paired_report
+
+        return paired_report(ctx, "fingerprint", cases, counts_only=counts_only)
     json_mode = ctx.obj.get("json") if ctx.obj else False
     # ``--compact`` is also a top-level global flag (``LazyGroup._GLOBAL_FLAGS``).
     # When invoked as ``roam fingerprint --compact`` the parser moves the
@@ -479,7 +489,7 @@ def fingerprint(ctx, compact, export_path, compare_path, persist):
 
     with open_db(readonly=not persist) as conn:
         from roam.graph.builder import build_symbol_graph
-        from roam.graph.fingerprint import compare_fingerprints, compute_fingerprint
+        from roam.graph.fingerprint import compare_fingerprints, compute_fingerprint, fingerprint_metrics
 
         sym_count = conn.execute("SELECT COUNT(*) FROM symbols").fetchone()[0]
         # W805-followup-B: empty-corpus short-circuit (Pattern 2 silent-fallback fix).
@@ -579,6 +589,7 @@ def fingerprint(ctx, compact, export_path, compare_path, persist):
         # pass. A raise degrades to an empty floor dict; downstream
         # substrates honor the missing keys via ``.get()`` defaults.
         fp = _run_check_dh("compute_fingerprint", compute_fingerprint, conn, G, default={})
+        topology_failed = bool(_w607dh_warnings_out) or not fp
         if fp is None:
             fp = {}
 
@@ -718,9 +729,41 @@ def fingerprint(ctx, compact, export_path, compare_path, persist):
         if verdict_bundle is None:
             verdict_bundle = ({}, 0, 0.0, 0.0, 0.0, "no fingerprint data")
         topo, n_layers, modularity, fiedler, tangle, verdict = verdict_bundle
+        if topology_failed:
+            verdict = "current topology unavailable"
+
+        # Compare *before* writing. A failed comparison must not replace
+        # either a trusted baseline or an existing requested output.
+        comparison = None
+        if compare_path:
+
+            def _compare():
+                baseline = Path(compare_path)
+                if export_path:
+                    output = Path(export_path)
+                    if output.resolve() == baseline.resolve() or (output.exists() and output.samefile(baseline)):
+                        raise ValueError("Use different files for --compare and --export")
+                if topology_failed:
+                    raise ValueError("Current topology unavailable")
+                other_fp = _json.loads(baseline.read_text(encoding="utf-8-sig"))
+                return compare_fingerprints(fp, other_fp)
+
+            comparison = _run_check_dh("compare_fingerprints", _compare, default=None)
+            if comparison is None:
+                verdict = "comparison unavailable. " + verdict
+                if export_path:
+                    verdict += ". Export skipped"
+            else:
+                driver = comparison["largest_contributor"]
+                verdict += f". Topology similarity {comparison['similarity']:.4f}"
+                if driver:
+                    share = comparison["per_metric"][driver]["squared_distance_share"]
+                    verdict += f", {driver} contributes {share:.1%} of squared distance"
+                if comparison["similarity_clipped"]:
+                    verdict += " (score clipped at zero)"
 
         # -- Export --
-        if export_path:
+        if export_path and (not compare_path or comparison is not None):
             # Atomic write via temp + os.replace so an interrupted write
             # cannot leave a half-truncated JSON fixture in place — the
             # fingerprint export feeds `--compare` round-trips and CI
@@ -732,29 +775,18 @@ def fingerprint(ctx, compact, export_path, compare_path, persist):
             def _write_export():
                 from roam.atomic_io import atomic_write_text
 
+                if topology_failed:
+                    raise ValueError("Current topology unavailable")
+                fingerprint_metrics(fp)
                 atomic_write_text(
                     Path(export_path),
-                    _json.dumps(fp, indent=2, default=str),
+                    _json.dumps(fp, indent=2, default=str, allow_nan=False),
                 )
                 return True
 
             _wrote = _run_check_dh("write_export", _write_export, default=None)
             if _wrote and not json_mode and not compact:
                 click.echo(f"Fingerprint written to {export_path}")
-
-        # -- Compare --
-        comparison = None
-        if compare_path:
-            # W607-DH: ``compare_fingerprints`` substrate -- drift
-            # detection between two topology fingerprints. A raise
-            # (malformed JSON, missing fields) degrades to comparison=None
-            # so the standard envelope still emits without the comparison
-            # section.
-            def _compare():
-                other_fp = _json.loads(Path(compare_path).read_text(encoding="utf-8"))
-                return compare_fingerprints(fp, other_fp)
-
-            comparison = _run_check_dh("compare_fingerprints", _compare, default=None)
 
         # -- JSON output --
         if json_mode:
@@ -831,6 +863,8 @@ def fingerprint(ctx, compact, export_path, compare_path, persist):
             if comparison:
                 envelope["comparison"] = comparison
                 envelope.setdefault("summary", {})["similarity_score"] = comparison.get("similarity")
+            elif compare_path:
+                envelope["summary"]["compare_resolution"] = "unavailable"
             # W607-DH: mirror substrate markers into BOTH the top-level
             # envelope ``warnings_out`` AND ``summary.warnings_out`` so
             # MCP consumers see disclosure regardless of which surface
@@ -845,12 +879,17 @@ def fingerprint(ctx, compact, export_path, compare_path, persist):
             return
 
         echo_text_warnings(_w607dh_warnings_out)
+        if topology_failed:
+            click.echo(f"VERDICT: {verdict}")
+            return
 
         # -- Compact output --
         if compact:
             sim_str = ""
             if comparison:
-                sim_str = f"  similarity={comparison['similarity']:.0%}"
+                sim_str = f"  similarity={comparison['similarity']:.4f}"
+            elif compare_path:
+                sim_str = "  comparison unavailable"
             click.echo(
                 f"fingerprint  layers={n_layers}  mod={modularity:.3f}  "
                 f"fiedler={fiedler:.4f}  tangle={tangle:.2f}  "
@@ -914,10 +953,9 @@ def fingerprint(ctx, compact, export_path, compare_path, persist):
 
         # Comparison section
         if comparison:
-            sim = comparison["similarity"]
             dist = comparison["euclidean_distance"]
-            click.echo(f"\nVERDICT: {sim:.0%} similar (topology distance: {dist:.2f})")
-            click.echo("\nCOMPARISON:")
+            click.echo(f"\nCOMPARISON (topology distance {dist:.4f}):")
+            click.echo(comparison["score_definition"])
             cmp_rows = []
             for name, m in comparison["per_metric"].items():
                 delta_str = f"{m['delta']:+.4f}" if isinstance(m["delta"], float) else f"{m['delta']:+d}"
@@ -927,11 +965,12 @@ def fingerprint(ctx, compact, export_path, compare_path, persist):
                         str(round(m["this"], 4)),
                         str(round(m["other"], 4)),
                         delta_str,
+                        f"{m['squared_distance_share']:.1%}",
                     ]
                 )
             click.echo(
                 format_table(
-                    ["Metric", "This repo", "Other repo", "Delta"],
+                    ["Metric", "This repo", "Other repo", "Delta", "Squared share"],
                     cmp_rows,
                 )
             )

@@ -9,6 +9,46 @@ import pytest
 from tests.conftest import git_init, index_in_process, invoke_cli
 
 
+def test_python_self_checks_stay_review_only(project_factory, cli_runner):
+    root = project_factory(
+        {
+            "catalog.py": (
+                "def total(x): return x + 1\n"
+                "def selftest():\n    assert total(1) == 2\n"
+                "def selftest_helper(): return total(8)\n"
+            ),
+            "desk_selftest_orders.py": (
+                "def exercise():\n    import catalog\n    return catalog.total(2)\n"
+                "if __name__ == '__main__': exercise()\n"
+            ),
+            "selftest_type.py": "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    import catalog\n",
+            "selftest_fake.py": "def run(): return 'import catalog'\n",
+            "selftest_other.py": "import other.catalog\n",
+            "ordinary.py": "import catalog\n",
+        }
+    )
+
+    def scan(*args):
+        result = invoke_cli(cli_runner, [*args, "catalog.py:total"], cwd=root)
+        assert result.exit_code == 0, result.output
+        return result.stdout
+
+    for cmd in ("affected-tests", "test-map"):
+        data = json.loads(scan("--json", cmd))
+        assert "review" in data["summary"]["verdict"].lower()
+        hints = {r["file"]: r for r in data["review_suggestions"]}
+        assert set(hints) == {"catalog.py", "desk_selftest_orders.py"}
+        assert hints["catalog.py"]["caller_line"] == 3
+        assert hints["catalog.py"]["caller_symbol"] == "selftest"
+        assert hints["desk_selftest_orders.py"]["module"] == "catalog"
+        assert "desk_selftest_orders.py" in scan(cmd)
+        if cmd == "affected-tests":
+            assert data["tests"] == data["test_commands"] == data["test_files"] == []
+            assert "selftest" not in scan(cmd, "--command")
+        else:
+            assert data["direct_tests"] == []
+
+
 @pytest.fixture
 def mixed_tests(tmp_path, monkeypatch):
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
@@ -28,6 +68,7 @@ def mixed_tests(tmp_path, monkeypatch):
             }
         ),
         "pytest.ini": "[pytest]\n",
+        "ruff.toml": '[lint]\nselect = ["F401"]\n',
     }.items():
         (tmp_path / path).write_text(source, encoding="utf-8")
     git_init(tmp_path)
@@ -35,6 +76,172 @@ def mixed_tests(tmp_path, monkeypatch):
     assert status == 0, output
     monkeypatch.chdir(tmp_path)
     return tmp_path
+
+
+def test_workflow_read_survives_mixed_edit(project_factory, cli_runner):
+    workflow = ".github/workflows/release.yml"
+    root = project_factory(
+        {
+            "pytest.ini": "[pytest]\n",
+            workflow: "name: release\n",
+            "main.py": "def twice(x): return x * 2\n",
+            "tests/test_math.py": "from main import twice\ndef test_math(): assert twice(2) == 4\n",
+            "tests/test_release.py": (
+                "from pathlib import Path\n"
+                "def test_release():\n"
+                "    root = Path(__file__).resolve().parents[1]\n"
+                "    assert 'release' in (root / '.github/workflows/release.yml').read_text()\n"
+            ),
+            "tests/test_noise.py": (
+                "from pathlib import Path\n"
+                "def test_noise(tmp_path):\n"
+                "    # Path('.github/workflows/release.yml').read_bytes()\n"
+                "    (tmp_path / '.github/workflows/release.yml').read_text()\n"
+                "    Path('.github/workflows/release.yml').write_text('example')\n"
+                "    Path('other/release.yml').read_bytes()\n"
+            ),
+        }
+    )
+    for name in (workflow, "main.py"):
+        with (root / name).open("a") as out:
+            out.write("# comment\n")
+    subprocess.run(["git", "add", "--", workflow, "main.py"], cwd=root, check=True, timeout=15)
+    output, status = index_in_process(root)
+    assert status == 0, output
+
+    def scan(*args):
+        result = invoke_cli(cli_runner, list(args), cwd=root)
+        assert result.exit_code == 0, result.output
+        return result.stdout
+
+    d = json.loads(scan("--json", "affected-tests", "--staged"))
+    assert set(d["test_files"]) == {"tests/test_math.py", "tests/test_release.py"}
+    assert d["summary"]["file_input"] == 1
+    assert [(t["file"], t["via"]) for t in d["tests"] if t["kind"] == "FILE_INPUT"] == [
+        ("tests/test_release.py", workflow)
+    ]
+    assert d["partial_success"] and d["unverified_config_paths"] == [workflow]
+    assert "tests/test_release.py" in scan("affected-tests", "--staged", "--command")
+    sarif = json.loads(scan("--sarif", "affected-tests", workflow))
+    assert any(r["ruleId"] == "affected-tests/file-input" for r in sarif["runs"][0]["results"])
+
+
+def test_literal_reader_not_fixture_or_documentation(project_factory, cli_runner):
+    root = project_factory(
+        {
+            "pyproject.toml": "[project]\nname='demo'\n",
+            "tests/test_contract.py": (
+                "from pathlib import Path\nROOT = Path(__file__).resolve().parents[1]\n"
+                "def test_contract(): return (ROOT / 'pyproject.toml').read_bytes()\n"
+            ),
+            "tests/test_fixture.py": (
+                "from pathlib import Path\n"
+                "def test_fixture(tmp_path):\n"
+                "    (tmp_path / 'pyproject.toml').read_text()\n"
+                "    Path('pyproject.toml').write_text('')\n"
+            ),
+        }
+    )
+    d = json.loads(invoke_cli(cli_runner, ["--json", "affected-tests", "pyproject.toml"], cwd=root).stdout)
+    assert d["test_files"] == ["tests/test_contract.py"]
+    assert d["summary"]["partial_success"]
+
+
+def test_node_source_reader_and_runner(project_factory, cli_runner):
+    root = project_factory(
+        {
+            "public/client.js": "export const version = 1;\n",
+            "test/merge.test.mjs": (
+                "import { test } from 'node:test';\nimport fs from 'node:fs';\n"
+                "const s = fs.readFileSync(new URL('../public/client.js', import.meta.url), 'utf8');\n"
+                "test('client', () => s);\n"
+            ),
+            "test/other.test.mjs": (
+                "import fs from 'node:fs';\n"
+                "// fs.readFileSync(new URL('../public/client.js', import.meta.url));\n"
+                "fs.readFileSync(new URL('./public/client.js', import.meta.url));\n"
+            ),
+        }
+    )
+    d = json.loads(invoke_cli(cli_runner, ["--json", "affected-tests", "public/client.js"], cwd=root).stdout)
+    assert d["test_files"] == ["test/merge.test.mjs"]
+    assert d["tests"][0]["kind"] == "FILE_INPUT"
+    assert d["test_commands"][0]["command"] == "node --test test/merge.test.mjs"
+
+
+def test_subprocess_input_requires_a_literal_path_and_default_cwd(project_factory, cli_runner):
+    root = project_factory(
+        {
+            "sample/example.py": "value = 1\n",
+            "tests/test_style.py": "import subprocess\ndef test_style(): subprocess.run(['ruff', 'check', 'sample/example.py'])\n",
+            "tests/test_other.py": "import subprocess\ndef test_other(): subprocess.run(['ruff', 'sample/example.py'], cwd='other')\n",
+        }
+    )
+    d = json.loads(invoke_cli(cli_runner, ["--json", "affected-tests", "sample/example.py"], cwd=root).stdout)
+    assert d["test_files"] == ["tests/test_style.py"]
+    assert d["tests"][0]["via"] == "sample/example.py"
+
+
+def test_input_scan_discloses_unparseable_reader_and_keeps_good_reader(project_factory, cli_runner):
+    root = project_factory(
+        {
+            "lib/input.py": "value = 1\n",
+            "test_ok.py": "from pathlib import Path\ndef test_read(): Path('lib/input.py').read_text()\n",
+            "test_bad.py": "from pathlib import Path\ndef test_bad(: Path('lib/input.py').read_text()\n",
+        }
+    )
+    result = invoke_cli(cli_runner, ["--json", "affected-tests", "lib/input.py"], cwd=root)
+    assert result.exit_code == 0, result.output
+    d = json.loads(result.stdout)
+    assert d["test_files"] == ["test_ok.py"]
+    assert d["summary"]["partial_success"]
+    assert d["uninspected_test_paths"] == ["test_bad.py"]
+
+
+def test_node_runner_does_not_override_project_setup(tmp_path):
+    from roam.output.test_commands import affected_test_commands
+
+    test = "sample.test.mjs"
+    (tmp_path / test).write_text("import test from 'node:test';\ntest('one', () => {});\n")
+    (tmp_path / "package.json").write_text(json.dumps({"scripts": {"test": "npm run build && node --test"}}))
+    assert affected_test_commands(tmp_path, [test]) == ([], [test])
+    (tmp_path / "package.json").write_text("{}")
+    (tmp_path / test).write_text("// import test from 'node:test';\n")
+    assert affected_test_commands(tmp_path, [test]) == ([], [test])
+
+
+def test_imported_project_root_reader_is_a_candidate(project_factory, cli_runner):
+    root = project_factory(
+        {
+            "pyproject.toml": "[project]\nname='demo'\n",
+            "paths.py": "from pathlib import Path\ndef repo_root(): return Path(__file__).parent\n",
+            "test_reader.py": (
+                "from paths import repo_root\nROOT = repo_root()\n"
+                "def test_read(): assert (ROOT / 'pyproject.toml').read_text()\n"
+            ),
+            "test_other.py": (
+                "from paths import repo_root\n"
+                "def test_read(): assert (repo_root('other') / 'pyproject.toml').read_text()\n"
+            ),
+        }
+    )
+    d = json.loads(invoke_cli(cli_runner, ["--json", "affected-tests", "pyproject.toml"], cwd=root).stdout)
+    assert d["test_files"] == ["test_reader.py"]
+
+
+def test_input_bindings_follow_local_imports_and_shadowing():
+    from roam.commands.cmd_affected_tests import _python_file_inputs
+
+    source = (
+        "from pathlib import Path\n"
+        "def test_fixture(Path): Path('fixture.txt').read_text()\n"
+        "def test_local():\n"
+        "    from helpers import repo_root\n"
+        "    (repo_root() / 'expected.txt').read_text()\n"
+        "def test_elsewhere(repo_root): (repo_root() / 'other.txt').read_bytes()\n"
+    )
+    targets = {"expected.txt", "fixture.txt", "other.txt"}
+    assert _python_file_inputs(source, "tests/test_reads.py", targets) == {"expected.txt"}
 
 
 def test_affected_tests_help_example_runs(mixed_tests, cli_runner):
@@ -98,6 +305,60 @@ def test_typecheck_and_pytest_target_keeps_runnable_evidence(tmp_path, source, e
     commands, unknown = affected_test_commands(tmp_path, [target])
     assert [entry["files"] for entry in commands] == [[target]]
     assert unknown == []
+
+
+@pytest.mark.parametrize("with_code", [False, True])
+def test_config_selection_is_explicitly_incomplete_even_with_candidates(mixed_tests, cli_runner, with_code):
+    (mixed_tests / "ruff.toml").write_text('[lint]\nselect = ["F821"]\n', encoding="utf-8")
+    files = ["ruff.toml"]
+    if with_code:
+        (mixed_tests / "main.py").write_text("def transform(): return 42\n", encoding="utf-8")
+        files.append("main.py")
+    subprocess.run(["git", "add", "--", *files], cwd=mixed_tests, check=True, timeout=15)
+    output, status = index_in_process(mixed_tests)
+    assert status == 0, output
+
+    def scan(*args):
+        result = invoke_cli(cli_runner, list(args))
+        assert result.exit_code == 0, result.output
+        return result.stdout
+
+    data = json.loads(scan("--json", "affected-tests", "--staged"))
+    assert data["summary"]["selection_scope"] == "static_candidates"
+    assert data["summary"]["partial_success"] and data["partial_success"]
+    assert data["unverified_config_paths"] == ["ruff.toml"]
+    assert "configuration" in data["summary"]["verdict"].lower()
+    assert data["test_files"] == (["test_main.py"] if with_code else [])
+    assert "no tests affected" not in data["summary"]["verdict"].lower()
+    assert "configuration" in scan("affected-tests", "--staged").lower()
+    lines = scan("affected-tests", "--staged", "--command").splitlines()
+    assert any(line.startswith("#") and "configuration" in line.lower() for line in lines)
+    assert [line for line in lines if not line.startswith("#")] == (["pytest test_main.py"] if with_code else [])
+    sarif = json.loads(scan("--sarif", "affected-tests", "--staged"))
+    assert "configuration" in json.dumps(sarif["runs"][0]["invocations"]).lower()
+
+
+def test_explicit_config_and_source_selection_remain_distinct(mixed_tests, cli_runner):
+    config = invoke_cli(cli_runner, ["--json", "affected-tests", "ruff.toml"])
+    assert config.exit_code == 0
+    data = json.loads(config.stdout)
+    assert data["unverified_config_paths"] == ["ruff.toml"]
+    assert data["summary"]["partial_success"]
+    normal = invoke_cli(cli_runner, ["--json", "affected-tests", "main.py"])
+    assert normal.exit_code == 0
+    known = json.loads(normal.stdout)
+    assert "unverified_config_paths" not in known
+    assert known["test_files"] == ["test_main.py"]
+
+
+def test_empty_selection_makes_no_skip_claim(project_factory, cli_runner):
+    root = project_factory({"unlinked.py": "def unused(): return 42\n"})
+    result = invoke_cli(cli_runner, ["--json", "affected-tests", "unlinked.py"], cwd=root)
+    assert result.exit_code == 0
+    data = json.loads(result.stdout)
+    assert not data["test_files"]
+    assert "no test candidates" in data["summary"]["verdict"].lower()
+    assert "runtime inputs" in data["summary"]["verdict"].lower()
 
 
 def test_affected_tests_staged_empty_with_explicit_target(mixed_tests, cli_runner):
@@ -614,3 +875,105 @@ def test_preflight_budget_keeps_commands_when_affected_paths_are_large():
     assert limited["summary"]["emitted_counts"]["tests.test_files"] == emitted
     assert limited["summary"]["partial_success"] is True
     assert budget_truncate_json(envelope, 0)["tests"]["test_files"] == files
+
+
+def test_django_feature_review_stays_out_of_selected_tests(project_factory, cli_runner):
+    """A view can use a feature that an API test exercises through a URL."""
+    api_test = "def test_patch(client): assert client.patch('/update/').status_code == 200\n"
+    view = (
+        "from common.custom_fields import validate_payload\n"
+        "from common.models import load_customer\n"
+        "def update(data):\n"
+        "    load_customer()\n"
+        "    return validate_payload(data)\n"
+    )
+    files = {
+        "pytest.ini": "[pytest]\n",
+        "manage.py": "from django.core.management import execute_from_command_line\n",
+        "common/custom_fields.py": "def validate_payload(data): return data\ndef other_function(): pass\n",
+        "common/models.py": "def load_customer(): pass\n",
+        "leads/views/edit.py": view + "def patch(data):\n    return validate_payload(data)\n",
+        "leads/views/other.py": view,
+        "leads/csv_import.py": view,
+        "leads/submissions.py": view,
+        "leads/tests/test_models.py": api_test,
+        "cases/views.py": view,
+        "accounts/views.py": view,
+        "accounts/tests/test_custom_fields.py": (
+            "from common.custom_fields import validate_payload\ndef test_direct(): validate_payload({})\n"
+        ),
+        "unrelated/views.py": "from common.custom_fields import other_function\ndef report(): other_function()\n",
+        "test_only/tests/test_direct.py": (
+            "from common.custom_fields import validate_payload\ndef test_direct(): validate_payload({})\n"
+        ),
+        "plain/views.py": view,
+        "plain/tests/test_custom_fields.py": api_test,
+    }
+    for app in ("leads", "cases", "accounts", "unrelated", "test_only"):
+        files[f"{app}/apps.py"] = "from django.apps import AppConfig\nclass Config(AppConfig): pass\n"
+        files.setdefault(f"{app}/tests/test_custom_fields.py", api_test)
+    root = project_factory(files)
+
+    def scan(*args):
+        result = invoke_cli(cli_runner, list(args), cwd=root)
+        assert result.exit_code == 0, result.output
+        return result.stdout
+
+    target = "validate_payload"
+    data = json.loads(scan("--json", "affected-tests", target))
+    selected = {"accounts/tests/test_custom_fields.py", "test_only/tests/test_direct.py"}
+    assert set(data["test_files"]) == {t["file"] for t in data["tests"]} == selected
+    expected = ["cases/tests/test_custom_fields.py", "leads/tests/test_custom_fields.py"]
+    reviews = data.get("review_suggestions", [])
+    assert [r["file"] for r in reviews] == expected
+    assert [r["caller_file"] for r in reviews] == ["cases/views.py", "leads/views/edit.py"]
+    assert all(r["caller_line"] == 5 and r["target_symbol"] == target for r in reviews)
+    assert all(r["target_file"] == "common/custom_fields.py" for r in reviews)
+    assert [(s["caller_file"], s["caller_line"]) for s in reviews[1]["additional_call_sites"]] == [
+        ("leads/views/edit.py", 7),
+        ("leads/views/other.py", 5),
+        ("leads/csv_import.py", 5),
+    ]
+    assert reviews[1]["call_sites_omitted"] == 1
+    assert reviews[1]["additional_call_sites"][0]["caller_symbol"] == "patch"
+    assert "additional_call_sites" not in reviews[0]
+    assert data["summary"]["test_files"] == len(selected)
+    assert data["summary"]["review_suggestions"] == len(expected)
+    assert "review" in data["summary"]["verdict"].lower()
+    text = scan("affected-tests", target)
+    assert "Review only" in text
+    assert "leads/views/edit.py:7" in text and "1 more call site" in text
+    commands = scan("affected-tests", target, "--command")
+    sarif = scan("--sarif", "affected-tests", target)
+    for path in expected:
+        assert path in text
+        assert path not in commands and path not in sarif
+        assert path not in data["pytest_command"] and path not in json.dumps(data["test_commands"])
+    assert not json.loads(scan("--json", "affected-tests", "load_customer")).get("review_suggestions")
+
+
+def test_django_feature_review_requires_django_and_bounds_review_only_results(project_factory, cli_runner):
+    files = {"shared/order_rules.py": "def calculate_fee(): return 42\n"}
+    for app in ("plain", *(f"customer{i}" for i in range(9))):
+        source = "local" if app == "plain" else "django"
+        files[f"{app}/apps.py"] = f"from {source}.apps import AppConfig\nclass Config(AppConfig): pass\n"
+        files[f"{app}/views.py"] = "from shared.order_rules import calculate_fee\ndef order(): return calculate_fee()\n"
+        files[f"{app}/tests/test_order_rules.py"] = "def test_order(client): client.get('/order/')\n"
+    root = project_factory(files)
+
+    def scan(*args):
+        result = invoke_cli(cli_runner, list(args), cwd=root)
+        assert result.exit_code == 0, result.output
+        return result.stdout
+
+    target = "shared/order_rules.py"
+    data = json.loads(scan("--json", "affected-tests", target))
+    assert data["tests"] == data["test_files"] == data["test_commands"] == []
+    assert data["summary"]["review_suggestions"] == 9
+    assert data["summary"]["review_suggestions_omitted"] == 1
+    assert [r["file"] for r in data["review_suggestions"]] == [
+        f"customer{i}/tests/test_order_rules.py" for i in range(8)
+    ]
+    assert "Showing 8 of 9" in scan("affected-tests", target)
+    assert "test_order_rules.py" not in scan("affected-tests", target, "--command")
+    assert not json.loads(scan("--json", "affected-tests", "calculate_fe")).get("review_suggestions")

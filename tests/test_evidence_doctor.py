@@ -28,9 +28,13 @@ Test inventory:
 
 from __future__ import annotations
 
+import hashlib
+import itertools
 import json as _json
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
+import pytest
 from click.testing import CliRunner
 
 # ---------------------------------------------------------------------------
@@ -52,6 +56,271 @@ def _write_packet(path: Path, payload: dict) -> Path:
     """Serialise a packet to disk and return the path."""
     path.write_text(_json.dumps(payload), encoding="utf-8")
     return path
+
+
+@pytest.fixture
+def release_check(tmp_path, monkeypatch):
+    """The reviewer's required set is independent of every supplied report."""
+    monkeypatch.chdir(tmp_path)
+    paths = {
+        key: tmp_path / ("private-" + key)
+        for key in ("scope", "artifact", "configuration", "test_source_0", "test_source_1")
+    }
+    paths["test_source_0"].write_bytes(b"synthetic assertion")
+    paths["test_source_1"].write_bytes(b"synthetic fixture")
+    paths["artifact"].write_bytes(b"synthetic release A")
+    paths["configuration"].write_bytes(b"mode=private-test\n")
+    scope = {
+        "schema": "roam-recheck-v1",
+        "review_id": "private-review",
+        "required": [{"classname": "private-module", "name": name} for name in ("left", "right")],
+    }
+    _write_packet(paths["scope"], scope)
+    args = [
+        "--recheck",
+        str(paths["scope"]),
+        "--artifact",
+        str(paths["artifact"]),
+        "--configuration",
+        str(paths["configuration"]),
+        "--test-source",
+        str(paths["test_source_0"]),
+        "--test-source",
+        str(paths["test_source_1"]),
+    ]
+    stamps = {k: hashlib.sha256(p.read_bytes()).hexdigest() for k, p in paths.items()}
+
+    def report(position, name, outcome="pass"):
+        path = tmp_path / f"private-result-{position}.xml"
+        suite = ET.Element(
+            "testsuite",
+            tests="1",
+            failures=str(int(outcome == "failure")),
+            errors=str(int(outcome == "error")),
+            skipped=str(int(outcome == "skipped")),
+        )
+        props = ET.SubElement(suite, "properties")
+        for key, digest in stamps.items():
+            if outcome == "unbound" and key == "artifact":
+                continue
+            ET.SubElement(props, "property", name=f"roam.{key}_sha256", value="0" * 64 if outcome == key else digest)
+        case = ET.SubElement(suite, "testcase", classname="private-module", name=name)
+        if outcome in {"failure", "error", "skipped"}:
+            ET.SubElement(case, outcome, message="private-explanation")
+        ET.ElementTree(suite).write(path, encoding="utf-8")
+        return path
+
+    def check(*reports, flags=()):
+        code, text = _invoke(*args, *(v for p in reports for v in ("--junit", str(p))), *flags, json_mode=True)
+        assert text.strip().startswith("{"), text
+        assert "private" not in text and all(s not in text for s in stamps.values())
+        data = _json.loads(text)
+        assert set(data) == {"command", "schema", "schema_version", "summary", "counts", "_meta"}
+        assert data["command"] == "evidence-doctor" and data["summary"]["mode"] == "remediation_recheck"
+        assert data["_meta"] == {"cacheable": False, "cache_ttl_s": 0}
+        return code, data
+
+    return report, check, paths, args
+
+
+def test_recheck_current_scope_and_real_byte_changes(release_check, monkeypatch):
+    report, check, paths, args = release_check
+    monkeypatch.setenv("ROAM_RUN_ID", "local-test")
+    left, right = report(1, "left"), report(2, "right")
+    code, green = check(left, right)
+    assert code == 0 and green["summary"]["status"] == "matched"
+    assert green["summary"]["passed"] == green["summary"]["required"] == 2
+    assert green["summary"]["partial_success"] is False
+    assert check(right, left, flags=("--compact",)) == (0, green)
+    assert check(left, right, flags=("--agent",)) == (0, green)
+    assert check(left, right, flags=("--budget", "1")) == (0, green)
+    for key, path in paths.items():
+        old = path.read_bytes()
+        path.write_bytes(old + b" ")
+        code, data = check(left, right)
+        assert code != 0 and data["summary"]["status"] == "incomplete"
+        component = "test_source" if key.startswith("test_source_") else key
+        assert data["counts"][component + "_mismatch"] == 2
+        assert component.replace("_", " ") in data["summary"]["verdict"]
+        assert data["summary"]["unresolved"] == 2
+        path.write_bytes(old)
+    assert check(left, right) == (0, green)
+    assert not list(Path(".roam/responses").glob("*.json"))
+    assert not Path(".roam/index.db").exists()
+    code, text = _invoke(*args, "--junit", str(left))
+    assert code and text.startswith("VERDICT:") and "1/2" in text and "private" not in text
+
+
+def test_recheck_requires_test_source_binding(release_check):
+    report, check, _, _ = release_check
+    left, right = report(1, "left"), report(2, "right")
+    for path in (left, right):
+        tree = ET.parse(path)
+        properties = tree.getroot().find("properties")
+        for field in list(properties):
+            if field.get("name", "").startswith("roam.test_source"):
+                properties.remove(field)
+        tree.write(path, encoding="utf-8")
+    code, data = check(left, right)
+    assert code != 0 and data["summary"]["unresolved"] == 2
+    assert data["counts"]["unbound_suites"] == 2
+
+
+def test_recheck_requires_ordered_sources_and_an_independent_scope(release_check):
+    report, check, _, args = release_check
+    left, right = report(1, "left"), report(2, "right")
+    args[-1], args[-3] = args[-3], args[-1]
+    code, data = check(left, right)
+    assert code and data["counts"]["test_source_mismatch"] == 2
+    args[-1], args[-3] = args[-3], args[-1]
+    del args[-2:]
+    code, data = check(left, right)
+    assert code and data["counts"]["unbound_suites"] == 2
+    del args[-2:]
+    assert check(left, right)[0] == 2
+
+
+def test_recheck_real_junit_changes_when_same_named_test_changes(tmp_path, monkeypatch):
+    import os
+    import subprocess
+    import sys
+
+    monkeypatch.chdir(tmp_path)
+    Path("artifact").write_bytes(b"sample")
+    Path("configuration").write_bytes(b"local")
+    _write_packet(
+        Path("scope.json"),
+        {
+            "schema": "roam-recheck-v1",
+            "review_id": "synthetic",
+            "required": [{"classname": "test_policy", "name": "test_record"}],
+        },
+    )
+    test = Path("test_policy.py")
+    source = """import hashlib
+from pathlib import Path
+
+def test_record(record_testsuite_property):
+    for key, path in [('scope','scope.json'), ('test_source_0',__file__),
+                      ('artifact','artifact'),('configuration','configuration')]:
+        record_testsuite_property('roam.'+key+'_sha256', hashlib.sha256(Path(path).read_bytes()).hexdigest())
+    assert Path('artifact').read_bytes() == b'sample'
+"""
+    args = [
+        "--recheck",
+        "scope.json",
+        "--test-source",
+        str(test),
+        "--configuration",
+        "configuration",
+        "--artifact",
+        "artifact",
+        "--junit",
+        "result.xml",
+    ]
+
+    def run():
+        return subprocess.run(
+            [sys.executable, "-B", "-m", "pytest", "-q", "-p", "no:cacheprovider", "--junitxml=result.xml", str(test)],
+            env={**os.environ, "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1", "PYTEST_ADDOPTS": ""},
+            capture_output=True,
+            timeout=45,
+        ).returncode
+
+    test.write_text(source, encoding="utf-8")
+    assert run() == 0
+    assert _invoke(*args, json_mode=True)[0] == 0
+    test.write_text(source.replace("b'sample'", "b'different'"), encoding="utf-8")
+    code, text = _invoke(*args, json_mode=True)
+    assert code == 1 and _json.loads(text)["counts"]["test_source_mismatch"] == 1
+    assert run() == 1
+    code, text = _invoke(*args, json_mode=True)
+    assert code == 1 and _json.loads(text)["summary"]["failed"] == 1
+
+
+def test_recheck_two_check_oracle(release_check):
+    report, check, _, _ = release_check
+    kinds = ("pass", "failure", "absent", "artifact", "configuration", "scope", "test_source_0", "skipped", "unbound")
+    for pair in itertools.product(kinds, repeat=2):
+        files = [report(i, name, outcome) for i, (name, outcome) in enumerate(zip(("left", "right"), pair))]
+        for path, outcome in zip(files, pair):
+            if outcome == "absent":
+                path.unlink()
+        code, data = check(*files)
+        s = data["summary"]
+        missing = sum(k not in {"pass", "failure"} for k in pair)
+        assert (s["passed"], s["failed"], s["unresolved"]) == (pair.count("pass"), pair.count("failure"), missing), pair
+        assert s["partial_success"] is bool(missing)
+        assert s["status"] == ("failed" if "failure" in pair else "incomplete" if missing else "matched")
+        assert (code == 0) == (pair == ("pass", "pass"))
+
+
+def test_recheck_preserves_failure_and_disallows_double_counting(release_check):
+    report, check, _, _ = release_check
+    a, b = report(1, "left"), report(2, "right")
+    code, data = check(a, a)
+    assert code and data["summary"]["unresolved"] == 2 and data["counts"]["duplicates"] == 1
+    code, data = check(a, b, report(3, "left", "failure"))
+    assert code and data["summary"]["failed"] == 1 and data["summary"]["partial_success"]
+    assert data["summary"]["passed"] == 1 and data["counts"]["duplicates"] == 1
+    code, data = check(a, report(3, "right", "error"))
+    assert code and data["summary"]["unresolved"] == 1 and data["counts"]["errors"] == 1
+    code, data = check(a, b, report(3, "other"))
+    assert code and data["counts"]["unexpected"] == 1
+    code, data = check(a, report(3, "right", "failure"), a.with_name("absent.xml"))
+    assert code and data["summary"]["failed"] == 1 and data["summary"]["partial_success"]
+
+
+@pytest.mark.parametrize(
+    "problem", ["bad_count", "duplicate_property", "missing_class", "malformed", "unknown_outcome", "empty"]
+)
+def test_recheck_requires_complete_bound_report(release_check, problem):
+    report, check, _, _ = release_check
+    a, b = report(1, "left"), report(2, "right")
+    tree = ET.parse(b)
+    suite = tree.getroot()
+    if problem == "bad_count":
+        suite.set("tests", "3")
+    if problem == "duplicate_property":
+        suite[0].append(suite[0][0])
+    if problem == "missing_class":
+        del suite[1].attrib["classname"]
+    if problem == "unknown_outcome":
+        ET.SubElement(suite[1], "unknown")
+    if problem == "empty":
+        suite.remove(suite[1])
+        suite.set("tests", "0")
+    tree.write(b, encoding="utf-8")
+    if problem == "malformed":
+        b.write_text("invalid", encoding="utf-8")
+    code, data = check(a, b)
+    assert code and data["summary"]["partial_success"]
+    assert data["summary"]["passed"] == 1 and data["summary"]["unresolved"] == 1
+
+
+def test_recheck_refuses_invalid_inputs_and_mixed_modes(release_check):
+    report, check, paths, args = release_check
+    left = report(1, "left")
+    for flags in [("--stdin",), ("packet.json",)]:
+        code, data = check(left, flags=flags)
+        assert code == 2 and data["summary"]["status"] == "invalid_input"
+    code, text = _invoke(*args, "--junit", str(left), "--select", ".summary")
+    assert code and "private" not in text
+    for key in ("artifact", "configuration"):
+        original = paths[key].read_bytes()
+        paths[key].write_bytes(b"")
+        assert check(left)[0] != 0
+        paths[key].write_bytes(original)
+    scope = _json.loads(paths["scope"].read_bytes())
+    for raw in (
+        '{"review_id":"a",' + _json.dumps(scope)[1:],
+        _json.dumps(dict(scope, required=[])),
+        _json.dumps(dict(scope, required=scope["required"] * 2)),
+        "{}",
+    ):
+        paths["scope"].write_text(raw, encoding="utf-8")
+        code, data = check(left)
+        assert code == 2 and data["summary"]["partial_success"]
 
 
 def _hash_packet(payload: dict) -> str:

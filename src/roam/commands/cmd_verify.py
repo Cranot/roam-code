@@ -32,6 +32,7 @@ from roam.capability import roam_capability
 from roam.command_advice import validate_command_advice
 from roam.commands.changed_files import (
     GIT_ERROR,
+    _unquote_path,
     is_test_file,
     resolve_changed_to_db,
     run_git_comparison,
@@ -240,19 +241,24 @@ def _git_diff_zero_context(files: list[str], root: Path) -> str:
     import subprocess
 
     try:
-        return subprocess.run(
+        result = subprocess.run(
             ["git", "--literal-pathspecs", "-C", str(root), "diff", "HEAD", "-U0", "--", *files],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=8,
-        ).stdout
+        )
+        return result.stdout if result.returncode == 0 else ""
     except (OSError, subprocess.SubprocessError):
         return ""
 
 
 def _diff_new_file_path(line: str) -> str | None:
-    if line.startswith("+++ b/"):
-        return line[6:].strip()
+    if line.startswith("+++ "):
+        path = _unquote_path(line[4:].rstrip("\t"))
+        if path.startswith("b/"):
+            return path[2:]
     return None
 
 
@@ -265,16 +271,26 @@ def _line_numbers_from_hunk(line: str) -> set[int]:
     return set(range(start, start + max(count, 1)))
 
 
-def _collect_changed_line_ranges(diff_text: str) -> dict[str, set[int]]:
+def _collect_changed_line_ranges(diff_text: str, *, additions_only=False) -> dict[str, set[int]]:
     ranges: dict[str, set] = {}
     cur = None
+    in_hunk = False
     for line in diff_text.splitlines():
-        new_file = _diff_new_file_path(line)
-        if new_file:
-            cur = new_file
-            ranges.setdefault(cur, set())
+        if line.startswith("diff --git "):
+            cur = None
+            in_hunk = False
+            continue
+        if not in_hunk and line.startswith("+++ "):
+            cur = _diff_new_file_path(line)
+            if cur:
+                ranges.setdefault(cur, set())
             continue
         if cur is not None and line.startswith("@@"):
+            in_hunk = True
+            # A pure deletion has no new-side lines. Its anchor can belong to
+            # an unrelated function and must not promote that function's tests.
+            if additions_only and (match := _DIFF_HUNK_RE.match(line)) and match.group(2) == "0":
+                continue
             ranges[cur].update(_line_numbers_from_hunk(line))
     return {f: s for f, s in ranges.items() if s}
 
@@ -3695,13 +3711,13 @@ def _existing_ranked_paths(ranked: list[tuple[int, int, str]], root: Path) -> li
     seen: set[str] = set()
     ordered: list[str] = []
     for _priority, _hops, path in sorted(ranked):
-        if path not in seen and (root / path).exists():
+        if path not in seen and (root / path).is_file():
             seen.add(path)
             ordered.append(path)
     return ordered
 
 
-def _gather_and_rank_tests(conn, sym_ids, src_paths, changed_paths, root):
+def _gather_and_rank_tests(conn, sym_ids, src_paths, changed_paths, root, *, evidence=None):
     """Rank impacted test files by relevance and return ``(ordered, unavailable)``.
 
     ``ordered`` is the de-duped, existence-checked list of impacted test
@@ -3714,12 +3730,80 @@ def _gather_and_rank_tests(conn, sym_ids, src_paths, changed_paths, root):
         return [], _tests_unavailable("affected-tests helper unavailable")
 
     try:
-        ranked = _rank_affected_test_entries(gather_affected_tests(conn, sym_ids, src_paths))
+        from roam.commands.cmd_affected_tests import _include_file_inputs
+
+        entries = gather_affected_tests(conn, sym_ids, src_paths, root=root)
+        unreadable = _include_file_inputs(conn, root, src_paths, entries)
+        ranked = _rank_affected_test_entries(entries)
     except Exception as exc:  # noqa: BLE001 — never let test-discovery break the gate
         return [], _tests_unavailable(f"affected-tests discovery failed: {exc!r}")
 
-    ranked.extend(_rank_changed_test_paths(changed_paths))
-    return _existing_ranked_paths(ranked, root), None
+    changed = _rank_changed_test_paths(changed_paths)
+    ranked.extend(changed)
+    ordered = _existing_ranked_paths(ranked, root)
+    if evidence is not None:
+        # Discovery already orders each file's strongest relation first.
+        reasons = {path: {"kind": "CHANGED_TEST"} for _, _, path in changed}
+        for entry in entries:
+            path = entry["file"].replace("\\", "/")
+            reasons.setdefault(path, {key: entry[key] for key in ("kind", "via") if entry.get(key)})
+        evidence["reasons"] = reasons
+        evidence["uninspected"] = sorted(set(unreadable) | (set(reasons) - set(ordered)))
+    return ordered, None
+
+
+def _prioritize_edited_definitions(conn, sym_ids, src_paths, root, python_tests, reasons, changed_lines):
+    """Break a capped selection's ties using direct edges to edited definitions.
+
+    Never narrow the set being verified. A changed test keeps first priority.
+    """
+    if len(python_tests) <= _MAX_TEST_FILES or not src_paths or not sym_ids:
+        return
+    if changed_lines:
+        ranges = _parse_changed_lines(changed_lines)
+    else:
+        diff = _git_diff_zero_context(_normalize_diff_file_list(src_paths), root)
+        ranges = _collect_changed_line_ranges(diff, additions_only=True)
+    if not ranges:
+        return
+
+    from bisect import bisect_left
+
+    lines = {path: sorted(numbers) for path, numbers in ranges.items() if path in src_paths}
+    definitions = {}
+    for row in batched_in(
+        conn,
+        "SELECT s.id, f.path, COALESCE(s.qualified_name, s.name) AS name, s.line_start, s.line_end "
+        "FROM symbols s JOIN files f ON f.id = s.file_id "
+        "WHERE s.id IN ({ph}) AND s.kind IN ('function', 'method')",
+        sym_ids,
+    ):
+        changed = lines.get(row["path"])
+        if not changed or not row["line_start"]:
+            continue
+        pos = bisect_left(changed, row["line_start"])
+        if pos < len(changed) and changed[pos] <= (row["line_end"] or row["line_start"]):
+            definitions[row["id"]] = f"{row['path']}:{row['name']}"
+    if not definitions:
+        return
+    for row in batched_in(
+        conn,
+        "SELECT DISTINCT f.path, e.target_id FROM edges e JOIN symbols s ON s.id = e.source_id "
+        "JOIN files f ON f.id = s.file_id WHERE e.target_id IN ({ph}) AND e.kind IN ('call', 'reference')",
+        sorted(definitions),
+    ):
+        reason = reasons.get(row["path"])
+        if reason and reason["kind"] == "DIRECT":
+            via = definitions[row["target_id"]]
+            reason["via"] = min(via, reason.get("via") or via)
+
+    def priority(path):
+        reason = reasons[path]
+        if reason["kind"] == "CHANGED_TEST":
+            return 0
+        return 1 if reason["kind"] == "DIRECT" and reason.get("via") else 2
+
+    python_tests.sort(key=priority)
 
 
 def _run_impacted_pytest(ordered: list[str], root: Path, timeout: int) -> dict:
@@ -3862,53 +3946,74 @@ def _run_impacted_pytest(ordered: list[str], root: Path, timeout: int) -> dict:
 
 
 def _check_tests(
-    conn, file_ids: list[int], changed_paths: list[str], root: Path, timeout: int = _TESTS_TIMEOUT_S
+    conn,
+    file_ids: list[int],
+    changed_paths: list[str],
+    root: Path,
+    timeout: int = _TESTS_TIMEOUT_S,
+    *,
+    changed_lines=None,
+    require_tests=False,
 ) -> dict:
-    """Run the tests that COVER the changed symbols/files and report failures.
+    """Run a bounded set of candidates, retaining selection and execution separately."""
+    from roam.output.test_commands import pytest_file_eligible
 
-    Thin orchestrator: rank the impacted test files (`_gather_and_rank_tests`),
-    then run the capped set (`_run_impacted_pytest`). On a large diff the impacted
-    set explodes (roam's own tree → 828 files); ranking + a 25-file cap keeps the
-    most-relevant tests (changed test > DIRECT caller > colocated) under a timeout.
-    """
     sym_rows = batched_in(conn, "SELECT id FROM symbols WHERE file_id IN ({ph})", file_ids) if file_ids else []
     sym_ids = {r["id"] for r in sym_rows}
     src_paths = [p for p in changed_paths if not is_test_file(p)]
 
-    ordered, unavailable = _gather_and_rank_tests(conn, sym_ids, src_paths, changed_paths, root)
+    evidence = {}
+    ordered, unavailable = _gather_and_rank_tests(conn, sym_ids, src_paths, changed_paths, root, evidence=evidence)
     if unavailable is not None:
         return unavailable
-    if not ordered:
-        if os.environ.get("ROAM_COMPILE_VERIFY") == "1":
-            return _verify_check_incomplete(
-                "tests",
-                "no impacted tests were discovered for a proof-mode source edit",
-            )
-        return {
-            "score": 100,
-            "violations": [],
-            "no_impacted_tests": True,
-            "execution_state": "complete",
-        }
-    from roam.output.test_commands import pytest_file_eligible
-
-    python_tests = []
-    unsupported = []
+    uninspected = evidence["uninspected"]
+    reasons = evidence["reasons"]
+    python_tests, unsupported = [], []
     for path in ordered:
         if path.endswith(".py") and pytest_file_eligible(root, path):
             python_tests.append(path)
         else:
             unsupported.append(path)
+    _prioritize_edited_definitions(conn, sym_ids, src_paths, root, python_tests, reasons, changed_lines)
+    if not ordered:
+        if require_tests or os.environ.get("ROAM_COMPILE_VERIFY") == "1":
+            result = _tests_unavailable("no impacted tests were discovered for the requested files")
+        else:
+            result = {"score": 100, "violations": [], "execution_state": "complete"}
+        result.update(no_impacted_tests=not uninspected, tests_targeted=0, tests_total_impacted=0)
+    else:
+        result = _run_selected_tests(python_tests, unsupported, root, timeout)
+
+    count = result.get("tests_targeted", 0)
+    result["test_selection"] = {
+        "targeted": [{"file": p, **reasons[p]} for p in python_tests[:count]],
+        "deferred_count": len(python_tests) - count,
+        "deferred_sample": python_tests[count : count + 25],
+        "uninspected_count": len(uninspected),
+        "uninspected": uninspected[:25],
+    }
+    if uninspected:
+        result.update(score=0, partial_success=True)
+        if result["execution_state"] == "complete":
+            result["execution_state"] = "incomplete"
+        result["violations"].extend(
+            _tests_unavailable(f"{len(uninspected)} test files could not be inspected")["violations"]
+        )
+    return result
+
+
+def _run_selected_tests(python_tests, unsupported, root, timeout):
     if not unsupported:
         return _run_impacted_pytest(python_tests, root, timeout)
 
-    reason = f"{len(unsupported)} of {len(ordered)} impacted test files have no confirmed pytest run"
+    total = len(python_tests) + len(unsupported)
+    reason = f"{len(unsupported)} of {total} impacted test files have no confirmed pytest run"
     result = (
         _run_impacted_pytest(python_tests, root, timeout) if python_tests else _verify_check_incomplete("tests", reason)
     )
     if not python_tests or result["execution_state"] == "complete":
         result["execution_state"] = "incomplete"
-    result.update(score=0, partial_success=True, tests_total_impacted=len(ordered), unsupported_test_files=unsupported)
+    result.update(score=0, partial_success=True, tests_total_impacted=total, unsupported_test_files=unsupported)
     result.setdefault("tests_targeted", 0)
     result["violations"].append(
         {
@@ -5976,10 +6081,21 @@ def _verify_check_input_scopes(conn, file_ids: list[int], target_paths: list[str
     return scopes
 
 
-def _run_verify_categories(conn, selected: list[str], file_ids: list[int], target_paths: list[str], root: Path) -> dict:
+def _run_verify_categories(
+    conn,
+    selected: list[str],
+    file_ids: list[int],
+    target_paths: list[str],
+    root: Path,
+    *,
+    changed_lines=None,
+    require_tests=False,
+) -> dict:
     scopes = _verify_check_input_scopes(conn, file_ids, target_paths, root)
     applicable = [name for name in selected if name not in scopes or scopes[name]]
-    categories = _run_applicable_verify_categories(conn, applicable, file_ids, target_paths, root)
+    categories = _run_applicable_verify_categories(
+        conn, applicable, file_ids, target_paths, root, changed_lines=changed_lines, require_tests=require_tests
+    )
     for name in selected:
         targets = scopes.get(name)
         categories[name]["applicability"] = {
@@ -5993,7 +6109,14 @@ def _run_verify_categories(conn, selected: list[str], file_ids: list[int], targe
 
 
 def _run_applicable_verify_categories(
-    conn, selected: list[str], file_ids: list[int], target_paths: list[str], root: Path
+    conn,
+    selected: list[str],
+    file_ids: list[int],
+    target_paths: list[str],
+    root: Path,
+    *,
+    changed_lines=None,
+    require_tests=False,
 ) -> dict:
     return {
         "naming": _maybe_run_verify_check(selected, "naming", lambda: _check_naming(conn, file_ids)),
@@ -6005,7 +6128,13 @@ def _run_applicable_verify_categories(
         "syntax": _maybe_run_verify_check(selected, "syntax", lambda: _check_syntax(conn, file_ids, root)),
         "complexity": _maybe_run_verify_check(selected, "complexity", lambda: _check_complexity(conn, file_ids)),
         "cycles": _maybe_run_verify_check(selected, "cycles", lambda: _check_cycles(conn, file_ids, target_paths)),
-        "tests": _maybe_run_verify_check(selected, "tests", lambda: _check_tests(conn, file_ids, target_paths, root)),
+        "tests": _maybe_run_verify_check(
+            selected,
+            "tests",
+            lambda: _check_tests(
+                conn, file_ids, target_paths, root, changed_lines=changed_lines, require_tests=require_tests
+            ),
+        ),
         "import_side_effects": _maybe_run_verify_check(
             selected, "import_side_effects", lambda: _check_import_side_effects(conn, file_ids, root)
         ),
@@ -6588,6 +6717,7 @@ def _category_summary(categories: dict) -> dict:
             "capped",
             "test_environment",
             "test_execution",
+            "test_selection",
             "unsupported_test_files",
             "unverifiable_files",
         ):
@@ -6949,6 +7079,7 @@ def _build_verify_run(
     index_refresh: dict | None = None,
     target_resolution: dict | None = None,
     automatic_typescript_guard: bool = False,
+    require_tests: bool = False,
 ) -> dict | None:
     index_refresh = index_refresh or {
         "state": "current",
@@ -6971,7 +7102,9 @@ def _build_verify_run(
                 for category in selected
             }
         else:
-            categories = _run_verify_categories(conn, selected, file_ids, target_paths, root)
+            categories = _run_verify_categories(
+                conn, selected, file_ids, target_paths, root, changed_lines=changed_lines, require_tests=require_tests
+            )
             _apply_verify_deep(categories, deep, conn, file_ids)
         explicit_breaking = _VERIFY_BREAKING_CATEGORY in selected and not automatic_typescript_guard
         ts_coverage = _typescript_call_coverage(
@@ -7251,6 +7384,7 @@ def _resolve_verify_request(
         "target_paths": target_paths,
         "target_resolution": target_resolution,
         "selected": selected,
+        "require_tests": bool(checks_opt and "tests" in selected),
         "automatic_typescript_guard": bool(
             not checks_opt
             and _verify_env_flag("ROAM_VERIFY_BREAKING", True)
@@ -7320,6 +7454,7 @@ def _emit_verify_run_result(
         index_refresh,
         request["target_resolution"],
         request["automatic_typescript_guard"],
+        require_tests=request["require_tests"],
     )
     if run is None:
         return
@@ -7453,7 +7588,8 @@ def _dispatch_verify_command(
     help=(
         "Comma-list to run: naming,imports,error_handling,duplicates,syntax,"
         "restore_loss,fabricated_success,unreachable_except,unchecked_result,return_in_finally,self_comparison,redundant_boolean_return,unreachable_after_return,none_eq_comparison,command_examples,claims,tenant_scope. "
-        "Configure tenant_guards in .roam/verify.yaml. Default: all (or config)."
+        "Use --checks tests to run up to 25 impacted pytest files. No candidates leaves an explicit test request "
+        "incomplete. Configure tenant_guards in .roam/verify.yaml. Defaults use the standard checks or project config."
     ),
 )
 @click.option(
@@ -7681,8 +7817,23 @@ def _print_category(label: str, result: dict, fix_suggestions: bool, *, root: Pa
         violations = _complexity_display_violations(violations, root)
 
     click.echo(f"{label} ({score}/100):")
+    if label == "TESTS" and (selection := result.get("test_selection")):
+        click.echo(
+            f"  Pytest selected {len(selection['targeted'])} files, "
+            f"{selection['deferred_count']} deferred, {selection['uninspected_count']} uninspected"
+        )
+        if verbose:
+            for entry in selection["targeted"]:
+                via = f" via {entry['via']}" if entry.get("via") else ""
+                click.echo(f"    {entry['file']} ({entry['kind']}{via})")
+            for path in selection["deferred_sample"]:
+                click.echo(f"    {path} (deferred)")
+            for path in selection["uninspected"]:
+                click.echo(f"    {path} (uninspected)")
     if result.get("baseline_state") == "no_commits":
         click.echo(f"  {_NO_BREAKING_BASELINE}")
+    elif result.get("no_impacted_tests") and not violations:
+        click.echo("  No impacted tests found. No tests ran.")
     elif not violations:
         click.echo("  OK -- all checks passed")
     else:

@@ -19,6 +19,7 @@ the shape; this test pins the cmd_impact wiring.
 
 from __future__ import annotations
 
+import subprocess
 import sys
 from pathlib import Path
 
@@ -77,6 +78,141 @@ def resolution_project(tmp_path):
 # ---------------------------------------------------------------------------
 # Tier 1 — exact symbol match.
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("catalog", "partial"),
+    [(b"\xde\x12\x04\x95" + bytes(24), False), (b"\x95\x04\x12\xde" + bytes(24), False), (b"\xff", True)],
+)
+def test_impact_keeps_indirect_refs_around_unreadable_files(cli_runner, tmp_path, catalog, partial):
+    (tmp_path / ".gitignore").write_text(".roam/\n")
+    (tmp_path / "core.py").write_text("def payment_event(): pass\ndef run(): payment_event()\n")
+    (tmp_path / "registry.py").write_text("EVENT = 'payment_event'\n")
+    (tmp_path / "django.mo").write_bytes(catalog)
+    git_init(tmp_path)
+    output, status = index_in_process(tmp_path)
+    assert status == 0, output
+    result = invoke_cli(cli_runner, ["--json", "impact", "payment_event"], cwd=tmp_path)
+    assert result.exit_code == 0, result.output
+    data = parse_json_output(result)
+    assert data["direct_dependents"]["call"][0]["name"] == "run"
+    assert [(row["file"], row["line"]) for row in data["indirect_refs"]] == [("registry.py", 1)]
+    assert data["summary"]["partial_success"] is data["partial_success"] is partial
+    if partial:
+        assert any("django.mo" in message for message in data["warnings_out"])
+
+
+def test_impact_partial_flags_agree_without_a_git_commit(cli_runner, tmp_path):
+    """A usable direct edge can coexist with unknown index freshness."""
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    (tmp_path / "lib.py").write_text("def actual(): pass\ndef use(): actual()\n", encoding="utf-8")
+    subprocess.run(["git", "add", "lib.py"], cwd=tmp_path, check=True)
+    output, status = index_in_process(tmp_path)
+    assert status == 0, output
+    result = invoke_cli(cli_runner, ["--json", "impact", "actual"], cwd=tmp_path)
+    assert result.exit_code == 0, result.output
+    data = parse_json_output(result)
+    assert data["direct_dependents"]["call"][0]["name"] == "use"
+    assert data["_meta"]["index_state"] == "unknown"
+    assert data["summary"]["partial_success"] is True
+    assert data["partial_success"] is True
+
+
+@pytest.fixture(scope="module")
+def duplicate_types(tmp_path_factory):
+    root = tmp_path_factory.mktemp("impact_duplicates")
+    (root / ".gitignore").write_text(".roam/\n")
+    for path, code in {
+        "src/models.ts": "export interface Row { code: string }\nexport function render(row: Row) {}\n",
+        "other/src/models.ts": (
+            "export interface Row { active: boolean }\n"
+            "export function archive(row: Row) {}\n"
+            "export function suspend(row: Row) {}\n"
+        ),
+        "src/overloads.py": "class Left:\n    def run(self): pass\nclass Right:\n    def run(self): pass\n",
+    }.items():
+        file = root / path
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text(code, encoding="utf-8")
+    git_init(root)
+    output, status = index_in_process(root)
+    assert status == 0, output
+    return root
+
+
+@pytest.mark.parametrize("target", ["src/missing.ts:Row", "src/models.ts:Ro", "src/overloads.py:Row"])
+def test_impact_never_widens_file_or_symbol(cli_runner, duplicate_types, target):
+    result = invoke_cli(cli_runner, ["impact", target], cwd=duplicate_types, json_mode=True)
+    assert result.exit_code == 0, result.output
+    data = parse_json_output(result, "impact")
+    assert data["resolution"] == "unresolved"
+    assert data["summary"]["partial_success"] is data["partial_success"] is True
+    assert "risk_level low" not in data["summary"]["verdict"]
+    assert data["summary"]["risk_classification"] == "unknown"
+    assert "affected_symbols" not in data
+
+
+def test_impact_exact_definition_ignores_more_popular_suffix(cli_runner, duplicate_types):
+    for query in ("src/models.ts:Row", r"src\models.ts:Row"):
+        result = invoke_cli(cli_runner, ["impact", query], cwd=duplicate_types, json_mode=True)
+        assert result.exit_code == 0, result.output
+        data = parse_json_output(result, "impact")
+        assert [x["name"] for x in data["direct_dependents"]["type_ref"]] == ["render"]
+        assert data["summary"]["target_location"] == "src/models.ts:1"
+        assert data["partial_success"] is False
+
+
+@pytest.mark.parametrize(
+    ("target", "candidates"),
+    [
+        ("Row", {"src/models.ts:Row", "other/src/models.ts:Row"}),
+        ("src/overloads.py:run", {"src/overloads.py:Left.run", "src/overloads.py:Right.run"}),
+    ],
+)
+def test_impact_asks_for_one_definition_before_computing_risk(cli_runner, duplicate_types, target, candidates):
+    result = invoke_cli(cli_runner, ["impact", target], cwd=duplicate_types, json_mode=True)
+    assert result.exit_code == 0, result.output
+    data = parse_json_output(result, "impact")
+    assert data["resolution"] == "unresolved"
+    assert data["summary"]["state"] == "ambiguous"
+    assert data["summary"]["risk_classification"] == data["risk_classification"] == "unknown"
+    assert data["summary"]["partial_success"] is data["partial_success"] is True
+    assert data["summary"]["candidate_count"] == 2
+    assert {row["symbol"] for row in data["candidates"]} == candidates
+    assert "affected_symbols" not in data
+    assert "risk_level" not in data["summary"]["verdict"]
+    text = invoke_cli(cli_runner, ["impact", target], cwd=duplicate_types)
+    assert all(candidate in text.output for candidate in candidates)
+
+
+def test_impact_leaf_text_keeps_resolution_and_limits(cli_runner, duplicate_types):
+    result = invoke_cli(cli_runner, ["impact", "rende"], cwd=duplicate_types)
+    assert result.exit_code == 0, result.output
+    assert "safe to change" not in result.output
+    assert "fuzzy resolution" in result.output and "render" in result.output
+
+
+def test_impact_ambiguity_survives_sarif(cli_runner, duplicate_types):
+    import json
+
+    result = invoke_cli(cli_runner, ["--sarif", "impact", "Row"], cwd=duplicate_types)
+    assert result.exit_code == 0, result.output
+    run = json.loads(result.stdout)["runs"][0]
+    assert not run["results"]
+    notes = run["invocations"][0]["toolExecutionNotifications"]
+    assert any("ambiguous" in note["message"]["text"].lower() for note in notes)
+
+
+def test_impact_timeout_before_first_row_keeps_uncapped_total(cli_runner, resolution_project):
+    cmd = ["impact", "handle_payment_event", "--timeout", "0.000000001"]
+    result = invoke_cli(cli_runner, cmd, cwd=resolution_project, json_mode=True)
+    assert result.exit_code == 0, result.output
+    data = parse_json_output(result, "impact")
+    assert data["summary"]["state"] == "timeout"
+    assert data["partial_success"] is data["summary"]["partial_success"] is True
+    assert data["affected_symbols"] == 1
+    assert data["direct_dependents"] == {}
+    assert "timeout" in data["summary"]["verdict"].lower()
 
 
 def test_exact_match_sets_resolution_symbol(cli_runner, resolution_project, monkeypatch):

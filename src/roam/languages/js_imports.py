@@ -17,10 +17,30 @@ class JsImportSyntaxUnavailable(RuntimeError):
         self.records = list(records)
 
 
-def _script_regions(source, language):
+_SCRIPT_GRAMMARS = {b"js": "javascript", b"jsx": "javascript", b"ts": "typescript", b"tsx": "tsx"}
+_LEADING_SCRIPT = re.compile(rb'<script(?: setup)?(?: lang="(js|jsx|ts|tsx)")?>')
+
+
+def script_regions_with_offsets(source: bytes, language: str):
+    """Yield content, grammar, zero-based row and half-open byte span.
+
+    For external or unsupported scripts the span identifies the opening
+    tag. Only actual inline scripts have source bytes to copy into a mask.
+    """
     if language not in {"vue", "svelte"}:
-        yield source, {"jsx": "javascript"}.get(language, language), 0
+        yield source, {"jsx": "javascript"}.get(language, language), 0, 0, len(source)
         return
+    # A single simple script at byte zero cannot be inside a comment,
+    # template or attribute. Leave all other tags and block combinations
+    # to the structural parser, including quoted '>' in generic constraints.
+    leading = _LEADING_SCRIPT.match(source)
+    if leading:
+        start = leading.end()
+        folded = source.lower()
+        end = folded.find(b"</script", start)
+        if end >= 0 and folded.startswith(b"</script>", end) and folded.find(b"<script", start) == -1:
+            yield source[start:end], _SCRIPT_GRAMMARS[leading.group(1) or b"js"], 0, start, end
+            return
     # Only direct script elements execute as SFC modules. An apparent script
     # in an HTML comment, template attribute, or CSS string is not a module.
     document = get_parser("html").parse(source)
@@ -37,16 +57,50 @@ def _script_regions(source, language):
                 key, value = attr.named_children[:2]
                 attributes[key.text.lower()] = value.text.strip(b"'\"")
         lang = attributes.get(b"lang", b"js").lower()
-        grammar = {b"js": "javascript", b"jsx": "javascript", b"ts": "typescript", b"tsx": "tsx"}.get(lang)
+        grammar = _SCRIPT_GRAMMARS.get(lang)
         script_type = attributes.get(b"type", b"").lower()
         if script_type not in (b"", b"module", b"text/javascript", b"application/javascript"):
             continue
         if attributes.get(b"src"):
-            yield attributes[b"src"], "external", tag.start_point.row
+            yield attributes[b"src"], "external", tag.start_point.row, tag.start_byte, tag.end_byte
         elif body is not None and grammar is None:
-            yield lang, "unsupported", tag.start_point.row
+            yield lang, "unsupported", tag.start_point.row, tag.start_byte, tag.end_byte
         elif body is not None:
-            yield body.text, grammar, body.start_point.row
+            yield body.text, grammar, body.start_point.row, body.start_byte, body.end_byte
+
+
+def _script_regions(source, language):
+    for content, grammar, row, _, _ in script_regions_with_offsets(source, language):
+        yield content, grammar, row
+
+
+_BLANK_MARKUP = bytes(b if b in (10, 13) else 32 for b in range(256))
+
+
+def component_script_source(source: bytes, *, skipped: list[bytes] | None = None) -> tuple[bytes, str]:
+    """Mask markup byte-for-byte, retaining original CR/LF and script offsets.
+
+    The index and historical readers need one tree per component. Use the
+    richest declared grammar for mixed blocks. Module checks parse each
+    block separately and can also inspect external script paths. Only callers
+    that report skipped languages may request a partial component.
+    """
+    masked = bytearray(source.translate(_BLANK_MARKUP))
+    language = "javascript"
+    for body, grammar, _, start, end in script_regions_with_offsets(source, "vue"):
+        if grammar == "external":
+            continue
+        if grammar == "unsupported":
+            if skipped is not None:
+                skipped.append(body)
+                continue
+            raise ValueError(f"Unsupported component script language {body!r}")
+        if grammar == "tsx" or (grammar == "typescript" and language == "javascript"):
+            language = grammar
+        masked[start:end] = body
+    if skipped and not masked.strip():
+        raise ValueError(f"Unsupported component script language {skipped[0]!r}")
+    return bytes(masked), language
 
 
 def _declaration_specifier(node):

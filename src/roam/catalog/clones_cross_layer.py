@@ -58,6 +58,7 @@ from __future__ import annotations
 import sqlite3
 from collections import defaultdict
 
+from roam.catalog._shared import jaccard as _jaccard  # noqa: F401 - keep the existing helper importable
 from roam.catalog._shared import loc as _loc
 from roam.catalog._shared import make_smell_finding
 from roam.db.edge_kinds import CALL_EDGE_KINDS
@@ -276,16 +277,6 @@ def _load_callee_name_sets(
 # ---------------------------------------------------------------------------
 
 
-def _jaccard(a: set[str], b: set[str]) -> float:
-    """Jaccard similarity of two sets. 0.0 when both empty (degenerate case)."""
-    if not a and not b:
-        return 0.0
-    union = a | b
-    if not union:
-        return 0.0
-    return len(a & b) / len(union)
-
-
 def _layer_pair_key(layer_a: str, layer_b: str) -> tuple[str, str]:
     """Canonical-order tuple so (a,b) and (b,a) collapse to one bucket."""
     return (layer_a, layer_b) if layer_a <= layer_b else (layer_b, layer_a)
@@ -474,10 +465,10 @@ def _compare_caller_pair(
     shared = callees_a & callees_b
     if len(shared) < min_shared_callees:
         return None
-    union = callees_a | callees_b
-    if not union:
+    union_size = len(callees_a) + len(callees_b) - len(shared)
+    if not union_size:
         return None
-    jaccard = len(shared) / len(union)
+    jaccard = len(shared) / union_size
     if jaccard < jaccard_threshold:
         return None
     seen_pairs.add(pair_key)
@@ -491,7 +482,7 @@ def _compare_caller_pair(
         line_a=line_a,
         jaccard=jaccard,
         shared_callees=sorted(shared),
-        total_unique_callees=len(union),
+        total_unique_callees=union_size,
         threshold=jaccard_threshold,
     )
 

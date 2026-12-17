@@ -549,6 +549,43 @@ def _build_verdict(
 # ---------------------------------------------------------------------------
 
 
+def _release_recheck(ctx, packet_path, from_stdin, recheck, artifact, configuration, test_source, junit):
+    """An independent CLI mode. No ChangeEvidence score, index, auto-log or test execution."""
+    from roam.output.formatter import aggregate_envelope
+    from roam.testing.pytest_evidence import recheck_pytest_evidence
+
+    options = ctx.obj or {}
+    if options.get("select") or options.get("sarif"):
+        raise click.UsageError("Use --recheck without --select or --sarif to keep all evidence counts.")
+    try:
+        if packet_path is not None or from_stdin or not all((recheck, artifact, configuration, test_source, junit)):
+            raise ValueError("Supply the local review inputs separately")
+        summary, counts = recheck_pytest_evidence(
+            Path(recheck), Path(artifact), Path(configuration), tuple(map(Path, test_source)), tuple(map(Path, junit))
+        )
+        code = 0 if summary["status"] == "matched" else 1
+    except (OSError, ValueError, RecursionError):
+        summary = {
+            "status": "invalid_input",
+            "partial_success": True,
+            "verdict": "Check --recheck scope, --artifact, --configuration, --test-source and --junit locally. Supply no packet.",
+        }
+        counts = {}
+        code = 2
+    summary["mode"] = "remediation_recheck"
+    summary["evidence_level"] = "supplied_reports"
+    if options.get("json"):
+        click.echo(to_json(aggregate_envelope("evidence-doctor", summary, counts)))
+    else:
+        click.echo(f"VERDICT: {summary['verdict']}")
+        for key, value in counts.items():
+            if value:
+                click.echo(f"{key}: {value}")
+        click.echo("Supplied local evidence only. Verify runner origin, completion and deployment separately.")
+    if code:
+        ctx.exit(code)
+
+
 @roam_capability(
     name="evidence-doctor",
     category="review",
@@ -572,6 +609,22 @@ def _build_verdict(
     stale_sensitive=False,
 )
 @click.command("evidence-doctor")
+@click.option(
+    "--recheck",
+    metavar="SCOPE",
+    help="Compare required pytest checks with local release evidence. Aggregate output only.",
+)
+@click.option("--artifact", metavar="FILE", help="Local build bytes for --recheck.")
+@click.option("--configuration", metavar="FILE", help="Local configuration snapshot for --recheck.")
+@click.option(
+    "--test-source",
+    multiple=True,
+    metavar="FILE",
+    help="Test or fixture source for --recheck. Repeat in order up to sixteen times.",
+)
+@click.option(
+    "--junit", multiple=True, metavar="FILE", help="Saved pytest JUnit report for --recheck. Repeat up to eight times."
+)
 @click.argument(
     "packet_path",
     type=click.Path(exists=False, dir_okay=False, readable=True),
@@ -585,7 +638,9 @@ def _build_verdict(
     help="Read the evidence packet JSON from standard input.",
 )
 @click.pass_context
-def evidence_doctor(ctx, packet_path, from_stdin):
+def evidence_doctor(
+    ctx, packet_path, from_stdin, recheck=None, artifact=None, configuration=None, test_source=(), junit=()
+):
     """Diagnose a ``ChangeEvidence`` packet's health.
 
     Read-only: reports schema validity, closed-enum conformance,
@@ -598,7 +653,11 @@ def evidence_doctor(ctx, packet_path, from_stdin):
     is the common case; ``--stdin`` is for pipelines (e.g.
     ``roam pr-replay HEAD~1..HEAD --json | jq .evidence_packet | roam evidence doctor --stdin``).
 
-    Verdict ladder:
+    For a separate, local review of saved pytest results, use --recheck
+    with --artifact, --configuration, --test-source and --junit. This mode
+    only compares supplied evidence. It does not run tests or establish deployment.
+
+    Packet verdict ladder:
 
     * ``PASS`` — schema valid, content_hash matches, banner is STRONG.
     * ``WARN`` — schema valid, content_hash matches, but banner is
@@ -608,6 +667,8 @@ def evidence_doctor(ctx, packet_path, from_stdin):
       not a JSON object) OR ``content_hash`` recompute disagrees with
       the stamped value.
     """
+    if any(v is not None for v in (recheck, artifact, configuration)) or test_source or junit:
+        return _release_recheck(ctx, packet_path, from_stdin, recheck, artifact, configuration, test_source, junit)
     json_mode = ctx.obj.get("json") if ctx.obj else False
     token_budget = ctx.obj.get("budget", 0) if ctx.obj else 0
 

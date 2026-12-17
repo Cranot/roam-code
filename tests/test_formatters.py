@@ -9,6 +9,7 @@ from roam.output.formatter import (
     compact_json_envelope,
     format_edge_kind,
     format_signature,
+    format_signature_change,
     format_table,
     format_table_compact,
     indent,
@@ -151,6 +152,17 @@ class TestTruncateLines:
 
 
 class TestFormatSignature:
+    def test_signature_pair_preserves_distinct_labels_and_stable_values(self):
+        assert format_signature_change("short", "new", format_signature) == ("short", "new")
+        same = "s" * 100
+        assert format_signature_change(same, same, format_signature) == (format_signature(same),) * 2
+
+    def test_signature_pair_reveals_a_hidden_change_in_a_bounded_window(self):
+        head, tail = "a" * 4000, "b" * 4000
+        old, new = format_signature_change(head + "\nold" + tail, head + "\nnew" + tail, format_signature)
+        assert "old" in old and "new" in new and "4002" in old
+        assert "\n" not in old + new and max(len(old), len(new)) < 200
+
     def test_none(self):
         assert format_signature(None) == ""
 

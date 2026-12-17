@@ -241,13 +241,17 @@ Before picking up work, skim:
 
 ### Reporting Bugs
 
+Use the [private reporting policy](.github/SECURITY.md#reporting-a-vulnerability)
+for suspected security issues. For ordinary public bugs, use synthetic data
+and [review what you share](docs/network-boundary.md#before-sharing-evidence).
+
 Use the [Bug Report](https://github.com/Cranot/roam-code/issues/new?template=bug_report.yml) issue template. Please include:
 
 - roam-code version (`roam --version`)
 - Python version (`python --version`)
 - Operating system
 - Steps to reproduce
-- Actual vs expected output
+- Actual and expected behavior, with a sanitized excerpt if useful
 
 ### Suggesting Features
 

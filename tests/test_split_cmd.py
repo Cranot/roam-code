@@ -247,6 +247,31 @@ class TestSplitText:
 
 
 class TestSplitDetection:
+    def test_cross_edges_keep_both_labels_after_filtering(self, cli_runner, clustered_project, monkeypatch):
+        from roam.commands import cmd_split
+
+        def fixed_partition(graph, seed):
+            # Node insertion order follows the seven functions in processor.py.
+            # Omit normalize_header via --min-group, then mix the other symbol IDs.
+            parse, validate, normalize, encode, compress, serialize, process = graph
+            return [{normalize}, {validate, encode}, {serialize, parse}, {compress, process}]
+
+        monkeypatch.setattr(cmd_split.nx.community, "louvain_communities", fixed_partition, raising=False)
+        monkeypatch.setattr(cmd_split, "_label_group", lambda symbols: "unit")
+        monkeypatch.setattr(cmd_split, "_label_suffix", lambda symbols, label: None)
+        args = ["split", "processor.py", "--min-group", "2"]
+        result = invoke_cli(cli_runner, args, cwd=clustered_project, json_mode=True)
+        data = parse_json_output(result, "split")
+        assert data["ungrouped_count"] == 1
+        expected = [("unit", "unit-2", 2), ("unit", "unit-3", 2), ("unit-2", "unit-3", 1)]
+        assert [(*edge["groups"], edge["count"]) for edge in data["cross_group_edges"]] == expected
+
+        text = invoke_cli(cli_runner, args, cwd=clustered_project)
+        assert text.exit_code == 0, text.output
+        assert [line.strip() for line in text.output.splitlines() if "<->" in line] == [
+            f"{a} <-> {b}: {count} edges" for a, b, count in expected
+        ]
+
     def test_detects_multiple_groups(self, cli_runner, clustered_project, monkeypatch):
         """A file with distinct symbol clusters should yield 2+ groups."""
         monkeypatch.chdir(clustered_project)

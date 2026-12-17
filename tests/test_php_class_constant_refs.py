@@ -45,7 +45,7 @@ from tests.conftest import make_src_project
 
 def _refs(php_source: str) -> list[dict]:
     """Parse ``php_source`` and return the extractor's reference dicts."""
-    from tree_sitter_language_pack import get_parser
+    from roam.parser_pack import get_parser
 
     parser = get_parser("php")
     src = php_source.encode("utf-8")
@@ -57,7 +57,282 @@ def _targets(refs: list[dict]) -> list[str]:
     return [r["target_name"] for r in refs]
 
 
+def test_nullsafe_reads_keep_nested_calls_and_class_literals_without_inventing_methods():
+    refs = _refs(
+        r"""<?php
+namespace App\Billing;
+class Invoice {
+    function inspect($row) {
+        $plain = $row->amount;
+        $read = $row?->amount;
+        $dynamic = $row?->{$name};
+        $nested = lookup(Tax::class)?->amount;
+        $unknown = $row?->parent?->subtotal(Discount::class)?->amount;
+        return $this->subtotal()?->amount;
+    }
+    function subtotal() {}
+}
+"""
+    )
+    assert [(r["kind"], r["target_name"], r["line"]) for r in refs] == [
+        ("reference", "Tax", 8),
+        ("reference", "Discount", 9),
+        ("call", r"App\Billing\Invoice\subtotal", 10),
+    ]
+
+
+def test_namespace_owners_follow_declarations_across_sections():
+    for source in (
+        r"<?php namespace A\B; class C { function f() { work(); } } namespace D; function f() { run(); }",
+        r"<?php namespace A\B { class C { function f() { work(); } } } namespace D { function f() { run(); } }",
+    ):
+        assert [(r["source_name"], r["target_name"]) for r in _refs(source)] == [
+            (r"A\B\C\f", "work"),
+            (r"D\f", "run"),
+        ]
+    refs = _refs(r"<?php namespace A; use B\C; C::run();")
+    assert not any(r["source_name"] for r in refs)  # Keep top-level imports and calls at file scope.
+
+
+def test_static_calls_follow_namespace_imports_without_borrowing_another_section():
+    for template in (
+        r"<?php namespace One; %s namespace Two; %s",
+        r"<?php namespace One { %s } namespace Two { %s }",
+    ):
+        refs = _refs(
+            template
+            % (
+                r"use Lib\{Guard as G, function check}; use Lib as L; use function Wrong\Helper; "
+                r"function a() { G::check(); L\Guard::check(); Helper::check(); namespace\G::check(); }",
+                r"function b() { G::check(); \Lib\Guard::check(); }",
+            )
+        )
+        assert [(r["source_name"], r["target_name"]) for r in refs if r["kind"] == "call"] == [
+            (r"One\a", r"Lib\Guard.check"),
+            (r"One\a", r"Lib\Guard.check"),
+            (r"One\a", r"One\Helper.check"),
+            (r"One\a", r"One\G.check"),
+            (r"Two\b", r"Two\G.check"),
+            (r"Two\b", r"Lib\Guard.check"),
+        ]
+
+
+def test_static_calls_in_fluent_callbacks_reach_the_exact_php_method(tmp_path, monkeypatch):
+    proj = make_src_project(
+        tmp_path,
+        {
+            "Lib/Guard.php": r"<?php namespace Lib; class Guard { public static function check($x) {} }",
+            "Other/Guard.php": r"<?php namespace Other; class Guard { public static function check($x) {} }",
+            "Other/Pretend.php": r"""<?php namespace Other;
+class Pretend { public static $check; public function instance() {} }
+class Both { public static $check; public static function check() {} }
+""",
+            "App/Batch.php": r"""<?php
+namespace App;
+use Lib\Guard;
+use Other\Guard as Alias;
+class Batch {
+    function first($items) {
+        return $items->filter(function ($item) {
+            return ! \Lib\Guard::check($item);
+        })->values();
+    }
+    function second($item) { return \Lib\Guard::check($item); }
+    function third($items) { return $items->some(fn ($x) => Guard::check($x)); }
+    function other($item) { return Alias::check($item); }
+    function unknown($cls, $item) { return $cls::check($item); }
+    function missing($item) { return \Elsewhere\Guard::check($item); }
+    function property() { \Other\Pretend::check(); }
+    function instanceOnly() { \Other\Pretend::instance(); }
+    function both() { \Other\Both::check(); }
+    function callback() { return Guard::check(...); }
+}
+""",
+        },
+    )
+    monkeypatch.chdir(proj)
+    runner = CliRunner()
+    result = runner.invoke(cli, ["index"], catch_exceptions=False)
+    assert result.exit_code == 0, result.output
+
+    def calls(target):
+        result = runner.invoke(cli, ["--json", "uses", target, "--full"], catch_exceptions=False)
+        assert result.exit_code == 0, result.output
+        rows = json.loads(result.output)["consumers"].get("call", [])
+        return sorted((c["name"], c["call_location"]) for c in rows)
+
+    assert calls(r"Lib\Guard\check") == [
+        ("first", "src/App/Batch.php:8"),
+        ("second", "src/App/Batch.php:11"),
+        ("third", "src/App/Batch.php:12"),
+    ]
+    assert calls(r"Other\Guard\check") == [("other", "src/App/Batch.php:13")]
+    with open_db(readonly=True) as conn:
+        assert (
+            conn.execute(
+                "SELECT count(*) FROM edges e JOIN symbols t ON e.target_id=t.id "
+                "WHERE e.kind='call' AND t.kind='method' AND t.qualified_name=?",
+                (r"Other\Both\check",),
+            ).fetchone()[0]
+            == 1
+        )
+        assert not conn.execute(
+            "SELECT 1 FROM edges e JOIN symbols t ON e.target_id=t.id "
+            "WHERE e.kind='call' AND (t.kind='property' OR t.name='instance')"
+        ).fetchall()
+
+
+def test_static_callable_references_keep_owner_and_reject_duplicate_declarations(tmp_path, monkeypatch):
+    proj = make_src_project(
+        tmp_path,
+        {
+            "Lib/Rules.php": r"<?php namespace Lib; class Rules { public static function check($x) {} }",
+            "Lib/Feature.php": r"<?php namespace Lib; class Feature { public static function check() {} }",
+            "copy/Feature.php": r"<?php namespace Lib; class Feature { public function check() {} }",
+            "App/Runner.php": r"""<?php
+namespace App;
+use Lib\{Rules as R, Feature};
+function callback() { return R::check(...); }
+function invoke($args) { return R::check(...$args); }
+function ambiguous() { Feature::check(); }
+""",
+        },
+    )
+    monkeypatch.chdir(proj)
+    result = CliRunner().invoke(cli, ["index"], catch_exceptions=False)
+    assert result.exit_code == 0, result.output
+    with open_db(readonly=True) as conn:
+        rows = conn.execute(
+            "SELECT s.name, e.kind, t.qualified_name, e.line FROM edges e "
+            "JOIN symbols s ON e.source_id=s.id JOIN symbols t ON e.target_id=t.id "
+            "WHERE t.kind='method' AND t.name='check' ORDER BY e.line"
+        )
+        assert [tuple(row) for row in rows] == [
+            ("callback", "reference", r"Lib\Rules\check", 4),
+            ("invoke", "call", r"Lib\Rules\check", 5),
+        ]
+
+
+def test_uses_attributes_nullsafe_call_to_declared_method_even_on_a_shared_line(tmp_path, monkeypatch):
+    proj = make_src_project(
+        tmp_path,
+        {
+            "Report.php": r"""<?php
+namespace App\Billing;
+class Report {
+    public function amount() { return 1; }
+    public function read($row) { return $row?->amount; }
+    public function unrelated() {} public function calculate() { return $this?->amount(); }
+    public function unknown($request) { return $request->amount()?->id; }
+    public function known() { return $this->amount()?->id; }
+}
+class Decoy { public function alsoUnknown() { return $this->amount()?->id; } }
+"""
+        },
+    )
+    monkeypatch.chdir(proj)
+    runner = CliRunner()
+    result = runner.invoke(cli, ["index"], catch_exceptions=False)
+    assert result.exit_code == 0, result.output
+    result = runner.invoke(cli, ["--json", "uses", "amount", "--full"], catch_exceptions=False)
+    assert result.exit_code == 0, result.output
+    calls = json.loads(result.output)["consumers"]["call"]
+    assert sorted((c["name"], c["call_location"].rsplit(":", 1)[-1]) for c in calls) == [
+        ("calculate", "6"),
+        ("known", "8"),
+    ]
+
+
+def test_qualified_php_uses_keeps_targets_separate_and_rejects_ambiguous_names(project_factory, monkeypatch):
+    template = r"""<?php
+namespace Shop;
+class Invoice {
+    public function amount() { return 1; }
+    public function calculate() { return $this->amount(); }
+}
+"""
+    proj = project_factory(
+        {
+            "app/Invoice.php": template,
+            "copy/Invoice.php": template,
+            "other/Invoice.php": template.replace("namespace Shop;", "namespace Other;"),
+        }
+    )
+    monkeypatch.chdir(proj)
+    runner = CliRunner()
+
+    def uses(symbol, exit_code=0):
+        result = runner.invoke(cli, ["--json", "uses", symbol, "--full"], catch_exceptions=False)
+        assert result.exit_code == exit_code, result.output
+        return json.loads(result.output)
+
+    def sites(symbol):
+        data = uses(symbol)
+        assert not data.get("partial_success")
+        return {r["call_location"] for r in data["consumers"]["call"]}
+
+    assert sites("amount") == {"app/Invoice.php:5", "copy/Invoice.php:5", "other/Invoice.php:5"}
+    assert sites(r"Other\Invoice\amount") == sites(r"\Other\Invoice\amount") == {"other/Invoice.php:5"}
+    ambiguous = uses(r"Shop\Invoice\amount", 1)
+    assert ambiguous["summary"]["error"] == "ambiguous_symbol"
+    assert ambiguous["partial_success"] and not ambiguous["consumers"]
+    assert [r["symbol"] for r in ambiguous["candidates"]] == [
+        r"app/Invoice.php:Shop\Invoice\amount",
+        r"copy/Invoice.php:Shop\Invoice\amount",
+    ]
+    assert sites(r"app\Invoice.php:Shop\Invoice\amount") == {"app/Invoice.php:5"}
+    assert sites(r"copy/Invoice.php:Shop\Invoice\amount") == {"copy/Invoice.php:5"}
+    for symbol in (
+        r"other/Invoice.php:Shop\Invoice\amount",
+        r"Invoice.php:Shop\Invoice\amount",
+        r"Missing\Invoice\amount",
+    ):
+        missing = uses(symbol, 1)
+        assert missing["resolution"] == "unresolved" and not missing["consumers"]
+        assert "Python" not in missing["hint"]
+
+
 class TestClassConstantReferenceEmission:
+    def test_class_literals_in_receiver_expressions_preserve_scope_line_and_multiplicity(self):
+        refs = _refs(
+            r"""<?php
+class Host {
+    public function demo() {
+        return app(\App\Billing\Engine::class)
+            ->register(First::class, Second::class)
+            ?->run(Last::class);
+    }
+}
+"""
+        )
+        assert sorted((r["target_name"], r["line"], r["source_name"]) for r in refs if r["kind"] == "reference") == [
+            ("Engine", 4, "Host\\demo"),
+            ("First", 5, "Host\\demo"),
+            ("Last", 6, "Host\\demo"),
+            ("Second", 5, "Host\\demo"),
+        ]
+        # A class reference alone cannot establish the receiver type.
+        assert _targets([r for r in refs if r["kind"] == "call"]) == ["run"]
+
+    def test_class_literals_in_constructor_and_callback_arguments(self):
+        refs = _refs(
+            "<?php new Wrapper(One::class); $build(Two::class); "
+            "(new Wrapper(Three::class))->run(); $build(Four::class)?->run();"
+        )
+        assert sorted(r["target_name"] for r in refs if r["kind"] == "reference") == ["Four", "One", "Three", "Two"]
+        assert "$build" not in _targets(refs)
+
+    def test_receiver_class_literals_exclude_comments_strings_and_dynamic_or_relative_names(self):
+        refs = _refs(
+            "<?php app('Ghost::class', /* Hidden::class */ $x::class, self::class, "
+            "static::class, parent::class, Other::KEY)->run();"
+        )
+        assert _targets(refs) == ["run"]
+
+    def test_scoped_receiver_can_contain_an_independent_class_literal(self):
+        refs = _refs("<?php resolve(Provider::class)::make(Foo::class);")
+        assert sorted(r["target_name"] for r in refs if r["kind"] == "reference") == ["Foo", "Provider"]
+
     def test_bare_class_constant_produces_reference(self):
         """``Foo::class`` emits a declaration reference to ``Foo``."""
         refs = _refs("<?php $x = Foo::class;")
@@ -207,6 +482,37 @@ def _dead_class_names(runner) -> set[str]:
 
 
 class TestClassConstOnlyReferenceIsNotDead:
+    def test_fluent_class_reference_reaches_the_index_and_dead_command(self, tmp_path, monkeypatch):
+        proj = make_src_project(
+            tmp_path,
+            {
+                "Casts/MyCast.php": _MYCAST_PHP,
+                "Ghost/Ghost.php": _GHOST_PHP,
+                "Models/Widget.php": r"""<?php
+namespace App\Models;
+class Widget {
+    public function render() {
+        return app(\App\Casts\MyCast::class)
+            ->decorate('Ghost::class')
+            ->apply();
+    }
+}
+""",
+            },
+        )
+        monkeypatch.chdir(proj)
+        runner = CliRunner()
+        indexed = runner.invoke(cli, ["index"], catch_exceptions=False)
+        assert indexed.exit_code == 0, indexed.output
+        with open_db(readonly=True) as conn:
+            edges = conn.execute(
+                "SELECT s.name, e.kind, e.line FROM edges e JOIN symbols s ON s.id = e.source_id WHERE e.target_id = ?",
+                (_class_id(conn, "MyCast"),),
+            ).fetchall()
+            assert [tuple(row) for row in edges] == [("render", "reference", 5)]
+        dead = _dead_class_names(runner)
+        assert "Ghost" in dead and "MyCast" not in dead
+
     def test_class_referenced_only_via_class_const_gains_inbound_edge(self, tmp_path):
         """tn — ``MyCast``, referenced ONLY via ``['col' => MyCast::class]``,
         now has an inbound edge (sourced from the ``Widget`` class where the

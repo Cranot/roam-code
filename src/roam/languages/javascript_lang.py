@@ -18,7 +18,7 @@ class _Binding(NamedTuple):
 class JavaScriptExtractor(LanguageExtractor):
     """Full JavaScript symbol and reference extractor."""
 
-    VERSION = "2.0.0"
+    VERSION = "2.1.1"
 
     @property
     def language_name(self) -> str:
@@ -97,9 +97,10 @@ class JavaScriptExtractor(LanguageExtractor):
                                 )
         return imports
 
-    def class_bases(self, root, source):
+    def class_bases(self, root, source, *, imports=None):
         """Map top-level class names to the declared base name and its local import."""
-        imports = self._module_import_bindings(root, source)
+        if imports is None:
+            imports = self._module_import_bindings(root, source)
         bases = {}
         for statement in root.named_children:
             cls = statement.child_by_field_name("declaration") if statement.type == "export_statement" else statement
@@ -1530,40 +1531,31 @@ class JavaScriptExtractor(LanguageExtractor):
             return (target, "import")
         return None
 
-    def _named_import_names(self, node, source):
-        """Names bound by a named_imports node: ``import { a, b as c }``."""
-        names = []
-        for spec in node.children:
+    def _named_import_names(self, node, source, type_only):
+        """Return the exported names, preserving explicit TypeScript type imports."""
+        for spec in node.named_children:
             if spec.type != "import_specifier":
                 continue
             name_node = spec.child_by_field_name("name")
             if name_node:
-                names.append(self.node_text(name_node, source))
-        return names
+                typed = type_only or any(token.type == "type" for token in spec.children)
+                yield self.node_text(name_node, source), "type" if typed else "named"
 
-    def _namespace_import_names(self, node, source):
-        """Name bound by a namespace_import node: ``import * as ns``."""
-        return [self.node_text(ns_child, source) for ns_child in node.children if ns_child.type == "identifier"]
-
-    def _import_clause_names(self, clause, source):
-        """Dispatch each import_clause child to its grammar-specific extractor."""
-        names = []
-        for sub in clause.children:
-            if sub.type == "identifier":
-                names.append(self.node_text(sub, source))
-            elif sub.type == "named_imports":
-                names.extend(self._named_import_names(sub, source))
-            elif sub.type == "namespace_import":
-                names.extend(self._namespace_import_names(sub, source))
-        return names
-
-    def _collect_import_names(self, node, source):
-        """Collect imported symbol names from an import_clause."""
-        names = []
-        for child in node.children:
-            if child.type == "import_clause":
-                names.extend(self._import_clause_names(child, source))
-        return names
+    def _import_names(self, node, source):
+        """Only named imports spell out the remote symbol in the clause."""
+        type_only = any(child.type == "type" for child in node.children)
+        for clause in node.named_children:
+            if clause.type != "import_clause":
+                continue
+            for sub in clause.named_children:
+                if sub.type == "identifier":
+                    yield self.node_text(sub, source), "default"
+                elif sub.type == "named_imports":
+                    yield from self._named_import_names(sub, source, type_only)
+                elif sub.type == "namespace_import":
+                    for child in sub.named_children:
+                        if child.type == "identifier":
+                            yield self.node_text(child, source), "namespace"
 
     _IDENT_RE = r"[A-Za-z_$][A-Za-z0-9_$]*"
     _DYN_IMPORT_THEN_DESTRUCTURED_RE = re.compile(
@@ -1656,18 +1648,23 @@ class JavaScriptExtractor(LanguageExtractor):
             return
 
         self._record_module_dependency(node, path, refs)
-        names = self._collect_import_names(node, source)
+        names = list(self._import_names(node, source))
         if names:
-            for name in names:
-                refs.append(
-                    self._make_reference(
-                        target_name=name,
-                        kind="import",
-                        line=node.start_point[0] + 1,
-                        source_name=scope_name,
-                        import_path=path,
-                    )
+            # Use the same module as the call site for named @/ imports.
+            # A global name match can otherwise steal a sibling app's import.
+            for name, form in names:
+                ref = self._make_reference(
+                    target_name=name,
+                    kind="import",
+                    line=node.start_point[0] + 1,
+                    source_name=scope_name,
+                    import_path=path,
                 )
+                if path.startswith("@/") and form in {"named", "type"}:
+                    ref.update(binding_import_path=path, binding_export=name)
+                    if form == "type":
+                        ref["binding_namespace"] = "type"
+                refs.append(ref)
         else:
             refs.append(
                 self._make_reference(
@@ -1697,6 +1694,14 @@ class JavaScriptExtractor(LanguageExtractor):
     def _extract_call(self, node, source, refs, scope_name):
         func_node = node.child_by_field_name("function")
         if func_node is None:
+            return
+        if func_node.type == "call_expression":
+            # factory(load())(save()): the returned callable is unknown, but
+            # the factory and both argument lists are observable calls.
+            self._extract_call(func_node, source, refs, scope_name)
+            args = node.child_by_field_name("arguments")
+            if args is not None:
+                self._walk_refs(args, source, refs, scope_name)
             return
 
         evidence = {}

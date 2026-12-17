@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import posixpath
 import sqlite3
 from datetime import datetime, timezone
 from typing import NamedTuple
@@ -41,63 +42,51 @@ def ensure_runtime_table(conn: sqlite3.Connection) -> None:
 # ---------------------------------------------------------------------------
 
 
+class _TraceBinding(NamedTuple):
+    symbol_id: int | None
+    file_path: str | None
+    resolution: str
+
+
+def _resolve_trace_symbol(conn: sqlite3.Connection, name: str, file_path: str | None = None) -> _TraceBinding:
+    """Bind literal names, retaining conflicting and ambiguous observations without assigning a caller."""
+    if file_path is not None and not isinstance(file_path, str):
+        raise ValueError("Trace file path must be a string")
+    path = posixpath.normpath(file_path.replace("\\", "/")) if file_path else None
+    if not name:
+        return _TraceBinding(None, path, "not_found")
+    candidates = conn.execute(
+        "SELECT s.id, f.path FROM symbols s JOIN files f ON s.file_id = f.id WHERE s.name = ? OR s.qualified_name = ?",
+        (name, name),
+    ).fetchall()
+    if not candidates:
+        return _TraceBinding(None, path, "not_found")
+
+    if path:
+        # Keep directory boundaries. Traces can carry POSIX or Windows paths
+        # regardless of the host reading them. A conflicting directory is evidence.
+        if path.startswith("/") or path[1:3] == ":/":
+            candidates = [row for row in candidates if path.endswith("/" + row[1])]
+        else:
+            exact = [row for row in candidates if path == row[1]]
+            if not exact and "/" not in path:
+                exact = [row for row in candidates if posixpath.basename(row[1]) == path]
+            candidates = exact
+        if not candidates:
+            return _TraceBinding(None, path, "path_mismatch")
+    if len(candidates) != 1:
+        return _TraceBinding(None, path, "ambiguous")
+    sid, indexed_path = candidates[0]
+    return _TraceBinding(sid, indexed_path, "file" if path else "name")
+
+
 def match_trace_to_symbol(
     conn: sqlite3.Connection,
     function_name: str,
     file_path: str | None = None,
 ) -> int | None:
-    """Try to match a trace span to a symbol in the DB.
-
-    Lookup chain:
-    1. Exact match on name + file_path
-    2. Exact match on name only (if unique)
-    3. Fuzzy match on qualified_name containing function_name
-    Returns symbol_id or None.
-    """
-    if file_path:
-        # Normalize path separators for comparison. ``files.path`` is
-        # always stored with forward slashes (git-style POSIX path)
-        # regardless of host OS, so we MUST match against the normalised
-        # form. The second fallback uses the basename of the normalised
-        # path so a trace file that carries an absolute system path
-        # (``C:/repo/api.py`` or ``/home/user/repo/api.py``) still
-        # matches a relative repo-rooted path stored in ``files.path``.
-        norm = file_path.replace("\\", "/")
-        rows = conn.execute(
-            "SELECT s.id FROM symbols s JOIN files f ON s.file_id = f.id WHERE s.name = ? AND f.path LIKE ?",
-            (function_name, f"%{norm}"),
-        ).fetchall()
-        if len(rows) == 1:
-            return rows[0][0]
-        # Fallback: match on basename. Catches traces that record an
-        # absolute filesystem path rather than a repo-relative path.
-        if not rows:
-            basename = norm.rsplit("/", 1)[-1]
-            if basename and basename != norm:
-                rows = conn.execute(
-                    "SELECT s.id FROM symbols s JOIN files f ON s.file_id = f.id WHERE s.name = ? AND f.path LIKE ?",
-                    (function_name, f"%/{basename}"),
-                ).fetchall()
-                if len(rows) == 1:
-                    return rows[0][0]
-
-    # Exact match on name only (must be unique)
-    rows = conn.execute(
-        "SELECT id FROM symbols WHERE name = ?",
-        (function_name,),
-    ).fetchall()
-    if len(rows) == 1:
-        return rows[0][0]
-
-    # Fuzzy match on qualified_name
-    rows = conn.execute(
-        "SELECT id FROM symbols WHERE qualified_name LIKE ? LIMIT 1",
-        (f"%{function_name}%",),
-    ).fetchall()
-    if len(rows) == 1:
-        return rows[0][0]
-
-    return None
+    """Return one indexed declaration only when the name and any supplied path agree."""
+    return _resolve_trace_symbol(conn, function_name, file_path).symbol_id
 
 
 # ---------------------------------------------------------------------------
@@ -107,9 +96,8 @@ def match_trace_to_symbol(
 
 def _upsert_runtime_stat(
     conn: sqlite3.Connection,
-    symbol_id: int | None,
+    binding: _TraceBinding,
     symbol_name: str,
-    file_path: str | None,
     trace_source: str,
     call_count: int,
     p50_latency_ms: float | None,
@@ -125,22 +113,33 @@ def _upsert_runtime_stat(
     if last_seen is None:
         last_seen = now
 
-    # Check if a row already exists for this symbol_name + trace_source
-    existing = conn.execute(
-        "SELECT id FROM runtime_stats WHERE symbol_name = ? AND trace_source = ?",
-        (symbol_name, trace_source),
-    ).fetchone()
+    symbol_id, file_path, resolution = binding
+    # Distinct declarations often share the same spelling. A re-index
+    # clears the old FK, so also recognize the exact unassigned file slot.
+    existing = None
+    if symbol_id is not None:
+        existing = conn.execute(
+            "SELECT id FROM runtime_stats WHERE symbol_id = ? AND trace_source = ?",
+            (symbol_id, trace_source),
+        ).fetchone()
+    if existing is None:
+        existing = conn.execute(
+            "SELECT id FROM runtime_stats WHERE symbol_id IS NULL AND symbol_name = ? "
+            "AND trace_source = ? AND file_path IS ?",
+            (symbol_name, trace_source, file_path),
+        ).fetchone()
 
     if existing:
         conn.execute(
             "UPDATE runtime_stats SET "
-            "symbol_id = ?, file_path = ?, call_count = ?, "
+            "symbol_id = ?, symbol_name = ?, file_path = ?, call_count = ?, "
             "p50_latency_ms = ?, p99_latency_ms = ?, error_rate = ?, "
             "last_seen = ?, otel_db_system = ?, otel_db_operation = ?, "
             "otel_db_statement_type = ?, ingested_at = ? "
             "WHERE id = ?",
             (
                 symbol_id,
+                symbol_name,
                 file_path,
                 call_count,
                 p50_latency_ms,
@@ -190,6 +189,7 @@ def _upsert_runtime_stat(
         "otel_db_operation": otel_db_operation,
         "otel_db_statement_type": otel_db_statement_type,
         "matched": symbol_id is not None,
+        "resolution": resolution,
     }
 
 
@@ -260,7 +260,6 @@ class _OtelSpanRollup(NamedTuple):
     p50_latency_ms: float | None
     p99_latency_ms: float | None
     error_rate: float
-    file_path: str | None
     db_system: str | None
     db_operation: str | None
     db_statement_type: str | None
@@ -285,18 +284,11 @@ def _fold_otel_attr_for_stable_rollup(
     db_systems: set[str],
     db_operations: set[str],
     db_stmt_types: set[str],
-    file_path: str | None,
-) -> str | None:
+) -> None:
     key = attr.get("key", "")
-    if file_path is None and key in ("code.filepath", "code.function.file"):
-        value = attr.get("value", {})
-        if isinstance(value, dict):
-            return value.get("stringValue", value.get("string_value"))
-        return file_path
-
     val = _attr_value(attr)
     if not val:
-        return file_path
+        return
     if key == "db.system":
         db_systems.add(val.lower())
     elif key in {"db.operation", "db.sql.operation", "db.mongodb.operation"}:
@@ -305,7 +297,6 @@ def _fold_otel_attr_for_stable_rollup(
         statement_type = _statement_type(val)
         if statement_type:
             db_stmt_types.add(statement_type)
-    return file_path
 
 
 def _fold_otel_span_fields_for_stable_rollup(span: dict, durations_ms: list[float]) -> int:
@@ -326,19 +317,11 @@ def _summarize_otel_group_for_stable_upsert(spans: list[dict]) -> _OtelSpanRollu
     db_systems: set[str] = set()
     db_operations: set[str] = set()
     db_stmt_types: set[str] = set()
-    file_path: str | None = None
-
     for span in spans:
         error_count += _fold_otel_span_fields_for_stable_rollup(span, durations_ms)
         attrs = span.get("attributes", [])
         for attr in attrs:
-            file_path = _fold_otel_attr_for_stable_rollup(
-                attr,
-                db_systems,
-                db_operations,
-                db_stmt_types,
-                file_path,
-            )
+            _fold_otel_attr_for_stable_rollup(attr, db_systems, db_operations, db_stmt_types)
 
     call_count = len(spans)
     db_statement_type = sorted(db_stmt_types)[0] if db_stmt_types else None
@@ -347,7 +330,6 @@ def _summarize_otel_group_for_stable_upsert(spans: list[dict]) -> _OtelSpanRollu
         p50_latency_ms=_percentile(durations_ms, 50) if durations_ms else None,
         p99_latency_ms=_percentile(durations_ms, 99) if durations_ms else None,
         error_rate=error_count / call_count if call_count > 0 else 0.0,
-        file_path=file_path,
         db_system=sorted(db_systems)[0] if db_systems else None,
         db_operation=sorted(db_operations)[0] if db_operations else db_statement_type,
         db_statement_type=db_statement_type,
@@ -412,8 +394,9 @@ def _group_jaeger_spans_for_operation_rollups(data: dict) -> dict[str, list[dict
     return span_groups
 
 
-def _group_otel_spans_for_operation_rollups(data: dict) -> dict[str, list[dict]]:
-    span_groups: dict[str, list[dict]] = {}
+def _group_otel_spans_for_operation_rollups(conn: sqlite3.Connection, data: dict):
+    """Resolve each distinct trace location once, before computing percentiles."""
+    locations: dict[tuple[str, frozenset[str]], list[dict]] = {}
     resource_spans = data.get("resourceSpans", data.get("resource_spans", []))
     for rs in resource_spans:
         scope_spans = rs.get("scopeSpans", rs.get("scope_spans", []))
@@ -421,8 +404,31 @@ def _group_otel_spans_for_operation_rollups(data: dict) -> dict[str, list[dict]]
             spans = ss.get("spans", [])
             for span in spans:
                 name = span.get("name", "unknown")
-                span_groups.setdefault(name, []).append(span)
-    return span_groups
+                paths = frozenset(
+                    value
+                    for attr in span.get("attributes", [])
+                    if attr.get("key") in {"code.filepath", "code.function.file", "code.file.path"}
+                    and (value := _attr_value(attr))
+                )
+                locations.setdefault((name, paths), []).append(span)
+
+    # Absolute and repo-relative paths for one declaration share a distribution.
+    # Unmatched spans retain their individual names and paths.
+    groups: dict[int | tuple[str, str | None], tuple[str, _TraceBinding, list[dict]]] = {}
+    for (name, paths), spans in locations.items():
+        # A trace can carry both modern and legacy path attributes.
+        bindings = {_resolve_trace_symbol(conn, name, path) for path in paths or (None,)}
+        binding = bindings.pop() if len(bindings) == 1 else _TraceBinding(None, None, "ambiguous")
+        key = binding.symbol_id if binding.symbol_id is not None else (name, binding.file_path)
+        if key not in groups:
+            groups[key] = (name, binding, spans)
+        else:
+            # A group containing name-only matches has only that level of evidence.
+            previous_name, previous, combined = groups[key]
+            combined.extend(spans)
+            weakest = binding if binding.resolution == "name" else previous
+            groups[key] = (min(name, previous_name), weakest, combined)
+    return groups.values()
 
 
 # ---------------------------------------------------------------------------
@@ -498,12 +504,11 @@ def ingest_generic_trace(
         p99 = entry.get("p99_ms")
         err = entry.get("error_rate", 0.0)
 
-        symbol_id = match_trace_to_symbol(conn, fn_name, file_path)
+        binding = _resolve_trace_symbol(conn, fn_name, file_path)
         result = _upsert_runtime_stat(
             conn,
-            symbol_id,
+            binding,
             fn_name,
-            file_path,
             "generic",
             call_count,
             p50,
@@ -575,17 +580,15 @@ def ingest_otel_trace(
         _emit(f"trace_ingest_otel_corrupt:{trace_path}:WrongFormat")
         return []
 
-    span_groups = _group_otel_spans_for_operation_rollups(data)
+    span_groups = _group_otel_spans_for_operation_rollups(conn, data)
     results = []
-    for span_name, spans in span_groups.items():
+    for span_name, binding, spans in span_groups:
         rollup = _summarize_otel_group_for_stable_upsert(spans)
 
-        symbol_id = match_trace_to_symbol(conn, span_name, rollup.file_path)
         result = _upsert_runtime_stat(
             conn,
-            symbol_id,
+            binding,
             span_name,
-            rollup.file_path,
             "otel",
             rollup.call_count,
             rollup.p50_latency_ms,
@@ -647,13 +650,11 @@ def ingest_jaeger_trace(
     for span_name, spans in span_groups.items():
         rollup = _summarize_jaeger_group_for_stable_upsert(spans)
 
-        file_path = None
-        symbol_id = match_trace_to_symbol(conn, span_name, file_path)
+        binding = _resolve_trace_symbol(conn, span_name)
         result = _upsert_runtime_stat(
             conn,
-            symbol_id,
+            binding,
             span_name,
-            file_path,
             "jaeger",
             rollup.call_count,
             rollup.p50_latency_ms,
@@ -724,13 +725,11 @@ def ingest_zipkin_trace(
     for span_name, spans in span_groups.items():
         rollup = _summarize_zipkin_group_for_stable_upsert(spans)
 
-        file_path = None
-        symbol_id = match_trace_to_symbol(conn, span_name, file_path)
+        binding = _resolve_trace_symbol(conn, span_name)
         result = _upsert_runtime_stat(
             conn,
-            symbol_id,
+            binding,
             span_name,
-            file_path,
             "zipkin",
             rollup.call_count,
             rollup.p50_latency_ms,

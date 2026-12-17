@@ -598,7 +598,7 @@ roam --json algo --task loop-lookup --path lookup.js</code></pre>
       <tr id="command-py-modern"><td><a href="#command-py-modern"><code>roam py-modern</code></a></td><td>Modern-Python adoption: walrus, match, PEP 604/585/695, f-strings.</td></tr>
       <tr id="command-pytest-fixtures"><td><a href="#command-pytest-fixtures"><code>roam pytest-fixtures</code></a></td><td>Show the pytest fixture chain for SYMBOL, or a project summary.</td></tr>
       <tr id="command-test-hermeticity"><td><a href="#command-test-hermeticity"><code>roam test-hermeticity</code></a></td><td>Scan Python test files for non-hermetic patterns (AI-test flakiness risk).</td></tr>
-      <tr id="command-algo"><td><a href="#command-algo"><code>roam algo</code></a></td><td>Detect suboptimal algorithms and suggest better approaches.</td></tr>
+      <tr id="command-algo"><td><a href="#command-algo"><code>roam algo</code></a></td><td>Review algorithm choices and the assumptions behind alternatives.</td></tr>
       <tr id="command-agent-opt"><td><a href="#command-agent-opt"><code>roam agent-opt</code></a></td><td>Optimize roam&#x27;s agent-contract surface: find weak envelope/description shape.</td></tr>
       <tr id="command-observability-opt"><td><a href="#command-observability-opt"><code>roam observability-opt</code></a></td><td>Review raw print candidates and their diagnostic context.</td></tr>
       <tr id="command-n1"><td><a href="#command-n1"><code>roam n1</code></a></td><td>Detect implicit N+1 I/O patterns in ORM models.</td></tr>
@@ -611,11 +611,11 @@ roam --json algo --task loop-lookup --path lookup.js</code></pre>
       <tr id="command-ingest-trace"><td><a href="#command-ingest-trace"><code>roam ingest-trace</code></a></td><td>Ingest runtime trace data and match spans to symbols.</td></tr>
       <tr id="command-profile-import"><td><a href="#command-profile-import"><code>roam profile-import</code></a></td><td>Rank source spans from a sampled py-spy/speedscope JSON profile.</td></tr>
       <tr id="command-hotspots"><td><a href="#command-hotspots"><code>roam hotspots</code></a></td><td>Show runtime hotspots comparing static analysis vs runtime data.</td></tr>
-      <tr id="command-why-slow"><td><a href="#command-why-slow"><code>roam why-slow</code></a></td><td>Find runtime hotspots — symbols slow under real production traffic.</td></tr>
+      <tr id="command-why-slow"><td><a href="#command-why-slow"><code>roam why-slow</code></a></td><td>Rank runtime observations from imported traces.</td></tr>
       <tr id="command-eval-retrieve"><td><a href="#command-eval-retrieve"><code>roam eval-retrieve</code></a></td><td>Run the retrieval eval harness over a labeled task set.</td></tr>
       <tr id="command-boundary"><td><a href="#command-boundary"><code>roam boundary</code></a></td><td>Surface public-by-accident exports + changed-range layer violations.</td></tr>
       <tr id="command-vue-emits"><td><a href="#command-vue-emits"><code>roam vue-emits</code></a></td><td>Find Vue child emits without matching handlers in resolved parent usages.</td></tr>
-      <tr id="command-rules-suggest"><td><a href="#command-rules-suggest"><code>roam rules-suggest</code></a></td><td>Suggest ``.roam/rules.yml`` rules and CI gates from recurring findings.</td></tr>
+      <tr id="command-rules-suggest"><td><a href="#command-rules-suggest"><code>roam rules-suggest</code></a></td><td>Review repeated findings, or try --review-import MODULE before --write.</td></tr>
     </tbody></table></div>
   <h3>Architecture</h3>
   <div class="table-wrap" tabindex="0" role="group" aria-label="Scrollable reference table"><table>
@@ -749,7 +749,7 @@ roam --json algo --task loop-lookup --path lookup.js</code></pre>
     <tbody>
       <tr id="command-churn"><td><a href="#command-churn"><code>roam churn</code></a></td><td>Rank files by churn x complexity score (highest-leverage refactoring targets). Legacy alias of <a href="#command-weather"><code>roam weather</code></a>.</td></tr>
       <tr id="command-digest"><td><a href="#command-digest"><code>roam digest</code></a></td><td>Health trend timeline, anomaly detection, per-metric tracking, and CI gates. Legacy alias of <a href="#command-trends"><code>roam trends</code></a>.</td></tr>
-      <tr id="command-math"><td><a href="#command-math"><code>roam math</code></a></td><td>Detect suboptimal algorithms and suggest better approaches. Legacy alias of <a href="#command-algo"><code>roam algo</code></a>.</td></tr>
+      <tr id="command-math"><td><a href="#command-math"><code>roam math</code></a></td><td>Review algorithm choices and the assumptions behind alternatives. Legacy alias of <a href="#command-algo"><code>roam algo</code></a>.</td></tr>
       <tr id="command-onboard"><td><a href="#command-onboard"><code>roam onboard</code></a></td><td>Single-call codebase comprehension — everything in one shot. Legacy alias of <a href="#command-understand"><code>roam understand</code></a>.</td></tr>
       <tr id="command-refs"><td><a href="#command-refs"><code>roam refs</code></a></td><td>Show all consumers of SYMBOL: callers, importers, inheritors. Legacy alias of <a href="#command-uses"><code>roam uses</code></a>.</td></tr>
       <tr id="command-snapshot"><td><a href="#command-snapshot"><code>roam snapshot</code></a></td><td>Health trend timeline, anomaly detection, per-metric tracking, and CI gates. Legacy alias of <a href="#command-trends"><code>roam trends</code></a>.</td></tr>

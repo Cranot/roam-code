@@ -9,11 +9,196 @@ from __future__ import annotations
 
 import re
 
+import pytest
+
 from roam.catalog.detectors import (
     _DEV_GATE_RE,
     _find_match_line,
     _is_dev_only_block,
 )
+
+
+def test_python_io_anchor_is_the_repeated_call_in_cli(project_factory, cli_runner):
+    import json
+
+    from tests.conftest import invoke_cli, parse_json_output
+
+    project = project_factory(
+        {
+            "read.py": """def read(conn, keys):
+    seed = conn.execute('once')
+    for key in keys:
+        value = conn.execute('per item', (key,))
+    return seed
+
+def existing(conn, keys):
+    for key in keys:
+        conn.execute('per item', (key,))
+
+def setup_only(conn):
+    for row in conn.execute('once'):
+        consume(row)
+"""
+        }
+    )
+    result = invoke_cli(cli_runner, ["algo", "--task", "io-in-loop"], cwd=project, json_mode=True)
+    data = parse_json_output(result, "algo")
+    assert not data["summary"]["partial_success"]
+    hits = {f["symbol_name"]: f for f in data["findings"]}
+    assert set(hits) == {"read", "existing"}
+    for name, line in (("read", 4), ("existing", 9)):
+        hit = hits[name]
+        assert hit["location"] == f"read.py:{line}"
+        assert hit["evidence"]["io_calls"] == ["conn.execute"]
+        (context,) = [row for row in hit["evidence"]["context_lines"] if row["is_match"]]
+        assert context["line"] == line and "per item" in context["text"]
+    result = invoke_cli(cli_runner, ["--sarif", "algo", "--task", "io-in-loop"], cwd=project)
+    findings = json.loads(result.output)["runs"][0]["results"]
+    assert sorted(hit["locations"][0]["physicalLocation"]["region"]["startLine"] for hit in findings) == [4, 9]
+
+
+@pytest.mark.parametrize(
+    ("body", "calls", "offset"),
+    [
+        ("# conn.execute()\n    for key in keys:\n        conn.execute(key)", ["conn.execute"], 3),
+        ("for key in conn.execute('once'):\n        conn.execute(key)", ["conn.execute"], 2),
+        ("for key in keys:\n        other.execute(key)\n        conn.execute(key)", ["conn.execute"], 3),
+        ("for key in keys:\n        obj.get(key)\n        get(key)", ["get"], 3),
+        ("for key in keys:\n        obj.get(key)\n        (data or {}).get(key)", ["get"], 3),
+        ("for key in keys:\n        (data or {}).get(key)\n        get(key)", ["get"], 3),
+        ("for key in keys:\n        open(key)\n        conn.execute(key)", ["conn.execute", "open"], 3),
+        ("for key in keys:\n        def inner(): conn.execute(key)\n        conn.execute(key)", ["conn.execute"], 3),
+        ("while conn.execute('more'):\n        pass", ["conn.execute"], 1),
+        ("for key in keys:\n        for row in conn.execute(key): pass", ["conn.execute"], 2),
+        ("for key in keys:\n        pass\n    else: conn.execute('once')", ["conn.execute"], None),
+        ("for key in keys:\n        note = 'conn.execute(key)'", ["conn.execute"], None),
+        ("for key in keys:\n        conn.execute(", ["conn.execute"], None),
+    ],
+)
+def test_python_io_anchor_scope_and_offsets(body, calls, offset):
+    from roam.catalog.detectors import _io_derived_match_line
+
+    row = {"file_path": "read.py", "line_start": 101}
+    snippet = f"def read(conn, keys):\n    {body}\n"
+    expected = None if offset is None else 101 + offset
+    assert _io_derived_match_line(None, snippet, calls, row) == expected
+
+
+def test_python_io_anchor_symbol_fallback_retains_the_finding():
+    from roam.catalog.detectors import _io_emit_finding
+
+    row = {
+        "file_path": "read.py",
+        "line_start": 101,
+        "id": 1,
+        "name": "read",
+        "qualified_name": "read",
+        "kind": "function",
+    }
+    hit = _io_emit_finding(
+        "high",
+        ["conn.execute"],
+        [],
+        [],
+        set(),
+        set(),
+        [],
+        False,
+        ["conn.execute"],
+        row,
+        snippet="def read(conn):\n    # execute outside the body\n    conn.execute(",
+    )
+    assert hit["location"] == "read.py:101"
+    assert hit["evidence"]["location_basis"] == "symbol_start"
+    assert hit["evidence"]["io_calls"] == ["conn.execute"]
+    assert not hit["evidence"].get("context_lines")
+
+
+def _python_hoist_findings(monkeypatch, snippet, calls):
+    """Replay the name-only signal stored in existing indexes against the source."""
+    import json
+    import sqlite3
+    from contextlib import closing
+
+    from roam.catalog import detectors
+
+    monkeypatch.setattr(detectors, "_read_symbol_source", lambda *_: snippet)
+    with closing(sqlite3.connect(":memory:")) as conn:
+        conn.row_factory = sqlite3.Row
+        conn.executescript(
+            """
+            CREATE TABLE files (id, path);
+            CREATE TABLE symbols (id, file_id, name, qualified_name, kind, line_start, line_end);
+            CREATE TABLE math_signals (symbol_id, loop_invariant_calls);
+            INSERT INTO files VALUES (1, 'reader.py');
+            INSERT INTO symbols VALUES (1, 1, 'read', 'Reader.read', 'method', 101, 110);
+            """
+        )
+        conn.execute("INSERT INTO math_signals VALUES (1, ?)", (json.dumps(calls),))
+        return detectors.detect_loop_invariant_call(conn)
+
+
+@pytest.mark.parametrize(
+    ("expression", "calls"),
+    [
+        ("json.load(handle)", ["json.load"]),
+        ("json.loads(handle.read())", ["json.loads", "handle.read"]),
+    ],
+)
+def test_python_hoist_rejects_context_manager_values(monkeypatch, expression, calls):
+    snippet = (
+        "    def read(self, paths):\n"
+        "        for path in paths:\n"
+        "            with open(path) as handle:\n"
+        f"                records.append({expression})\n"
+    )
+    assert _python_hoist_findings(monkeypatch, snippet, calls) == []
+
+
+@pytest.mark.parametrize(
+    ("expression", "calls"),
+    [
+        ("json.load(open(path))", ["json.load", "open"]),
+        ("json.load(stream)", ["json.load"]),
+        ("json.loads(stream.readline())", ["json.loads", "stream.readline"]),
+    ],
+)
+def test_python_hoist_rejects_stream_reads_even_when_the_path_is_stable(monkeypatch, expression, calls):
+    snippet = (
+        "def read(path, stream):\n"
+        "    for attempt in range(8):\n"
+        "        try:\n"
+        f"            return {expression}\n"
+        "        except ValueError:\n"
+        "            continue\n"
+    )
+    assert _python_hoist_findings(monkeypatch, snippet, calls) == []
+
+
+def test_python_hoist_rejects_comprehension_bindings_and_outside_decoy(monkeypatch):
+    snippet = (
+        "def read(files, batches):\n"
+        "    base = {schedule.norm_file(f) for f in files}\n"
+        "    for batch in batches:\n"
+        "        other = {schedule.norm_file(f) for f in batch}\n"
+    )
+    assert _python_hoist_findings(monkeypatch, snippet, ["schedule.norm_file"]) == []
+
+
+def test_python_hoist_keeps_stable_parse_at_its_own_line(monkeypatch):
+    snippet = (
+        "def read(paths, payload):\n"
+        "    before = json.loads(payload)\n"
+        "    for path in paths:\n"
+        "        with open(path) as handle:\n"
+        "            row = json.loads(handle.read())\n"
+        "        defaults = json.loads(payload)\n"
+    )
+    (hit,) = _python_hoist_findings(monkeypatch, snippet, ["json.loads", "handle.read"])
+    assert hit["location"] == "reader.py:106"
+    assert "heavyweight parse: json.loads" in hit["evidence"]["matched_patterns"]
+    assert "candidate: handle.read" not in hit["evidence"]["matched_patterns"]
+
 
 # ---- M1: match_line is reported, not function-start ------------------------
 
@@ -337,6 +522,82 @@ def test_finding_omits_context_when_snippet_missing():
 
 
 # ---- M5: sort-then-subscript with full iteration → demoted ----------------
+
+
+def test_php_sort_requires_same_array_boundary_reads(project_factory, monkeypatch):
+    import json
+
+    from click.testing import CliRunner
+
+    from roam.cli import cli
+
+    project = project_factory(
+        {
+            "Report.php": """<?php
+class Report {
+    public function rangeText(array $values): string {
+        sort($values, SORT_STRING);
+        return trim($values[0] . '-' . $values[count($values) - 1]);
+    }
+    public function unrelated($keys, $rows) {
+        sort($keys);
+        return $rows[0];
+    }
+    public function ordered($keys) {
+        sort($keys);
+        $head = $keys[0];
+        foreach ($keys as $item) { display($item); }
+        return $head;
+    }
+    public function both($rows) {
+        sort($rows);
+        return [$rows[0], $rows];
+    }
+    public function comparator($rows) {
+        usort($rows, fn($a, $b) => $a[0] <=> $b[0]);
+        return $rows;
+    }
+    public function method($collection, $rows) {
+        $collection->sort($rows);
+        return $rows[0];
+    }
+    public function reassigned($rows) {
+        sort($rows);
+        $rows = replacement();
+        return $rows[0];
+    }
+}
+function highest($rows) {
+    rsort($rows, SORT_NUMERIC);
+    return $rows[0] ?? null;
+}
+function tail($rows) {
+    sort($rows);
+    return $rows[count($rows) - 1];
+}
+"""
+        }
+    )
+    monkeypatch.chdir(project)
+    args = ["--json", "algo", "--task", "sort-to-select", "--limit", "0"]
+    result = CliRunner().invoke(cli, args)
+    assert result.exit_code == 0, result.output
+    data = json.loads(result.stdout)
+    assert not data["summary"]["partial_success"]
+    hits = data["findings"]
+    assert sorted(f["location"] for f in hits) == ["Report.php:36", "Report.php:4", "Report.php:40"]
+    details = {f["location"]: f["evidence"]["selection"] for f in hits}
+    assert details["Report.php:4"]["position"] == "boundaries"
+    assert details["Report.php:4"]["mode"] == "SORT_STRING"
+    assert details["Report.php:36"]["position"] == "first"
+    assert details["Report.php:36"]["mode"] == "SORT_NUMERIC"
+    assert details["Report.php:36"]["reverse"]
+    assert details["Report.php:40"]["position"] == "last"
+    assert details["Report.php:40"]["mode"] == "SORT_REGULAR"
+    for hit in hits:
+        assert hit["review_only"] and not hit["suggested_way"]
+        assert hit["evidence"]["selection"]["in_place"]
+        assert hit["evidence"]["selection"]["candidate"] is None
 
 
 def test_iteration_after_sort_re_recognises_map_chain():

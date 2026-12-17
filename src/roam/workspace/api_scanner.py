@@ -5,12 +5,27 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
 # Regex to extract URL path from a source line
 _URL_RE = re.compile(r"""[('"`](/[a-zA-Z0-9/_\-{}.]+)[)'"`]""")
+
+# A generic argument list can be multiline and contain nested angle brackets.
+# Use a cheap method-name gate and let the grammar find the first argument.
+_CLIENT_METHOD = re.compile(
+    rb"(?<![\w$])(?:api|axios|http|client|\$fetch|useFetch|useLazyFetch|fetch)"
+    rb"\s*\.\s*(get|post|put|delete|patch)\s*(?=[<(])",
+    re.IGNORECASE,
+)
+_LARAVEL = re.compile(rb"\bRoute\s*::", re.IGNORECASE)
+
+
+def _call_key(record: dict[str, Any]) -> tuple:
+    return (record["file_path"], record["line"], record.get("http_method"), record["url_pattern"])
+
 
 # HTTP methods for frontend call detection
 _HTTP_METHODS = {"get", "post", "put", "delete", "patch"}
@@ -65,7 +80,7 @@ class _BackendRouteLookup:
     methodless_route_ids: set[int]
 
 
-def scan_frontend_api_calls(repo_db_path: Path, repo_root: Path) -> list[dict[str, Any]]:
+def scan_frontend_api_calls(repo_db_path: Path, repo_root: Path, *, issues=None) -> list[dict[str, Any]]:
     """Scan a frontend repo DB for API call sites.
 
     Looks for references to HTTP methods (get/post/etc.) and extracts
@@ -90,7 +105,7 @@ def scan_frontend_api_calls(repo_db_path: Path, repo_root: Path) -> list[dict[st
 
     try:
         results = _scan_edge_calls(conn, repo_root)
-        _scan_regex_supplement(conn, repo_root, results)
+        _scan_regex_supplement(conn, repo_root, results, issues=issues)
     finally:
         conn.close()
 
@@ -147,42 +162,44 @@ def _scan_edge_calls(conn: sqlite3.Connection, repo_root: Path) -> list[dict[str
         list(_FRONTEND_CALL_NAMES),
     ).fetchall()
 
-    results = []
+    results = {}
     for row in rows:
         call = _edge_row_to_call(row, repo_root)
         if call is not None:
-            results.append(call)
-    return results
+            results.setdefault(_call_key(call), call)
+    return list(results.values())
 
 
-def _scan_regex_supplement(conn: sqlite3.Connection, repo_root: Path, results: list[dict[str, Any]]) -> None:
-    """Regex-scan frontend files for API-path literals the edge scan missed.
+def _scan_regex_supplement(
+    conn: sqlite3.Connection, repo_root: Path, results: list[dict[str, Any]], *, issues=None
+) -> None:
+    """Scan frontend source for API-path literals the edge scan missed.
 
     Catches patterns like ``api.get('/transactions/save')``. Appends new
-    calls to *results* in place, deduplicating by (file_path, line).
+    calls to *results* in place, keeping distinct methods and URLs on the same line.
     """
     file_rows = conn.execute(
         "SELECT id, path FROM files WHERE language IN ('typescript', 'javascript', 'vue', 'tsx', 'jsx')"
     ).fetchall()
 
-    seen_urls = {(r["file_path"], r["line"]) for r in results}
+    seen_urls = {_call_key(r) for r in results}
     for file_row in file_rows:
         fpath = repo_root / file_row["path"]
-        if not fpath.exists():
-            continue
-        _append_new_file_calls(conn, file_row, fpath, seen_urls, results)
+        _append_new_file_calls(conn, file_row, fpath, seen_urls, results, issues=issues)
 
 
 def _append_new_file_calls(
     conn: sqlite3.Connection,
     file_row: sqlite3.Row,
     fpath: Path,
-    seen_urls: set[tuple[str, int]],
+    seen_urls: set[tuple],
     results: list[dict[str, Any]],
+    *,
+    issues=None,
 ) -> None:
-    """Append one file's regex-detected calls not already in *seen_urls*."""
-    for call in _scan_file_for_api_calls(fpath, file_row["path"]):
-        key = (call["file_path"], call["line"])
+    """Append one file's source calls not already in *seen_urls*."""
+    for call in _scan_file_for_api_calls(fpath, file_row["path"], issues=issues):
+        key = _call_key(call)
         if key in seen_urls:
             continue
         sym = _enclosing_symbol(conn, file_row["id"], call["line"])
@@ -203,7 +220,7 @@ def _enclosing_symbol(conn: sqlite3.Connection, file_id: int, line: int) -> sqli
     ).fetchone()
 
 
-def scan_backend_routes(repo_db_path: Path, repo_root: Path) -> list[dict[str, Any]]:
+def scan_backend_routes(repo_db_path: Path, repo_root: Path, *, issues=None) -> list[dict[str, Any]]:
     """Scan a backend repo for route definitions.
 
     Supports Laravel (Route::get), Express (router.get), and
@@ -227,9 +244,7 @@ def scan_backend_routes(repo_db_path: Path, repo_root: Path) -> list[dict[str, A
 
         for file_row in file_rows:
             fpath = repo_root / file_row["path"]
-            if not fpath.exists():
-                continue
-            routes = _scan_file_for_routes(fpath, file_row["path"])
+            routes = _scan_file_for_routes(fpath, file_row["path"], issues=issues)
             for route in routes:
                 # Find the handler symbol
                 sym = _enclosing_symbol(conn, file_row["id"], route["line"])
@@ -259,7 +274,11 @@ def match_api_endpoints(
     for call in frontend_calls:
         matches.extend(_matches_preserving_method_fidelity(call, backend_lookup))
 
-    return _dedupe_endpoint_matches_by_best_score(matches)
+    selected = _dedupe_endpoint_matches_by_best_score(matches)
+    counts = Counter(_call_key(match["frontend"]) for match in selected)
+    for match in selected:
+        match["candidate_count"] = counts[_call_key(match["frontend"])]
+    return selected
 
 
 def _matches_preserving_method_fidelity(
@@ -269,6 +288,10 @@ def _matches_preserving_method_fidelity(
     normalized = _normalize_url(call["url_pattern"])
     path_candidate_ids = _route_candidate_ids_without_backend_scan(normalized, backend_lookup)
     candidate_ids = _route_ids_that_preserve_method_fidelity(call, path_candidate_ids, backend_lookup)
+    method = (call.get("http_method") or "").upper()
+    exact = candidate_ids & backend_lookup.route_ids_by_method.get(method, set())
+    if exact:
+        candidate_ids = exact
 
     matches: list[dict[str, Any]] = []
     for route_id in sorted(candidate_ids):
@@ -296,10 +319,8 @@ def _dedupe_endpoint_matches_by_best_score(matches: list[dict[str, Any]]) -> lis
     seen: dict[tuple, dict] = {}
     for m in matches:
         key = (
-            m["frontend"]["file_path"],
-            m["frontend"]["line"],
-            m["backend"]["file_path"],
-            m["backend"]["line"],
+            _call_key(m["frontend"]),
+            _call_key(m["backend"]),
         )
         if key not in seen or m["score"] > seen[key]["score"]:
             seen[key] = m
@@ -307,14 +328,9 @@ def _dedupe_endpoint_matches_by_best_score(matches: list[dict[str, Any]]) -> lis
     return sorted(seen.values(), key=lambda m: m["score"], reverse=True)
 
 
-def _call_keys_with_backend_evidence(matches: list[dict[str, Any]]) -> set[tuple[str, int]]:
+def _call_keys_with_backend_evidence(matches: list[dict[str, Any]]) -> set[tuple]:
     """Return frontend call keys that already have at least one route match."""
-    matched_call_keys: set[tuple[str, int]] = set()
-    for match in matches:
-        frontend = match.get("frontend", {})
-        key = (frontend.get("file_path", ""), frontend.get("line", 0))
-        matched_call_keys.add(key)
-    return matched_call_keys
+    return {_call_key(m["frontend"]) for m in matches}
 
 
 def _reason_preserving_route_locality(
@@ -332,7 +348,7 @@ def _reason_preserving_route_locality(
         method_list = ", ".join(backend_methods) if backend_methods else "?"
         return (
             "method_mismatch",
-            f"backend route `{call['url_pattern']}` exists but accepts {method_list}, not {call_method or '?'}",
+            f"scanned candidates for `{call['url_pattern']}` have methods {method_list}, requested {call_method or '?'}",
         )
 
     segs = _url_segments(normalized_url)
@@ -341,14 +357,14 @@ def _reason_preserving_route_locality(
         prefix_key = "/" + segs[0]
         return (
             "path_variable_mismatch",
-            f"no backend route matches `{call['url_pattern']}` for method "
+            f"no scanned route matches `{call['url_pattern']}` for method "
             f"{call_method or '?'}; closest sibling under `{prefix_key}` "
             f"is `{sample['url_pattern']}`",
         )
 
     return (
         "unknown_path",
-        f"no backend route matches `{call['url_pattern']}` for method {call_method or '?'}",
+        f"no scanned route matches `{call['url_pattern']}` for method {call_method or '?'}",
     )
 
 
@@ -383,7 +399,7 @@ def find_unmatched_calls(
 
     unmatched: list[dict[str, Any]] = []
     for call in frontend_calls:
-        key = (call.get("file_path", ""), call.get("line", 0))
+        key = _call_key(call)
         if key in matched_call_keys:
             continue
 
@@ -426,6 +442,8 @@ def build_cross_repo_edges(
     """
     count = 0
     for m in matched:
+        if m.get("candidate_count", 1) != 1:
+            continue
         fe = m["frontend"]
         be = m["backend"]
 
@@ -648,6 +666,20 @@ def _extract_url_from_source(file_path: Path, line_num: int | None) -> str | Non
         if line_num <= 0 or line_num > len(lines):
             return None
         line = lines[line_num - 1]
+        # The source scanner owns direct client methods. A line-wide regex
+        # can otherwise promote a path in a later option to the request URL.
+        if file_path.suffix.lower() in {
+            ".ts",
+            ".tsx",
+            ".js",
+            ".jsx",
+            ".vue",
+            ".mjs",
+            ".cjs",
+            ".mts",
+            ".cts",
+        } and _CLIENT_METHOD.search(line.encode("utf-8")):
+            return None
         m = _URL_RE.search(line)
         return m.group(1) if m else None
     except (OSError, UnicodeDecodeError):
@@ -673,38 +705,75 @@ def _infer_method_from_context(file_path: Path, line_num: int | None) -> str | N
         return None
 
 
-def _scan_file_for_api_calls(file_path: Path, rel_path: str) -> list[dict[str, Any]]:
-    """Scan a source file for API call patterns via regex."""
-    results = []
+def _source_tree(file_path: Path, source: bytes, issues):
+    """Use the indexer's component masking, grammar and TypeScript recovery."""
+    from roam.index.parser import detect_language, parse_file
+    from roam.parser_pack import DownloadError
+
     try:
-        lines = file_path.read_text(encoding="utf-8", errors="replace").splitlines()
-    except (OSError, UnicodeDecodeError):
-        return results
+        tree, _, _ = parse_file(file_path, detect_language(str(file_path)), source=source)
+    except (DownloadError, RuntimeError, ValueError):
+        tree = None
+    if tree is None or tree.root_node.has_error:
+        if issues is not None:
+            issues["incomplete_source_files"] += 1
+    return tree
 
-    api_call_re = re.compile(
-        r"""(?:api|axios|http|client|\$fetch|useFetch|useLazyFetch|fetch)"""
-        r"""\s*\.\s*(get|post|put|delete|patch)\s*\(""",
-        re.IGNORECASE,
-    )
 
-    for i, line in enumerate(lines, 1):
-        m = api_call_re.search(line)
-        if not m:
+def _literal_path(call) -> str | None:
+    """One direct string argument. Never recover a URL from an options object."""
+    args = call.child_by_field_name("arguments")
+    if args is None or args.has_error:
+        return None
+    arg = next((child for child in args.named_children if child.type != "comment"), None)
+    if arg is not None and arg.type == "argument":  # PHP
+        arg = arg.named_children[0] if arg.named_child_count == 1 else None
+    if arg is None or arg.type not in {"string", "encapsed_string", "template_string"}:
+        return None
+    if any(child.type not in {"string_content", "string_fragment"} for child in arg.named_children):
+        return None
+    return arg.text[1:-1].decode("utf-8", errors="replace")
+
+
+def _scan_file_for_api_calls(file_path: Path, rel_path: str, *, issues=None) -> list[dict[str, Any]]:
+    """Match literal client calls, including typed api.get<Page<Row>>(...)."""
+    try:
+        source = file_path.read_bytes()
+    except OSError:
+        if issues is not None:
+            issues["unreadable_source_files"] += 1
+        return []
+    if not _CLIENT_METHOD.search(source):
+        return []
+    tree = _source_tree(file_path, source, issues)
+    if tree is None:
+        return []
+    results = []
+    for match in _CLIENT_METHOD.finditer(source):
+        # The candidate must start at the member's direct receiver. Comments,
+        # template text and a longer chain such as cache.api.get fail this test.
+        member = tree.root_node.descendant_for_byte_range(match.start(), match.end(1))
+        if member is None or member.type != "member_expression" or member.start_byte != match.start():
             continue
-        http_method = m.group(1).upper()
-        url_m = _URL_RE.search(line[m.end() - 1 :])
-        if url_m:
-            results.append(
-                {
-                    "url_pattern": url_m.group(1),
-                    "http_method": http_method,
-                    "file_path": rel_path,
-                    "line": i,
-                    "symbol_id": 0,
-                    "symbol_name": "",
-                }
-            )
-
+        call = member.parent
+        if call is None or call.type != "call_expression" or call.child_by_field_name("function") != member:
+            continue
+        url = _literal_path(call)
+        if not url or not url.startswith("/") or url.startswith("//"):
+            if issues is not None:
+                issues["excluded_client_urls"] += 1
+            continue
+        url = url.split("?", 1)[0].split("#", 1)[0]
+        results.append(
+            {
+                "url_pattern": url,
+                "http_method": match[1].decode("ascii").upper(),
+                "file_path": rel_path,
+                "line": call.start_point[0] + 1,
+                "symbol_id": 0,
+                "symbol_name": "",
+            }
+        )
     return results
 
 
@@ -754,12 +823,77 @@ def _route_record_from_line(line: str, rel_path: str, line_num: int) -> dict[str
     return None
 
 
-def _scan_file_for_routes(file_path: Path, rel_path: str) -> list[dict[str, Any]]:
+def _laravel_prefix(route) -> str | None:
+    """Collect enclosing literal Route::prefix(...)->group(fn) segments."""
+    segments = []
+    node = route.parent
+    while node is not None:
+        if node.type in {"member_call_expression", "scoped_call_expression"}:
+            method = node.child_by_field_name("name")
+            if method is not None and method.text.lower() == b"group":
+                if node.type == "scoped_call_expression":
+                    return None  # Route::group($options, ...): prefix unknown
+                chain = node.child_by_field_name("object")
+                while chain is not None and chain.type in {"member_call_expression", "scoped_call_expression"}:
+                    part = chain.child_by_field_name("name")
+                    if part is not None and part.text.lower() == b"prefix":
+                        prefix = _literal_path(chain)
+                        if prefix is None:
+                            return None
+                        segments.append(prefix.strip("/"))
+                    if chain.type == "scoped_call_expression":
+                        break
+                    chain = chain.child_by_field_name("object")
+                scope = chain.child_by_field_name("scope") if chain is not None else None
+                if scope is None or scope.text.lower() != b"route":
+                    return None
+        node = node.parent
+    return "/".join(s for s in reversed(segments) if s)
+
+
+def _laravel_routes(file_path, rel_path, source, issues):
+    if not _LARAVEL.search(source):
+        return []
+    tree = _source_tree(file_path, source, issues)
+    if tree is None:
+        return []
+    routes = []
+    for match in _LARAVEL.finditer(source):
+        call = tree.root_node.descendant_for_byte_range(match.start(), match.end())
+        if call is None or call.type != "scoped_call_expression" or call.start_byte != match.start():
+            continue
+        method = call.child_by_field_name("name")
+        if method is None:
+            continue
+        verb = method.text.decode("utf-8", errors="replace").lower()
+        if verb not in _HTTP_METHODS and verb not in {"any", "resource", "apiresource"}:
+            continue
+        prefix = _laravel_prefix(call)
+        path = _literal_path(call)
+        if path is None or prefix is None:
+            if issues is not None:
+                issues["excluded_laravel_routes"] += 1
+            continue
+        if prefix:
+            path = "/" + prefix + "/" + path.lstrip("/")
+        routes.append(
+            _route_record(
+                path, "RESOURCE" if verb == "apiresource" else verb.upper(), rel_path, call.start_point[0] + 1
+            )
+        )
+    return routes
+
+
+def _scan_file_for_routes(file_path: Path, rel_path: str, *, issues=None) -> list[dict[str, Any]]:
     """Scan a source file for route definition patterns."""
     results = []
     try:
+        if file_path.suffix.lower() == ".php":
+            return _laravel_routes(file_path, rel_path, file_path.read_bytes(), issues)
         lines = file_path.read_text(encoding="utf-8", errors="replace").splitlines()
     except (OSError, UnicodeDecodeError):
+        if issues is not None:
+            issues["unreadable_source_files"] += 1
         return results
 
     for i, line in enumerate(lines, 1):
@@ -777,7 +911,7 @@ def _normalize_url(url: str) -> str:
     to a common form.
     """
     # Strip leading /api/ or /api/v1/ etc.
-    normalized = re.sub(r"^/api(?:/v\d+)?", "", url)
+    normalized = re.sub(r"^/api(?:/v\d+)?(?=/|$)", "", url)
     if not normalized.startswith("/"):
         normalized = "/" + normalized
     # Convert {param}, ${param}, :param to [*]

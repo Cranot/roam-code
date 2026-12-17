@@ -1050,7 +1050,7 @@ def _closest_anchor_hint(
     *,
     threshold: float = _ANCHOR_DID_YOU_MEAN_THRESHOLD,
 ) -> tuple[str, float] | None:
-    """Return ``(closest_slug, similarity)`` if any candidate clears the threshold.
+    """Return ``(closest_slug, similarity)`` for a unique best match above the threshold.
 
     Combines two signals and takes the max:
 
@@ -1079,12 +1079,15 @@ def _closest_anchor_hint(
         token_score = 0.0
         if needle_tokens and anchor_tokens:
             inter = len(needle_tokens & anchor_tokens)
-            union = len(needle_tokens | anchor_tokens)
+            union = len(needle_tokens) + len(anchor_tokens) - inter
             token_score = inter / union
         score = max(char_ratio, token_score)
         if score > best_score:
             best_score = score
             best_slug = anchor
+        elif score == best_score:
+            # Set iteration order cannot choose a rewrite. A later higher score can still win.
+            best_slug = None
     if best_slug is None or best_score < threshold:
         return None
     return best_slug, best_score

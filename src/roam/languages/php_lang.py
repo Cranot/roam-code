@@ -1,6 +1,27 @@
 from __future__ import annotations
 
+from dataclasses import dataclass, field
+
 from .base import LanguageExtractor
+
+
+@dataclass(slots=True)
+class _ReferenceState:
+    """Class aliases belong to one namespace section of one parse."""
+
+    rows: list[dict] = field(default_factory=list)
+    namespace: str = ""
+    aliases: dict[str, str] = field(default_factory=dict)
+
+    def class_path(self, name: str) -> str:
+        if name.startswith("\\"):
+            return name[1:]
+        first, separator, suffix = name.partition("\\")
+        if first.lower() == "namespace" and separator:
+            name = suffix
+        elif first.lower() in self.aliases:
+            return self.aliases[first.lower()] + separator + suffix
+        return f"{self.namespace}\\{name}" if self.namespace else name
 
 
 class PhpExtractor(LanguageExtractor):
@@ -9,6 +30,8 @@ class PhpExtractor(LanguageExtractor):
     Handles namespaces, use statements, classes, interfaces, traits, enums,
     constructor promotion (PHP 8.0+), and visibility modifiers.
     """
+
+    VERSION = "1.3.0"  # Resolve named static calls, including callbacks in fluent chains.
 
     @property
     def language_name(self) -> str:
@@ -26,11 +49,11 @@ class PhpExtractor(LanguageExtractor):
         return symbols
 
     def extract_references(self, tree, source: bytes, file_path: str) -> list[dict]:
-        refs = []
+        refs = _ReferenceState()
         self._walk_refs(tree.root_node, source, refs, scope_name=None)
-        refs.extend(getattr(self, "_pending_inherits", []))
+        refs.rows.extend(getattr(self, "_pending_inherits", []))
         self._pending_inherits = []
-        return refs
+        return refs.rows
 
     def get_docstring(self, node, source: bytes) -> str | None:
         """PHPDoc: /** ... */ comment before node."""
@@ -476,12 +499,26 @@ class PhpExtractor(LanguageExtractor):
 
     # ---- Reference extraction ----
 
-    def _walk_refs(self, node, source, refs, scope_name):
+    def _walk_refs(self, node, source, refs, scope_name, namespace=None):
         for child in node.children:
+            # A semicolon namespace owns subsequent declarations, which are
+            # siblings in the tree. Leave file-scope imports and calls alone.
+            if child.type == "namespace_definition":
+                refs.namespace = self._named_child_text(child, source) or ""
+                refs.aliases.clear()
+                if child.child_by_field_name("body") is None:
+                    namespace = refs.namespace
+                    continue
             if self._extract_reference_that_owns_recursion(child, source, refs, scope_name):
                 continue
             new_scope = self._scope_that_preserves_reference_owner(child, source, scope_name)
-            self._walk_refs(child, source, refs, new_scope)
+            # Call resolution matches qualified owners. Class-level references
+            # resolve by short name, otherwise a property can steal the edge.
+            if namespace and child.type in ("method_declaration", "function_definition") and new_scope:
+                new_scope = self._nested_reference_scope(namespace, new_scope)
+                self._walk_refs(child, source, refs, new_scope)
+            else:
+                self._walk_refs(child, source, refs, new_scope, namespace)
 
     def _extract_reference_that_owns_recursion(self, node, source, refs, scope_name):
         """Extract terminal reference nodes whose helpers recurse into arguments."""
@@ -493,11 +530,10 @@ class PhpExtractor(LanguageExtractor):
             # Trait use inside class body: use HasFactory, SoftDeletes;
             self._extract_trait_use(node, source, refs, scope_name)
             return True
-        if ntype in (
-            "member_call_expression",
-            "nullsafe_member_call_expression",
-            "nullsafe_member_access_expression",
-        ):
+        if ntype == "nullsafe_member_access_expression":
+            self._extract_nullsafe_read(node, source, refs, scope_name)
+            return True
+        if ntype in ("member_call_expression", "nullsafe_member_call_expression"):
             self._extract_member_call(node, source, refs, scope_name)
             return True
         if ntype == "scoped_call_expression":
@@ -552,62 +588,50 @@ class PhpExtractor(LanguageExtractor):
             return None, None
         path = self.node_text(name_node, source)
         target = path.rsplit("\\", 1)[-1] if "\\" in path else path
-        alias_node = _find_child_type(clause_node, "namespace_aliasing_clause")
+        alias_node = clause_node.child_by_field_name("alias")
         if alias_node:
-            for sub in alias_node.children:
-                if sub.type == "name":
-                    target = self.node_text(sub, source)
-                    break
+            target = self.node_text(alias_node, source)
+        else:
+            legacy = _find_child_type(clause_node, "namespace_aliasing_clause")
+            alias_node = _find_child_type(legacy, "name") if legacy else None
+            if alias_node:
+                target = self.node_text(alias_node, source)
         return target, path
 
     def _extract_use_import(self, node, source, refs, scope_name):
         """Extract `use App\\Models\\User;` and `use App\\Models\\{User, Post};`."""
         line = node.start_point[0] + 1
-        for child in node.children:
+        group = _find_child_type(node, "namespace_use_group")
+        prefix = ""
+        if group:
+            prefix_node = next(
+                (n for n in node.children if n.type in ("namespace_name", "qualified_name", "name")), None
+            )
+            if prefix_node:
+                prefix = self.node_text(prefix_node, source) + "\\"
+        for child in (group or node).children:
             if child.type == "namespace_use_clause":
                 target, path = self._use_clause_target(child, source)
-                if target:
-                    refs.append(
-                        self._make_reference(
-                            target_name=target,
-                            kind="import",
-                            line=line,
-                            source_name=scope_name,
-                            import_path=path,
-                        )
-                    )
-            elif child.type == "namespace_use_group":
-                prefix = ""
-                for sub in node.children:
-                    if sub.type in ("qualified_name", "name"):
-                        prefix = self.node_text(sub, source)
-                        break
-                for sub in child.children:
-                    if sub.type == "namespace_use_clause":
-                        target, short_path = self._use_clause_target(sub, source)
-                        if target:
-                            full_path = f"{prefix}\\{short_path}" if prefix else (short_path or "")
-                            refs.append(
-                                self._make_reference(
-                                    target_name=target,
-                                    kind="import",
-                                    line=line,
-                                    source_name=scope_name,
-                                    import_path=full_path,
-                                )
-                            )
             elif child.type in ("qualified_name", "name"):
                 path = self.node_text(child, source)
-                target = path.rsplit("\\", 1)[-1] if "\\" in path else path
-                refs.append(
-                    self._make_reference(
-                        target_name=target,
-                        kind="import",
-                        line=line,
-                        source_name=scope_name,
-                        import_path=path,
-                    )
+                target = path.rsplit("\\", 1)[-1]
+            else:
+                continue
+            if not target or not path:
+                continue
+            path = prefix + path
+            # PHP keeps class, function and constant imports in different tables.
+            if not any(n.type in ("function", "const") for n in (*node.children, *child.children)):
+                refs.aliases[target.lower()] = path.lstrip("\\")
+            refs.rows.append(
+                self._make_reference(
+                    target_name=path.rsplit("\\", 1)[-1],
+                    kind="import",
+                    line=line,
+                    source_name=scope_name,
+                    import_path=path,
                 )
+            )
 
     def _extract_trait_use(self, node, source, refs, scope_name):
         """Extract `use HasFactory, SoftDeletes;` inside class body."""
@@ -615,7 +639,7 @@ class PhpExtractor(LanguageExtractor):
             if child.type in ("name", "qualified_name"):
                 target = self.node_text(child, source)
                 short = target.rsplit("\\", 1)[-1] if "\\" in target else target
-                refs.append(
+                refs.rows.append(
                     self._make_reference(
                         target_name=short,
                         kind="uses_trait",
@@ -624,13 +648,78 @@ class PhpExtractor(LanguageExtractor):
                     )
                 )
 
+    def _class_refs_in_skipped_expression(self, node, source, refs, scope_name):
+        """Recover static class names without guessing calls on unknown receivers.
+
+        A call handler normally owns only the final call and its arguments.
+        For app(Service::class)->run(), the receiver still references Service.
+        Search only the subtree the handler skips, once per chain.
+        """
+        # A chained receiver can contain a static call inside a callback.
+        if node is None or source.find(b"::", node.start_byte, node.end_byte) < 0:
+            return
+        pending = [(node, scope_name)]
+        while pending:
+            current, owner = pending.pop()
+            if current.type == "class_constant_access_expression":
+                if self._extract_class_constant_ref(current, source, refs, owner):
+                    continue
+            elif current.type == "scoped_call_expression":
+                # This walk already visits the arguments and receiver exactly once.
+                self._record_scoped_call(current, source, refs, owner, named_only=True)
+            owner = self._scope_that_preserves_reference_owner(current, source, owner)
+            pending.extend((child, owner) for child in reversed(current.named_children))
+
+    def _extract_nullsafe_read(self, node, source, refs, scope_name):
+        """A property read isn't a call. Preserve explicit class literals and local method receivers."""
+        self._class_refs_in_skipped_expression(node, source, refs, scope_name)
+        call = node.child_by_field_name("object")
+        if (
+            not scope_name
+            or call is None
+            or call.type not in ("member_call_expression", "nullsafe_member_call_expression")
+        ):
+            return
+        receiver = call.child_by_field_name("object")
+        name_node = call.child_by_field_name("name")
+        if (
+            receiver is None
+            or self.node_text(receiver, source) != "$this"
+            or name_node is None
+            or name_node.type != "name"
+        ):
+            return
+        # A short name alone can turn $request->user()?->id into a call
+        # to an unrelated user() elsewhere. Require a local declaration.
+        body = call.parent
+        while body is not None and body.type != "declaration_list":
+            body = body.parent
+        if body is None or body.parent is None or body.parent.type not in ("class_declaration", "trait_declaration"):
+            return
+        owner = scope_name.rpartition("\\")[0]
+        if not owner or owner.rsplit("\\", 1)[-1] != self._named_child_text(body.parent, source):
+            return
+        name = self.node_text(name_node, source)
+        if any(
+            c.type == "method_declaration" and self._named_child_text(c, source) == name for c in body.named_children
+        ):
+            refs.rows.append(
+                self._make_reference(
+                    target_name=f"{owner}\\{name}",
+                    kind="call",
+                    line=name_node.start_point[0] + 1,
+                    source_name=scope_name,
+                )
+            )
+
     def _extract_member_call(self, node, source, refs, scope_name):
         """Extract $obj->method() calls."""
+        self._class_refs_in_skipped_expression(node.child_by_field_name("object"), source, refs, scope_name)
         name_node = node.child_by_field_name("name")
         if name_node is None:
             return
         name = self.node_text(name_node, source)
-        refs.append(
+        refs.rows.append(
             self._make_reference(
                 target_name=name,
                 kind="call",
@@ -646,25 +735,34 @@ class PhpExtractor(LanguageExtractor):
     def _extract_scoped_call(self, node, source, refs, scope_name):
         """Extract ClassName::method() static calls."""
         scope_node = node.child_by_field_name("scope")
+        self._class_refs_in_skipped_expression(scope_node, source, refs, scope_name)
+        self._record_scoped_call(node, source, refs, scope_name, named_only=False)
+        args = node.child_by_field_name("arguments")
+        if args:
+            self._walk_refs(args, source, refs, scope_name)
+
+    def _record_scoped_call(self, node, source, refs, scope_name, *, named_only):
+        scope_node = node.child_by_field_name("scope")
         name_node = node.child_by_field_name("name")
-        if name_node is None:
+        args = node.child_by_field_name("arguments")
+        if name_node is None or name_node.type != "name" or scope_node is None:
             return
+        # Foo::method(...) creates a callable. Foo::method(...$args) invokes it.
+        as_callable = args is not None and _find_child_type(args, "variadic_placeholder") is not None
         name = self.node_text(name_node, source)
-        if scope_node:
-            scope_text = self.node_text(scope_node, source)
-            if scope_text not in ("self", "static", "parent"):
-                name = f"{scope_text}.{name}"
-        refs.append(
+        if scope_node.type in ("name", "qualified_name", "relative_name"):
+            owner = refs.class_path(self.node_text(scope_node, source))
+            name = f"{owner}.{name}"
+        elif named_only or as_callable or scope_node.type != "relative_scope":
+            return
+        refs.rows.append(
             self._make_reference(
                 target_name=name,
-                kind="call",
+                kind="reference" if as_callable else "call",
                 line=node.start_point[0] + 1,
                 source_name=scope_name,
             )
         )
-        args = node.child_by_field_name("arguments")
-        if args:
-            self._walk_refs(args, source, refs, scope_name)
 
     def _extract_class_constant_ref(self, node, source, refs, scope_name) -> bool:
         """Extract the ``ClassName::class`` constant-expression reference.
@@ -712,7 +810,7 @@ class PhpExtractor(LanguageExtractor):
         short = target.rsplit("\\", 1)[-1] if "\\" in target else target
         if not short:
             return False
-        refs.append(
+        refs.rows.append(
             self._make_reference(
                 target_name=short,
                 kind="reference",
@@ -729,7 +827,7 @@ class PhpExtractor(LanguageExtractor):
             if child.type in ("name", "qualified_name"):
                 target = self.node_text(child, source)
                 short = target.rsplit("\\", 1)[-1] if "\\" in target else target
-                refs.append(
+                refs.rows.append(
                     self._make_reference(
                         target_name=short,
                         kind="call",
@@ -741,6 +839,9 @@ class PhpExtractor(LanguageExtractor):
         args = node.child_by_field_name("arguments")
         if args:
             self._walk_refs(args, source, refs, scope_name)
+        else:
+            # Some PHP grammars leave constructor arguments unlabelled.
+            self._class_refs_in_skipped_expression(_find_child_type(node, "arguments"), source, refs, scope_name)
 
     def _extract_function_call(self, node, source, refs, scope_name):
         """Extract free function calls like helper(), view(), etc."""
@@ -750,9 +851,10 @@ class PhpExtractor(LanguageExtractor):
         name = self.node_text(fn_node, source)
         # Skip variable function calls like $callback()
         if name.startswith("$"):
+            self._class_refs_in_skipped_expression(node, source, refs, scope_name)
             return
         short = name.rsplit("\\", 1)[-1] if "\\" in name else name
-        refs.append(
+        refs.rows.append(
             self._make_reference(
                 target_name=short,
                 kind="call",

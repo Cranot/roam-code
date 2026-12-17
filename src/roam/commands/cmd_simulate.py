@@ -31,7 +31,7 @@ def _empty_metrics_floor() -> dict:
         "layer_violations": 0,
         "modularity": 0.0,
         "fiedler": 0.0,
-        "propagation_cost": 0.0,
+        "propagation_cost": None,
         "god_components": 0,
         "bottlenecks": 0,
         "nodes": 0,
@@ -478,6 +478,7 @@ def _run_simulation(ctx, op_name, apply_fn, op_args_fn):
     ensure_index()
 
     from roam.graph.builder import build_symbol_graph
+    from roam.graph.cycles import _PROPAGATION_COST_NODE_LIMIT
     from roam.graph.simulate import (
         clone_graph,
         compute_graph_metrics,
@@ -590,6 +591,16 @@ def _run_simulation(ctx, op_name, apply_fn, op_args_fn):
         after,
         deltas,
     )
+    skipped = [
+        f"{side}={metrics['nodes']}"
+        for side, metrics in (("before", before), ("after", after))
+        if metrics.get("propagation_cost") is None and (metrics.get("nodes") or 0) > _PROPAGATION_COST_NODE_LIMIT
+    ]
+    if skipped:
+        _w607ef_warnings_out.append(
+            f"simulate_propagation_cost_skipped:limit={_PROPAGATION_COST_NODE_LIMIT}," + ",".join(skipped)
+        )
+        verdict += f". Propagation cost skipped above {_PROPAGATION_COST_NODE_LIMIT} nodes."
     improved, degraded = _simulate_direction_counts(_run_check_ef, deltas)
     facts, next_commands = _simulate_agent_contract_parts(_run_check_ef, verdict, improved, degraded, warnings)
 

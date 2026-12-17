@@ -394,9 +394,7 @@ class TestW805BbbbInvariantsPreserved:
         "--compare comparison block all carry ZERO lineage fields "
         "(no indexed_at / git_head / commit_sha / freshness / staleness / "
         "this_commit / other_commit). A fingerprint captured at commit A is "
-        "structurally indistinguishable from one captured at commit B, and "
-        "--compare emits a real numeric similarity_score (0.98) on bogus "
-        "non-fingerprint JSON input with partial_success=False. Fix: stamp "
+        "structurally indistinguishable from one captured at commit B. Fix: stamp "
         "indexed_at + git_head + roam_version into the exported fingerprint "
         "AND into the capture summary; validate the loaded --compare payload "
         "shape AND disclose other_indexed_at / other_git_head on the "
@@ -505,34 +503,6 @@ class TestFingerprintSnapshotStateDisclosureBug:
             f"summary={summary}, comparison_keys={sorted(cmp_block.keys())}."
         )
 
-    def test_bogus_fingerprint_path_resolution_state(self, fresh_indexed_project, cli_runner, tmp_path):
-        """Pattern-1-V-D variant: ``--compare`` on a JSON file that is NOT
-        a fingerprint (e.g. a bare dict ``{"this": "is not a fingerprint"}``)
-        currently returns ``similarity: 0.98`` with no resolution flag.
-        A fix MUST flag the resolution state of the loaded file."""
-        bogus = tmp_path / "not_a_fingerprint.json"
-        bogus.write_text('{"this": "is not a fingerprint"}', encoding="utf-8")
-        result = _invoke_fingerprint(cli_runner, fresh_indexed_project, "--compare", str(bogus))
-        data = _parse_json(result)
-        summary = data.get("summary") or {}
-        cmp_block = data.get("comparison") or {}
-        # A correct fix would either set partial_success=True, emit an
-        # explicit other_resolution / fingerprint_valid signal, or refuse
-        # to emit similarity_score on a malformed payload.
-        resolution_signal = (
-            summary.get("partial_success") is True
-            or summary.get("other_resolution") in {"invalid", "malformed", "unresolved"}
-            or summary.get("compare_resolution") in {"invalid", "malformed", "unresolved"}
-            or cmp_block.get("other_resolution") in {"invalid", "malformed", "unresolved"}
-            or summary.get("fingerprint_valid") is False
-        )
-        assert resolution_signal, (
-            f"Pattern-1-V-D: --compare on non-fingerprint JSON returned "
-            f"similarity={cmp_block.get('similarity')!r} with no "
-            f"resolution disclosure. summary={summary}, "
-            f"comparison_keys={sorted(cmp_block.keys())}."
-        )
-
     def test_stale_index_capture_discloses_lineage(self, stale_indexed_project, cli_runner):
         """A fingerprint captured against a 30-day-old index MUST disclose
         the stale lineage. Today the envelope is shape-identical to a
@@ -559,6 +529,17 @@ class TestFingerprintSnapshotStateDisclosureBug:
 # Advisory probe (passing today) — documents the current pass-through
 # semantics the fix must preserve.
 # ---------------------------------------------------------------------------
+
+
+def test_bogus_fingerprint_path_resolution_state(fresh_indexed_project, cli_runner, tmp_path):
+    """Keep the unresolved comparison separate from valid current metrics."""
+    bogus = tmp_path / "not_a_fingerprint.json"
+    bogus.write_text('{"this": "is not a fingerprint"}', encoding="utf-8")
+    result = _invoke_fingerprint(cli_runner, fresh_indexed_project, "--compare", str(bogus))
+    data = _parse_json(result)
+    assert data["summary"]["partial_success"] is True
+    assert data["summary"]["compare_resolution"] == "unavailable"
+    assert "comparison" not in data and "similarity_score" not in data["summary"]
 
 
 def test_compare_block_carries_per_metric_today(two_commit_project, cli_runner):

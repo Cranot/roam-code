@@ -82,7 +82,9 @@ class ModuleExports:
         self.cache = {}
         self.instances = set()
         self.class_bases = {}
+        self.forwarded_types = {}
         self.alias_rules = {}
+        self.source_roots = {}
         self.package_entries = {PurePosixPath(k): v for k, v in (package_scopes or {}).items()}
 
     def module_path(self, source_file, module):
@@ -92,9 +94,9 @@ class ModuleExports:
             bases = [posixpath.normpath(posixpath.join(posixpath.dirname(source_file), module))]
         else:
             bases = self._aliased(source_file, module)
-            if not bases and module.startswith("@/"):
-                bases = ["src/" + module[2:]]
-        for base in bases:
+            if bases is None and module.startswith("@/"):
+                return self._source_alias(source_file, module[2:])
+        for base in bases or ():
             found = next((p for p in source_path_candidates(base) if (self.root / p).is_file()), None)
             if found:
                 return found
@@ -103,6 +105,36 @@ class ModuleExports:
 
             return package_self_source(self.root, source_file, module, self.package_entries)
         return None
+
+    def _source_alias(self, source_file, suffix):
+        """Conventional @/ fallback for a source tree or its sibling test tree.
+
+        A nested app can be indexed alongside other apps. Only look along
+        the importer's own ancestry. Without a configured mapping, a second
+        plausible target in an outer source tree is ambiguous.
+        """
+        if any(part in {"", ".", ".."} for part in suffix.split("/")) or "\\" in suffix:
+            return None
+        directory = PurePosixPath(source_file).parent
+        if directory not in self.source_roots:
+            roots = {}
+            for parent in (directory, *directory.parents):
+                if parent.name in {"src", "tests", "test", "__tests__"}:
+                    roots[parent.parent / "src"] = None
+            roots[PurePosixPath("src")] = None
+            self.source_roots[directory] = [p for p in roots if (self.root / p).is_dir()]
+
+        target = None
+        for root in self.source_roots[directory]:
+            paths = source_path_candidates((root / suffix).as_posix())
+            found = next((p for p in paths if (self.root / p).is_file()), None)
+            if target is None:
+                if not found:  # No target in the nearest tree. Do not borrow an outer one.
+                    return None
+                target = found
+            elif found:
+                return None
+        return target
 
     def _aliased(self, source_file, module):
         """Targets of ``compilerOptions.paths`` for ``module``, in the order TypeScript tries them."""
@@ -116,7 +148,7 @@ class ModuleExports:
                 if len(prefix) > best:
                     middle = module[len(prefix) : len(module) - len(suffix)]
                     best, targets = len(prefix), [r.replace("*", middle, 1) for r in replacements]
-        return targets
+        return targets if best >= 0 else None
 
     def _rules_for(self, source_file):
         """Path rules of the nearest tsconfig/jsconfig above the file that has any (``extends`` followed)."""
@@ -183,17 +215,27 @@ class ModuleExports:
         from roam.parser_pack import get_parser
 
         language = detect_language(path)
-        if language not in {"javascript", "typescript", "tsx"}:
+        if language not in {"javascript", "typescript", "tsx", "vue", "svelte"}:
             return exports, stars
         try:
             source = (self.root / path).read_bytes()
+            if language in {"vue", "svelte"}:
+                from roam.languages.js_imports import component_script_source
+
+                source, language = component_script_source(source)
+                if language not in {"typescript", "tsx"}:
+                    return exports, stars
             tree = get_parser(language).parse(source)
         except (OSError, ValueError):
             return exports, stars
 
         from roam.languages.javascript_lang import JavaScriptExtractor
+        from roam.languages.js_module_use import recover_import_type_tree
 
-        self.class_bases[path] = JavaScriptExtractor().class_bases(tree.root_node, source)
+        tree = recover_import_type_tree(source, language, tree)
+        extractor = JavaScriptExtractor()
+        imports = extractor._module_import_bindings(tree.root_node, source)
+        self.class_bases[path] = extractor.class_bases(tree.root_node, source, imports=imports)
 
         def text(node):
             return source[node.start_byte : node.end_byte].decode("utf-8", errors="replace") if node is not None else ""
@@ -244,6 +286,10 @@ class ModuleExports:
                     alias = spec.child_by_field_name("alias") or local
                     if local is not None:
                         add(text(alias), text(local), module)
+                        # import type { A as B } from "m"; export type { B as C }
+                        # Retain this route only for an explicitly exported name.
+                        if module is None and text(local) in imports:
+                            self.forwarded_types[path, text(local)] = imports[text(local)]
             elif "*" in tokens and module:
                 stars.append(module)
             else:
@@ -268,12 +314,16 @@ class ModuleExports:
         self._summary(path)
         return (path, name) in self.instances
 
-    def resolve(self, path, name, visited=frozenset(), *, type_only=False):
+    def resolve(self, path, name, visited=frozenset(), *, type_only=False, namespace=None):
         # None distinguishes unresolved/ambiguous module evidence from a
         # known module which simply does not export this name. Barrels must
         # propagate the former rather than silently select another branch.
         if path is None:
             return None
+        # A component script can explicitly export a type. Its internal
+        # values are not automatically the runtime API of the component.
+        if path.lower().endswith((".vue", ".svelte")) and namespace != "type":
+            return []
         if path in visited:
             return []
         if "." in name:
@@ -296,16 +346,30 @@ class ModuleExports:
                 return None
             local, module = next(iter(identities))
             if module:
-                return self.resolve(self.module_path(path, module), local, visited, type_only=type_only)
+                return self.resolve(
+                    self.module_path(path, module), local, visited, type_only=type_only, namespace=namespace
+                )
             symbols = [s for s in self.by_file.get(path, []) if s.get("qualified_name") == local]
             if type_only:
+                # Receiver owners must be able to declare members.
                 return [s for s in symbols if s.get("kind") in {"class", "interface"}]
+            if namespace == "type":
+                forwarded = self.forwarded_types.get((path, local))
+                if forwarded and not symbols:
+                    origin, imported = forwarded
+                    if imported != "*":
+                        return self.resolve(self.module_path(path, origin), imported, visited, namespace=namespace)
+                return [s for s in symbols if s.get("kind") in {"class", "interface", "type_alias", "enum"}]
             values = [s for s in symbols if s.get("kind") not in {"type_alias", "interface"}]
+            if namespace == "value":
+                return values
             return values or symbols
         if name in {"default", "export="}:
             return []  # export * never forwards a default/export assignment
         for module in stars:
-            branch = self.resolve(self.module_path(path, module), name, visited, type_only=type_only)
+            branch = self.resolve(
+                self.module_path(path, module), name, visited, type_only=type_only, namespace=namespace
+            )
             if branch is None:
                 return None
             found.extend(branch)

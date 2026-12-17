@@ -30,7 +30,7 @@ from roam.output.formatter import ENVELOPE_SCHEMA_VERSION, json_envelope, strip_
 # rank-discrepancy thresholds or the classification labels in
 # ``roam.runtime.hotspots.compute_hotspots`` change meaningfully so
 # consumers can spot rows produced under an older classifier shape.
-HOTSPOTS_DETECTOR_VERSION: str = "1.0.0"
+HOTSPOTS_DETECTOR_VERSION: str = "1.1.0"
 
 # W564: severity ordering now routed through roam.output._severity.severity_rank
 _ENTRYPOINT_HINT = re.compile(
@@ -966,10 +966,16 @@ def hotspots(ctx, sort_runtime, discrepancy, security_mode, danger_mode, persist
         # OTHER raise inside the probe (e.g., malformed row) surfaces
         # via the W607-CP marker AND degrades to ``table_missing``
         # so the named-state path is taken.
+        unmatched_observations = 0
+
         def _probe_runtime_state():
-            row = conn.execute("SELECT COUNT(*) FROM runtime_stats").fetchone()
+            nonlocal unmatched_observations
+            row = conn.execute("SELECT COUNT(*), COUNT(symbol_id) FROM runtime_stats").fetchone()
             if row is None or int(row[0] or 0) == 0:
                 return "no_traces"
+            unmatched_observations = row[0] - row[1]
+            if unmatched_observations:
+                _w607cp_warnings_out.append(f"hotspots_unmatched_observations:{unmatched_observations}")
             return "ready"
 
         try:
@@ -1112,7 +1118,8 @@ def hotspots(ctx, sort_runtime, discrepancy, security_mode, danger_mode, persist
             # call time rather than at function-entry binding.
             from roam.output import sarif as _sarif_mod
 
-            click.echo(_sarif_mod.write_sarif(_sarif_mod.hotspots_to_sarif(items)))
+            doc = _sarif_mod.hotspots_to_sarif(items)
+            click.echo(_sarif_mod.write_sarif(_sarif_mod.with_sarif_disclosures(doc, _w607cp_warnings_out)))
 
         _run_check_cp("serialize_to_sarif", _emit_sarif, default=None)
         return
@@ -1155,7 +1162,9 @@ def hotspots(ctx, sort_runtime, discrepancy, security_mode, danger_mode, persist
     total, upgrades, confirmed, downgrades = _agg
 
     hidden = upgrades
-    verdict = f"{total} runtime hotspots ({hidden} hidden -- static analysis missed them)"
+    verdict = f"{total} runtime hotspots ({hidden} ranked higher at runtime)"
+    if unmatched_observations:
+        verdict += f". Excluded {unmatched_observations} unmatched observations. Run roam why-slow"
 
     if json_mode:
         # W607-CP: ``derive_next_steps`` substrate on the populated
@@ -1180,7 +1189,9 @@ def hotspots(ctx, sort_runtime, discrepancy, security_mode, danger_mode, persist
             envelope_extra["agent_contract"] = {
                 "facts": [
                     verdict,
-                    "no runtime hotspots to report; ingest traces or rerun against a populated dataset",
+                    "Inspect unmatched observations with roam why-slow"
+                    if unmatched_observations
+                    else "No matched symbols in the selected runtime view",
                 ],
             }
         runtime_summary = {
@@ -1189,6 +1200,8 @@ def hotspots(ctx, sort_runtime, discrepancy, security_mode, danger_mode, persist
             "upgrades": upgrades,
             "confirmed": confirmed,
             "downgrades": downgrades,
+            "unmatched_observations": unmatched_observations,
+            "runtime_selection": "max_runtime_score_per_symbol",
         }
         # W607-CP: mirror substrate markers into BOTH the top-level
         # envelope ``warnings_out`` AND ``summary.warnings_out`` so MCP
@@ -1329,7 +1342,7 @@ def hotspots(ctx, sort_runtime, discrepancy, security_mode, danger_mode, persist
         # W978 7th-discipline: bare ``_score_dict["state"]`` /
         # ``_pred_fields["..."]`` lookups (floor dicts guarantee the
         # keys) -- NOT ``.get(..., expensive_default)``.
-        runtime_summary["run_state"] = _score_dict["state"]
+        runtime_summary["run_state"] = "DEGRADED" if unmatched_observations and not total else _score_dict["state"]
         runtime_summary["heat"] = _pred_fields["heat"]
         runtime_summary["commit_count"] = _pred_fields["commit_count"]
         runtime_summary["hottest_files"] = _pred_fields["hottest_files"]
@@ -1398,7 +1411,7 @@ def hotspots(ctx, sort_runtime, discrepancy, security_mode, danger_mode, persist
     click.echo(f"VERDICT: {verdict}\n")
 
     if not items:
-        click.echo("  (no runtime data ingested)")
+        click.echo("  (no matched symbols in the selected runtime view)")
         ns_text = format_next_steps_text(
             suggest_next_steps(
                 "hotspots",
@@ -1445,6 +1458,10 @@ def hotspots(ctx, sort_runtime, discrepancy, security_mode, danger_mode, persist
         err_str = f"err={rs['error_rate'] * 100:.1f}%" if rs["error_rate"] else "err=0%"
 
         click.echo(f"    Runtime: {calls_str} calls, {p99_str}, {err_str} -- ranked #{h['runtime_rank']}")
+        if rs.get("observation_count", 1) > 1:
+            click.echo(
+                f"    Selected {rs['trace_source']!r} by highest score among {rs['observation_count']} observations"
+            )
         click.echo(f"    >> {h['classification']}")
         click.echo()
 

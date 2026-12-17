@@ -3,13 +3,12 @@
 from __future__ import annotations
 
 import logging
-import os
 from functools import lru_cache
 from typing import TYPE_CHECKING
 
 log = logging.getLogger(__name__)
 
-from roam.index.parser import EXTENSION_MAP, GRAMMAR_ALIASES, REGEX_ONLY_LANGUAGES
+from roam.index.parser import EXTENSION_MAP, GRAMMAR_ALIASES, REGEX_ONLY_LANGUAGES, detect_language
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -20,6 +19,10 @@ if TYPE_CHECKING:
 # _EXTENSION_MAP is kept as a module-level name for backward compatibility with
 # any internal code that references it directly, but it is now an alias.
 _EXTENSION_MAP: dict[str, str] = EXTENSION_MAP
+# An extension can have a grammar and a generic extractor without a
+# dedicated language implementation. Named lookup (indexer) and path
+# lookup (change review) must route those files to the same extractor.
+_MAPPED_LANGUAGES = frozenset(EXTENSION_MAP.values())
 
 # JavaScript / TypeScript family — the set of ``files.language`` values whose
 # import graph should be treated as a single TypeScript-like ecosystem.
@@ -138,7 +141,9 @@ def _plugin_language_grammar_aliases():
 
 
 def _is_supported_language(language: str) -> bool:
-    return language in _SUPPORTED_LANGUAGES or language in _plugin_language_extractors()
+    return (
+        language in _MAPPED_LANGUAGES or language in _SUPPORTED_LANGUAGES or language in _plugin_language_extractors()
+    )
 
 
 def get_language_for_file(path: str) -> str | None:
@@ -146,15 +151,7 @@ def get_language_for_file(path: str) -> str | None:
 
     Returns the language name string, or None if unsupported.
     """
-    # Salesforce metadata files: *.cls-meta.xml, *.object-meta.xml, etc.
-    if path.endswith("-meta.xml"):
-        return "sfxml"
-    _, ext = os.path.splitext(path)
-    ext = ext.lower()
-    language = _EXTENSION_MAP.get(ext)
-    if language:
-        return language
-    return _plugin_language_extensions().get(ext)
+    return detect_language(path)
 
 
 def get_ts_language(language: str):

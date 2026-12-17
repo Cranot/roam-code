@@ -130,6 +130,7 @@ class _CacheKeyInputs:
     rules_path: Path
     block_threshold: int
     language_override: str | None
+    external: bool = False
 
     @classmethod
     def _from_loose(
@@ -160,6 +161,9 @@ class _CacheKeyInputs:
         h.update(f"v={CACHE_VERSION}\n".encode())
         h.update(b"analyzer=")
         h.update(_analyzer_fingerprint().encode("utf-8"))
+        # Identical bytes can have different evidence. Only a local Git
+        # change can use pr-risk and resolve the diff against the index.
+        h.update(b"\nscope=external" if self.external else b"\nscope=local")
         h.update(b"\ndiff=")
         h.update((self.diff_text or "").encode("utf-8"))
         h.update(b"\nrules=")

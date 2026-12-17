@@ -75,6 +75,7 @@ from roam.commands.pr_analyze.cache import (
     DEFAULT_CACHE_DIR,
     _cache_key,
     _cache_path,
+    _CacheKeyInputs,
     _load_cache,
     _save_cache,
 )
@@ -318,10 +319,11 @@ def _capture_pr_prep(
     args = ["--json", "pr-prep"]
     tmp_path: str | None = None
     try:
-        if diff_is_external and (diff_text or "").strip():
+        # An explicitly empty patch still owns the scope of this review.
+        if diff_is_external:
             fd, tmp_path = tempfile.mkstemp(suffix=".diff", prefix="roam-pr-prep-")
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                fh.write(diff_text)
+                fh.write(diff_text or "")
             args.extend(["--input", tmp_path])
         elif staged:
             args.append("--staged")
@@ -1529,6 +1531,24 @@ def _determine_verdict(
 # coordinator's cognitive complexity below the project's 99-cc gate.
 
 
+def _qualify_safe_verdict(bundle: dict, index_state: str) -> None:
+    """Keep live and cached recommendations consistent with degraded index evidence."""
+    summary = bundle["summary"]
+    if summary.get("verdict") != "SAFE":
+        return
+    status = "The index is stale" if index_state == "stale" else "Index freshness is unknown"
+    action = "Run `roam index` and repeat the review."
+    reason = f"{status}. {action}"
+    summary.update(verdict="REVIEW", reasons=[reason])
+    rationale = bundle.get("rationale")
+    if isinstance(rationale, dict):
+        rationale.update(
+            summary_text=f"Verdict: **REVIEW**. {reason}",
+            reasons_terse=summary["reasons"],
+            next_steps=[action],
+        )
+
+
 def _cached_analysis_children(payload: dict):
     """Yield nested analysis envelopes that recorded index freshness."""
     for child in payload.values():
@@ -1551,6 +1571,7 @@ def _serve_from_cache(
     gate: bool,
     token_budget: int = 0,
     index_identity: tuple | None = None,
+    external: bool = False,
 ) -> bool:
     """Try the envelope cache. On hit emit the cached output and return True.
 
@@ -1558,7 +1579,10 @@ def _serve_from_cache(
     pipeline. Top-level ``cache_hit`` + ``cache_key`` keys survive the
     json_envelope() ``_meta`` rebuild.
     """
-    key = _cache_key(diff_text, rules_path, block_threshold, language_override, index_identity=index_identity)
+    key = _cache_key(
+        _CacheKeyInputs(diff_text, rules_path, block_threshold, language_override, external),
+        index_identity=index_identity,
+    )
     cached = _load_cache(cache_dir_path, key)
     if cached is None:
         return False
@@ -1590,6 +1614,8 @@ def _serve_from_cache(
         check_query_index_policy(ctx, freshness, warn=True)
         for child in children:
             stamp_query_index_freshness(child, freshness)
+        if freshness.degraded:
+            _qualify_safe_verdict(cached, freshness.state)
     cached["cache_hit"] = True
     cached["cache_key"] = key
     s = cached.get("summary") or {}
@@ -2442,6 +2468,8 @@ def pr_analyze_command(
     # Cache lookup — bypasses pr-prep (the slow part) on hit.
     cache_dir_path = Path(cache_dir) if cache_dir else DEFAULT_CACHE_DIR
     rules_path = Path(rules_file) if rules_file else (Path(".roam") / "rules.yml")
+    external = _diff_source_is_external(_diff_source)
+    empty_external = external and not diff_text.strip()
     index_identity = index_cache_identity() if cache and not _diff_fetch_errors else None
     if index_identity is not None and _serve_from_cache(
         diff_text,
@@ -2454,6 +2482,7 @@ def pr_analyze_command(
         gate=gate,
         token_budget=token_budget,
         index_identity=index_identity,
+        external=external,
     ):
         return
 
@@ -2464,7 +2493,7 @@ def pr_analyze_command(
         high_callers,
         staged=staged,
         diff_text=diff_text,
-        diff_is_external=_diff_source_is_external(_diff_source),
+        diff_is_external=external,
         default={"summary": {}, "error": "capture_pr_prep_w607aa_default"},
     ) or {"summary": {}}
     ai = _run_check(
@@ -2527,6 +2556,9 @@ def pr_analyze_command(
         prep_state = None
         prep_state_reason = ""
         failed_subcommands = []
+    elif empty_external and not _diff_fetch_errors and prep_state is None:
+        prep_state = "no_changes"
+        prep_state_reason = "the supplied patch contains no changes"
 
     # W805-MM: when --diff-from-pr was given but the fetch failed (URL invalid
     # or gh command error), override prep_state so the verdict is NOT "NOCHANGES"
@@ -2645,6 +2677,13 @@ def pr_analyze_command(
     if failed_subcommands:
         bundle["failed_subcommands"] = list(failed_subcommands)
 
+    # External patches can have no applicable local checks. Their index
+    # observation still matters even when no individual check failed.
+    index_meta, degraded = strongest_index_metadata([prep_payload])
+    if degraded:
+        _qualify_safe_verdict(bundle, index_meta["index_state"])
+        verdict, reasons = bundle_summary["verdict"], bundle_summary["reasons"]
+
     # --- Baseline drift detection -----------------------------------------
     base_path = Path(baseline_path) if baseline_path else DEFAULT_BASELINE_PATH
     _drift_result = _run_check(
@@ -2671,7 +2710,8 @@ def pr_analyze_command(
         freshness = project_index_freshness(root, required=True)
         if freshness is not None and index_identity == index_cache_identity(root):
             cache_save_key = _cache_key(
-                diff_text, rules_path, block_threshold, language_override, index_identity=index_identity
+                _CacheKeyInputs(diff_text, rules_path, block_threshold, language_override, external),
+                index_identity=index_identity,
             )
             bundle["_meta"] = {
                 "index_state": freshness.state,

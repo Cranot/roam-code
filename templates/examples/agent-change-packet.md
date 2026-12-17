@@ -15,6 +15,9 @@ change.
 | Branch / range | `[BASE]..[HEAD]` |
 | Target symbol or path | `[SYMBOL_OR_PATH]` |
 | Desired outcome | `[ONE_SENTENCE_OUTCOME]` |
+| Behavior to preserve | `[INPUT → REQUIRED OUTPUT, UNIT AND TOLERANCE OR ERROR]` |
+| Source of that requirement | `[REQUEST / EXAMPLE, OWNER AND REVISION, OR UNKNOWN]` |
+| Allowed difference | `[WHAT MAY CHANGE]` |
 | Out of scope | `[WHAT_THE_AGENT_SHOULD_LEAVE_ALONE]` |
 | Reviewer | `[HUMAN_REVIEWER]` |
 
@@ -101,19 +104,27 @@ Paste the results:
 | Critique findings | `[HIGH / MEDIUM / LOW COUNTS]` |
 | Tests required | `[TEST IDS]` |
 | Tests run | `[COMMANDS + OUTCOME]` |
+| Actual comparison | `[REVISION AND FIELD CHECKED, EXPECTED → OBSERVED, PASS / MISMATCH / UNKNOWN]` |
+| Scope | `[COMPARED / SELECTED / AVAILABLE, OMITTED GROUPS AND FAILED CHECKS]` |
 | PR bundle path | `[PATH]` |
 | Run ledger verification | `[PASS / FAIL]` |
 
 ## Reviewer Handoff
 
-Write this section in plain language.
+Write a short note that another person can use without the original chat.
 
-- What changed:
-- Why the change is safe enough to review:
-- Highest remaining risk:
-- Tests that would catch regression:
-- Files the reviewer should read first:
-- Follow-up issue, if any:
+- Name the change and the first file or definition to inspect.
+- Show one valid example and one plausible mistake the check should catch.
+  Say which examples were actually run. Mark expectations inferred from
+  the old implementation so a reviewer can check them independently.
+- Record what the evidence settles, what remains unknown and the highest risk.
+- Give the next reviewer a command to repeat and say when to reopen the
+  decision, including a change to the requirement alone.
+
+For example, the owner requested `settled` within 0.001. The reference
+row contains `amount=20` and `settled=19`. A passing test of `amount`
+alone leaves the requested check open. A result of 20 for `settled`
+would fail. Keep the two field names visible in the handoff.
 
 ## Disclaimer
 

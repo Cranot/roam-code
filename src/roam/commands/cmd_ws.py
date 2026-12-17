@@ -367,6 +367,7 @@ def _ws_resolve_scan_pair(
     repo_infos: list[dict],
     repo_id_map: dict[str, int],
     json_mode: bool,
+    issues: Counter,
 ) -> tuple[int, int, list, list]:
     """Scan one frontend/backend pair; return (fe_call_count, be_route_count, matches, unmatched)."""
     from roam.workspace.api_scanner import (
@@ -389,28 +390,28 @@ def _ws_resolve_scan_pair(
 
     if not json_mode:
         click.echo(f"Scanning {fe_name} for API calls...", nl=False)
-    fe_calls = scan_frontend_api_calls(fe_info["db_path"], fe_info["path"])
+    fe_calls = scan_frontend_api_calls(fe_info["db_path"], fe_info["path"], issues=issues)
     if not json_mode:
         click.echo(f" {len(fe_calls)} found")
 
     if not json_mode:
         click.echo(f"Scanning {be_name} for routes...", nl=False)
-    be_routes = scan_backend_routes(be_info["db_path"], be_info["path"])
+    be_routes = scan_backend_routes(be_info["db_path"], be_info["path"], issues=issues)
     if not json_mode:
         click.echo(f" {len(be_routes)} found")
 
     if not json_mode:
         click.echo("Matching endpoints...", nl=False)
     matched = match_api_endpoints(fe_calls, be_routes)
+    unmatched = find_unmatched_calls(fe_calls, be_routes, matched)
     if not json_mode:
-        click.echo(f" {len(matched)}/{len(fe_calls)} matched")
+        click.echo(f" {len(fe_calls) - len(unmatched)}/{len(fe_calls)} calls have route candidates")
 
     if matched:
         fe_repo_id = repo_id_map.get(fe_name, 0)
         be_repo_id = repo_id_map.get(be_name, 0)
         build_cross_repo_edges(ws_conn, fe_repo_id, be_repo_id, matched)
 
-    unmatched = find_unmatched_calls(fe_calls, be_routes, matched)
     return len(fe_calls), len(be_routes), matched, unmatched
 
 
@@ -420,6 +421,7 @@ def _ws_resolve_run_scans(
     repo_infos: list[dict],
     repo_id_map: dict[str, int],
     json_mode: bool,
+    issues: Counter,
 ) -> tuple[int, int, int, list, list]:
     """Run scans for every connection; return (fe_calls, be_routes, matched, all_matches, all_unmatched)."""
     total_fe_calls = 0
@@ -428,10 +430,12 @@ def _ws_resolve_run_scans(
     all_matches: list = []
     all_unmatched: list[dict] = []
     for conn_cfg in connections:
-        fe_n, be_n, matches, unmatched = _ws_resolve_scan_pair(ws_conn, conn_cfg, repo_infos, repo_id_map, json_mode)
+        fe_n, be_n, matches, unmatched = _ws_resolve_scan_pair(
+            ws_conn, conn_cfg, repo_infos, repo_id_map, json_mode, issues
+        )
         total_fe_calls += fe_n
         total_be_routes += be_n
-        total_matched += len(matches)
+        total_matched += fe_n - len(unmatched)
         all_matches.extend(matches)
         all_unmatched.extend(unmatched)
     return total_fe_calls, total_be_routes, total_matched, all_matches, all_unmatched
@@ -445,11 +449,11 @@ def _ws_resolve_compute_verdict(
     match_rate = (total_matched / total_fe_calls) if total_fe_calls else 0.0
 
     if total_fe_calls == 0:
-        return "no_frontend_calls", "0 frontend calls discovered; nothing to resolve", False, match_pct, match_rate
+        return "no_frontend_calls", "0 frontend calls discovered", False, match_pct, match_rate
     if total_unmatched == 0:
         return (
             "ok",
-            f"{total_matched}/{total_fe_calls} frontend URLs match (100%); 0 unmatched",
+            f"{total_matched}/{total_fe_calls} observed calls match scanned routes (100%), 0 unmatched",
             False,
             match_pct,
             match_rate,
@@ -457,8 +461,8 @@ def _ws_resolve_compute_verdict(
     return (
         "partial_match",
         (
-            f"{total_matched} of {total_fe_calls} frontend URLs match "
-            f"({match_pct}%); {total_unmatched} unmatched POTENTIAL 404s"
+            f"{total_matched} of {total_fe_calls} observed calls match scanned routes "
+            f"({match_pct}%), {total_unmatched} unmatched"
         ),
         True,
         match_pct,
@@ -468,10 +472,12 @@ def _ws_resolve_compute_verdict(
 
 def _ws_resolve_build_facts(total_fe_calls: int, total_unmatched: int, all_unmatched: list[dict]) -> list[str]:
     """Build flat, concrete-noun-anchored agent_contract.facts (LAW 4, LAW 10)."""
+    if not total_fe_calls:
+        return ["0 frontend calls discovered"]
     if total_unmatched == 0:
-        return [f"All {total_fe_calls} frontend URLs match a backend route"]
+        return [f"All {total_fe_calls} observed calls match scanned routes"]
 
-    facts: list[str] = [f"{total_unmatched} frontend URLs do not match any backend route"]
+    facts: list[str] = [f"{total_unmatched} frontend calls remain unmatched against scanned routes"]
 
     reason_counts = Counter(u["reason"] for u in all_unmatched)
     for reason_name, count in sorted(reason_counts.items(), key=lambda x: -x[1])[:3]:
@@ -512,6 +518,8 @@ def _ws_resolve_emit_json(
     all_unmatched: list[dict],
     facts: list[str],
     next_commands: list[str],
+    issues: Counter,
+    stored_edges: int,
 ) -> None:
     """Emit the ws-resolve JSON envelope."""
     click.echo(
@@ -523,6 +531,12 @@ def _ws_resolve_emit_json(
                     "backend_routes": total_be_routes,
                     "matched": total_matched,
                     "matched_count": total_matched,
+                    "matched_count_definition": "frontend_calls_with_candidates_per_connection",
+                    "ambiguous_calls": total_matched - stored_edges,
+                    "stored_edges": stored_edges,
+                    "scan_omissions": dict(issues),
+                    "candidate_pairs": len(all_matches),
+                    "matches_truncated": len(all_matches) > 50,
                     "unmatched_count": total_unmatched,
                     "match_pct": match_pct,
                     "match_rate": round(match_rate, 4),
@@ -535,8 +549,11 @@ def _ws_resolve_emit_json(
                         "url": m["url_pattern"],
                         "method": m.get("http_method", ""),
                         "frontend_file": m["frontend"]["file_path"],
+                        "frontend_line": m["frontend"]["line"],
+                        "candidate_count": m["candidate_count"],
                         "frontend_symbol": m["frontend"].get("symbol_name", ""),
                         "backend_file": m["backend"]["file_path"],
+                        "backend_line": m["backend"]["line"],
                         "backend_symbol": m["backend"].get("symbol_name", ""),
                         "score": round(m["score"], 2),
                     }
@@ -556,25 +573,27 @@ def _ws_resolve_emit_text(
     verdict: str,
     all_matches: list,
     all_unmatched: list[dict],
-    total_matched: int,
+    stored_edges: int,
     total_unmatched: int,
 ) -> None:
     """Render the ws-resolve text output (verdict, edges, top matches, top unmatched)."""
     click.echo()
     click.echo(f"VERDICT: {verdict}")
-    click.echo(f"Cross-repo edges: {total_matched} api_call edges stored")
+    click.echo(f"Cross-repo edges: {stored_edges} api_call edges stored")
     if all_matches:
         for m in all_matches[:10]:
             method = m.get("http_method", "?")
             url = m["url_pattern"]
             be_sym = m["backend"].get("symbol_name", "?")
-            click.echo(f"  {url:35s} {method:6s} -> {be_sym}")
+            be = m["backend"]
+            status = " (ambiguous)" if m["candidate_count"] > 1 else ""
+            click.echo(f"  {url:35s} {method:6s} -> {be['file_path']}:{be['line']} {be_sym}{status}")
         if len(all_matches) > 10:
             click.echo(f"  (+{len(all_matches) - 10} more)")
 
     if all_unmatched:
         click.echo()
-        click.echo(f"Unmatched: {total_unmatched} URLs (potential 404s)")
+        click.echo(f"{total_unmatched} calls remain unmatched against scanned routes")
         click.echo()
         click.echo("Top unmatched URLs:")
         for u in all_unmatched[:10]:
@@ -605,8 +624,9 @@ def ws_resolve(ctx) -> None:
         clear_cross_edges(ws_conn)
         repo_id_map = _ws_resolve_register_repos(ws_conn, repo_infos)
         connections = _ws_resolve_derive_connections(config, repo_infos, json_mode)
+        issues = Counter()
         total_fe_calls, total_be_routes, total_matched, all_matches, all_unmatched = _ws_resolve_run_scans(
-            ws_conn, connections, repo_infos, repo_id_map, json_mode
+            ws_conn, connections, repo_infos, repo_id_map, json_mode, issues
         )
 
     total_unmatched = len(all_unmatched)
@@ -614,6 +634,15 @@ def ws_resolve(ctx) -> None:
         total_fe_calls, total_matched, total_unmatched
     )
     facts = _ws_resolve_build_facts(total_fe_calls, total_unmatched, all_unmatched)
+    stored_edges = sum(m["candidate_count"] == 1 for m in all_matches)
+    ambiguous = total_matched - stored_edges
+    if ambiguous or issues:
+        partial_success = True
+        state = "partial_match"
+        verdict = f"{total_matched} of {total_fe_calls} observed calls have candidates, {total_unmatched} unmatched, {ambiguous} ambiguous"
+        if issues:
+            verdict += ". Scan limits: " + ", ".join(f"{key}={value}" for key, value in sorted(issues.items()))
+        facts[0] = verdict
     next_commands: list[str] = []
     if total_unmatched > 0:
         next_commands.append("roam --json ws resolve   # see the full unmatched list")
@@ -634,10 +663,12 @@ def ws_resolve(ctx) -> None:
             all_unmatched,
             facts,
             next_commands,
+            issues,
+            stored_edges,
         )
         return
 
-    _ws_resolve_emit_text(verdict, all_matches, all_unmatched, total_matched, total_unmatched)
+    _ws_resolve_emit_text(verdict, all_matches, all_unmatched, stored_edges, total_unmatched)
 
 
 # ---------------------------------------------------------------------------

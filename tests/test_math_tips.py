@@ -121,6 +121,18 @@ class TestAllTasksHaveTips:
 class TestLanguageTipVariety:
     """Test that different languages produce different tips for key tasks."""
 
+    def test_review_tips_keep_language_options_and_preconditions(self):
+        from roam.catalog.tasks import get_tip
+
+        for task, ways, language, tool, check in [
+            ("nested-lookup", ("hash-join", "nested-iteration"), "ts", "Map", "every match"),
+            ("sort-to-select", ("direct-select", "full-sort"), "go", "container/heap", "ties"),
+            ("loop-invariant-call", ("hoisted", "repeated-call"), "rust", "borrow", "effects"),
+        ]:
+            option, original = (get_tip(task, way, language) for way in ways)
+            assert tool in option and check in option
+            assert original == option
+
     def test_memoization_tips_differ_by_language(self):
         from roam.catalog.tasks import get_tip
 

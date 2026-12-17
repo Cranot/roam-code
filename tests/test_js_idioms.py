@@ -23,6 +23,105 @@ def _hits(regex, code):
     return list(regex.finditer(_strip_js_strings_and_comments(code)))
 
 
+@pytest.mark.parametrize(
+    ("language", "text", "basis"),
+    [
+        ("javascript", "const s = 'x:y';\n  s.split(':')[0]", "const_string_literal"),
+        ("typescript", r"function head(s: string) { return s.split('\n')[0] }", "string_parameter"),
+        ("tsx", 'const head = (s: string) => s.split(" · ")[0]', "string_parameter"),
+        ("vue", '<script lang="ts">/* α */ const f = (s: string) => s.split("/")[0]</script>', "string_parameter"),
+        ("svelte", '<script>const s = "x"; s.split("::")[0]</script>', "const_string_literal"),
+        (
+            "typescript",
+            "function tokens(): string[] { return ['x:y'] }\n"
+            "const rows = tokens();\nfor (const s of rows) console.log(s.split(':')[0])",
+            "string_array_return",
+        ),
+    ],
+)
+def test_first_field_sites_preserve_source_bytes(language, text, basis):
+    import hashlib
+
+    from roam.catalog.js_idioms import first_field_sites
+
+    before = text[: text.index("s.split")]
+    literal = text.split("s.split(", 1)[1].split(")", 1)[0].encode()
+    assert list(first_field_sites(text, language)) == [
+        (
+            before.count("\n") + 1,
+            len(before.rsplit("\n", 1)[-1].encode()) + 1,
+            "s",
+            basis,
+            hashlib.sha256(literal).hexdigest(),
+        )
+    ]
+
+
+@pytest.mark.parametrize(
+    "expression",
+    [
+        "s.split()[0]",
+        "s.split('')[0]",
+        "s.split('\\\n')[0]",
+        "s.split(/:/)[0]",
+        "s.split(sep)[0]",
+        "s.split(':', 1)[0]",
+        "s.split(':')[1]",
+        "s.split(':')[0] = 4",
+        "delete s.split(':')[0]",
+        "s.split(':')[0]++",
+        "s.split(':')[i]",
+        "s?.split(':')[0]",
+        "s.split?.(':')[0]",
+        "s.split(':')?.[0]",
+        "s['split'](':')[0]",
+        "obj.s.split(':')[0]",
+        "s = other; s.split(':')[0]",
+        "({s} = other); s.split(':')[0]",
+        "items.map(s => s.split(':')[0])",
+        "{ const s = tokenizer; s.split(':')[0] }",
+        "const example = \"s.split(':')[0]\"",
+    ],
+)
+def test_first_field_sites_require_direct_stable_string_access(expression):
+    from roam.catalog.js_idioms import first_field_sites
+
+    assert not list(first_field_sites(f"function f(s: string) {{ {expression} }}", "typescript"))
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "function f(s) { return s.split(':')[0] }",
+        "function f(s: Tokenizer) { return s.split(':')[0] }",
+        "function f(s: string | Tokenizer) { return s.split(':')[0] }",
+        "const s = { split() { return [1] } }; s.split(':')[0]",
+        "const rows = load(); for (const s of rows) s.split(':')[0]",
+        "function load(): Token[] { return [] } const rows = load(); for (const s of rows) s.split(':')[0]",
+        "function load(): string[] { return [] } const rows = load(); rows[0] = obj; for (const s of rows) s.split(':')[0]",
+    ],
+)
+def test_first_field_sites_skip_unknown_or_custom_receivers(text):
+    from roam.catalog.js_idioms import first_field_sites
+
+    assert not list(first_field_sites(text, "typescript"))
+
+
+@pytest.mark.parametrize("body", ["s = custom; s.split(':')[0]", "with (obj) { s.split(':')[0] }"])
+def test_first_field_sites_reject_unstable_literal_binding(body):
+    from roam.catalog.js_idioms import first_field_sites
+
+    assert not list(first_field_sites(f"const s = 'x:y'; {body}", "javascript"))
+
+
+def test_first_field_sites_check_only_parseable_inline_scripts():
+    from roam.catalog.js_idioms import first_field_sites
+
+    assert not list(first_field_sites("<template>{{ s.split(':')[0] }}</template>", "vue"))
+    with pytest.raises(ValueError, match="syntax"):
+        list(first_field_sites("const s = 'a'; s.split(':')[0", "javascript"))
+
+
 # ---- stripping --------------------------------------------------------------
 
 
@@ -165,6 +264,7 @@ def test_js_scope_setter_is_named_for_js_and_independent_from_python():
 def test_js_pack_is_on_the_runtime_and_cli_surface():
     """The three detectors.py integration sites: runtime generator + surface."""
     from roam.catalog.detectors import _iter_registered_detectors, list_detector_surface
+    from roam.languages import JS_FAMILY_LANGUAGES
 
     runtime_ids = {t for t, _w, _f in _iter_registered_detectors()}
     assert "js-shift-in-loop" in runtime_ids
@@ -173,8 +273,199 @@ def test_js_pack_is_on_the_runtime_and_cli_surface():
     js_entries = [e for e in list_detector_surface() if e.get("source") == "js_idioms"]
     assert len(js_entries) == 5
     for e in js_entries:
-        assert e["languages"] == ("javascript", "typescript")
+        assert e["languages"] == JS_FAMILY_LANGUAGES
         assert e["version"]  # detector_version falls back to DEFAULT_VERSION
+
+
+def test_js_cli_discovery_matches_indexed_languages(project_factory, monkeypatch):
+    import json
+
+    from click.testing import CliRunner
+
+    from roam.cli import cli
+    from roam.languages import JS_FAMILY_LANGUAGES
+
+    code = "function duplicate(row) {\n  return JSON.parse(\n    JSON.stringify(row));\n}\n"
+    project = project_factory(
+        {
+            "src/example.js": code,
+            "src/module.mts": code,
+            "src/panel.tsx": code,
+            "src/App.vue": f'<script lang="ts">\n{code}</script>\n',
+            "src/Page.svelte": f"<script>\n{code}</script>\n",
+            "src/Comment.vue": "<!-- JSON.parse(JSON.stringify(row)) --><template>Guide</template>",
+            "src/Hint.svelte": "<style>/* helper */</style><!-- JSON.parse(JSON.stringify(row)) -->",
+            "src/other.py": "def duplicate(row):\n    return JSON.parse(JSON.stringify(row))\n",
+            "src/other.php": "<?php function duplicate() { return 'JSON.parse(JSON.stringify(row))'; }",
+        }
+    )
+    monkeypatch.chdir(project)
+
+    def run(*args):
+        result = CliRunner().invoke(cli, ["--budget", "0", "--json", "algo", *args])
+        assert result.exit_code == 0, result.output
+        data = json.loads(result.stdout)
+        assert not data["summary"].get("partial_success")
+        return data
+
+    report = run("--task", "js-json-deepclone", "--limit", "0")
+    hits = report["findings"]
+    assert sorted(hit["language"] for hit in hits) == ["javascript", "svelte", "tsx", "typescript", "vue"]
+    assert "review" in report["summary"]["verdict"].lower()
+    for hit in hits:
+        assert hit["review_only"]
+        assert "quadratic" not in hit["reason"]
+        assert "structuredClone" in hit["tip"] and "DataCloneError" in hit["tip"]
+        assert hit["tip"] in hit["evidence_path"]
+        assert "modern equivalent" not in hit["fix"]
+    text = CliRunner().invoke(cli, ["algo", "--task", "js-json-deepclone"])
+    assert text.exit_code == 0, text.output
+    assert "DataCloneError" in text.output and "Fix:" not in text.output
+    by_task = {entry["task_id"]: set(entry["languages"]) for entry in run("--list-detectors")["detectors"]}
+    (task,) = run("--list-tasks", "--task", "js-json-deepclone")["tasks"]
+    assert by_task["js-json-deepclone"] == set(task["languages"]) == set(JS_FAMILY_LANGUAGES)
+    assert by_task["serial-await-loop"] == by_task["useeffect-missing-deps"] == set(JS_FAMILY_LANGUAGES)
+    assert by_task["async-blocking-sleep"] == {"python"}
+    from roam.languages.registry import get_language_for_file, get_supported_languages
+
+    # Detector metadata must join to indexed identifiers. JSX is also a
+    # legacy files.language label. The C# grammar spelling is not one.
+    indexed = set(get_supported_languages()) | {"jsx"}
+    assert get_language_for_file("Program.cs") in by_task["io-in-loop"]
+    assert set().union(*by_task.values()) <= indexed
+
+
+def test_clone_review_reaches_vue_input_without_guessing_from_dot_value(project_factory, monkeypatch):
+    import json
+
+    from click.testing import CliRunner
+
+    from roam.cli import cli
+
+    wrapper = "const copy = <T extends object>(value: T) => JSON.parse(JSON.stringify(value)) as T\n"
+    sample = (
+        "import {ref as box} from 'vue'\n" + wrapper + "function state() {\n"
+        "  const stored = box(load()) as Ref<Row>\n"
+        "  return {stored, reset: () => {}}\n"
+        "}\n"
+        "function render() {\n"
+        "  const holder = state()\n"
+        "  const {stored} = holder\n"
+        "  return () => copy(stored.value)\n"
+        "}\n"
+    )
+    direct = (
+        '<template>π</template>\n<script setup lang="ts">\n'
+        "import {reactive as track} from 'vue'\n" + wrapper + "const row = track({code: 1})\n"
+        "const snapshot = copy(row)\n"
+        "</script>"
+    )
+    project = project_factory(
+        {
+            "state.ts": sample,
+            "Panel.vue": direct,
+            "plain.js": "import {ref} from 'vue'\nconst copy = x => JSON.parse(JSON.stringify(x))\n"
+            "const state = ref(load())\ncopy(state.value)\n",
+            "foreign.ts": sample.replace("'vue'", "'./other'"),
+            "type.ts": sample.replace("import {ref", "import {type ref"),
+            "shadow.ts": sample.replace("render()", "render(copy: Clone)"),
+            "helper.ts": sample.replace("state() {", "state(box: Loader) {"),
+            "unrelated.ts": sample.replace("copy(stored.value)", "other(stored.value)"),
+            "different.ts": sample.replace("stringify(value)", "stringify(config)"),
+            "guard.ts": sample.replace(
+                "  return {stored,", "  if (missing()) return {stored: fallback}\n  return {stored,"
+            ),
+            "changed.ts": sample.replace("  const {stored}", "  holder.stored = mock\n  const {stored}"),
+            "switched.ts": sample.replace("  const holder = state()", "  state = other\n  const holder = state()"),
+            "duplicate.ts": sample.replace("  return {stored,", "  return {stored, ['stored']: fallback,"),
+            "sameStatement.ts": sample.replace("  const {stored}", "  const swap = (holder.stored = mock), {stored}"),
+            "async.ts": sample.replace("function state()", "async function state()"),
+            "unrelatedValue.ts": sample.replace("copy(stored.value)", "copy(stored)"),
+            "unknown.ts": sample.replace(
+                "render() {\n  const holder = state()", "render(holder: ReturnType<typeof state>) {"
+            ),
+            "local.ts": sample.replace("() => copy(stored.value)", "(stored: Input) => copy(stored.value)"),
+            "lookalike.ts": sample.replace("import {ref", "import {shallowRef"),
+            "custom.ts": "import JSON from './custom'\n" + sample,
+        }
+    )
+    monkeypatch.chdir(project)
+    args = ["algo", "--task", "js-json-deepclone", "--limit", "0"]
+    result = CliRunner().invoke(cli, ["--budget", "0", "--json", *args])
+    assert result.exit_code == 0, result.output
+    report = json.loads(result.stdout)
+    assert not report["summary"].get("partial_success")
+    hits = {hit["location"]: hit for hit in report["findings"]}
+    assert len(hits) == 20
+    observed = {
+        loc: hit["evidence"]["vue_copy_input"] for loc, hit in hits.items() if "vue_copy_input" in hit["evidence"]
+    }
+    assert set(observed) == {"state.ts:2", "Panel.vue:4", "plain.js:2"}
+    assert observed["state.ts:2"] == {
+        "wrapper": "copy",
+        "argument": "stored.value",
+        "call_line": 10,
+        "factory": "state",
+        "api": "ref",
+        "origin_line": 4,
+    }
+    assert observed["Panel.vue:4"] == {
+        "wrapper": "copy",
+        "argument": "row",
+        "call_line": 6,
+        "api": "reactive",
+        "origin_line": 5,
+    }
+    assert observed["plain.js:2"]["call_line"] == 4
+    for loc, site in observed.items():
+        assert hits[loc]["review_only"]
+        assert hits[loc]["tip"] in hits[loc]["evidence_path"]
+        assert f"copy({site['argument']})" in hits[loc]["tip"]
+    text = CliRunner().invoke(cli, args)
+    assert text.exit_code == 0, text.output
+    assert "copy(stored.value) at line 10" in text.output
+    assert "copy(row) at line 6" in text.output
+
+
+def test_js_runtime_gates_expensive_work_per_file(tmp_path, monkeypatch):
+    import sqlite3
+    from contextlib import closing
+
+    from roam.catalog import js_idioms as js
+    from roam.languages import JS_FAMILY_LANGUAGES
+
+    counts = {"strip": 0, "symbols": 0}
+    strip = js._strip_js_strings_and_comments
+    symbols = js._line_to_symbol
+
+    def count_strip(text):
+        counts["strip"] += 1
+        return strip(text)
+
+    def count_symbols(conn, file_id):
+        counts["symbols"] += 1
+        return symbols(conn, file_id)
+
+    monkeypatch.setattr(js, "_strip_js_strings_and_comments", count_strip)
+    monkeypatch.setattr(js, "_line_to_symbol", count_symbols)
+    with closing(sqlite3.connect(":memory:")) as conn:
+        conn.execute("CREATE TABLE files (id INTEGER PRIMARY KEY, path TEXT, language TEXT)")
+        conn.execute(
+            "CREATE TABLE symbols (id INTEGER, file_id INTEGER, name TEXT, line_start INTEGER, line_end INTEGER)"
+        )
+        for i, lang in enumerate(JS_FAMILY_LANGUAGES, 1):
+            path = tmp_path / f"source-{i}"
+            path.write_text("function f() { return 1 }\n")
+            conn.execute("INSERT INTO files VALUES (?, ?, ?)", (i, str(path), lang))
+        path = tmp_path / "source.js"
+        path.write_text(
+            "function f(x) {\n  // arr.shift()\n  return JSON.parse(/* comment */\n    JSON.stringify(x))\n}\n"
+        )
+        conn.execute("INSERT INTO files VALUES (100, ?, 'javascript')", (str(path),))
+        conn.execute("INSERT INTO symbols VALUES (1, 100, 'f', 1, 5)")
+        hits = [hit for _, _, detect in js.JS_IDIOM_DETECTORS for hit in detect(conn)]
+        assert [(hit["task_id"], hit["location"]) for hit in hits] == [("js-json-deepclone", f"{path}:3")]
+        assert counts == {"strip": 2, "symbols": 1}
 
 
 # ---- end-to-end against a real temp .js file ---------------------------------

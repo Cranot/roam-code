@@ -596,7 +596,7 @@ def test_build_review_suggestions_returns_none_on_empty_input():
 
 
 def test_build_review_suggestions_emits_block_when_recurring_detector_present():
-    """Recurring detector class → all four suggestion parts populated."""
+    """Recurring findings can justify a patch review without implying a policy."""
     from roam.commands.cmd_pr_replay import _build_review_suggestions
 
     by_detector = [
@@ -634,12 +634,9 @@ def test_build_review_suggestions_emits_block_when_recurring_detector_present():
     assert "layer-violation" in classes
     assert "intent" not in classes  # one-off, not recurring
 
-    # suggested_roam_rules_yml is a string with copy-pasteable rules
-    yml = out["suggested_roam_rules_yml"]
-    assert isinstance(yml, str)
-    assert "rules:" in yml
-    assert "gate-clones-not-edited" in yml
-    assert "gate-no-layer-violations" in yml
+    # Neither a clone count nor a layer count supplies a forbidden target.
+    assert "suggested_roam_rules_yml" not in out
+    assert "suggested_rules_cover_detectors" not in out
 
     # suggested_ci_gates lists concrete `roam <cmd>` invocations w/ rationale
     gates = out["suggested_ci_gates"]
@@ -649,7 +646,7 @@ def test_build_review_suggestions_emits_block_when_recurring_detector_present():
         assert "rationale" in gate and gate["rationale"]
     # Umbrella gate is appended
     gate_strs = {g["gate"] for g in gates}
-    assert "roam critique --ci" in gate_strs
+    assert gate_strs == {"roam critique --input review.patch"}
 
     # what_review_would_have_blocked includes the high-severity commit only
     blocked = out["what_review_would_have_blocked"]
@@ -781,9 +778,9 @@ def test_pr_replay_envelope_emits_review_suggestions_when_data_present():
     recurring_classes = {r["class"] for r in block["recurring_risk_classes"]}
     assert "clones-not-edited" in recurring_classes
 
-    # YAML preview present (we have templates for both recurring classes)
-    assert "suggested_roam_rules_yml" in block
-    assert "gate-clones-not-edited" in block["suggested_roam_rules_yml"]
+    assert "suggested_roam_rules_yml" not in block
+    assert block["recurring_risk_classes"][0]["example_commits"] == ["abc1234", "ff09abc"]
+    assert block["suggested_ci_gates"][0]["gate"] == "roam critique --input review.patch"
 
     # Blocked PRs are the high-severity ones only
     blocked_shas = {b["sha"] for b in block["what_review_would_have_blocked"]}

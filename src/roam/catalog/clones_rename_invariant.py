@@ -52,9 +52,7 @@ LAW-4 anchors used by the verdict / fact strings: ``clones``, ``pairs``,
 
 from __future__ import annotations
 
-import bisect
 import math
-import re
 import sqlite3
 import sys
 from collections import Counter, defaultdict
@@ -104,11 +102,6 @@ _CLONE_SCAN_GRAMMAR_ALIASES = {
     "aura": "html",
     "visualforce": "html",
 }
-
-_SFC_SCRIPT_PATTERN = re.compile(
-    r"<script(\s[^>]*)?>.*?</script>",
-    re.DOTALL,
-)
 
 
 @dataclass
@@ -190,32 +183,9 @@ def _node_type_vector(node) -> tuple[Counter[str], int]:
 
 
 def _preserve_sfc_script_lines_for_clone_scan(source: bytes) -> tuple[bytes, str]:
-    """Extract SFC script lines while keeping function locations stable."""
-    text = source.decode("utf-8", errors="replace")
-    lines = text.split("\n")
-    language = "javascript"
-    script_line_flags = [False] * len(lines)
-    newline_offsets = [i for i, ch in enumerate(text) if ch == "\n"]
+    from roam.languages.js_imports import component_script_source
 
-    for match in _SFC_SCRIPT_PATTERN.finditer(text):
-        attrs = match.group(1) or ""
-        if 'lang="ts"' in attrs or "lang='ts'" in attrs or 'lang="tsx"' in attrs:
-            language = "typescript"
-
-        block = match.group(0)
-        opening_tag_end = block.index(">") + 1
-        closing_tag_start = block.rfind("</script>")
-        content_start = bisect.bisect_left(newline_offsets, match.start() + opening_tag_end) + 1
-        content_end = bisect.bisect_left(
-            newline_offsets,
-            match.start() + closing_tag_start,
-        )
-
-        for idx in range(content_start, min(content_end, len(lines))):
-            script_line_flags[idx] = True
-
-    processed = "\n".join(line if script_line_flags[idx] else "" for idx, line in enumerate(lines))
-    return processed.encode("utf-8"), language
+    return component_script_source(source)
 
 
 def _parse_for_catalog_isolated_clone_scan(path: Path, language: str | None):
@@ -238,12 +208,16 @@ def _parse_for_catalog_isolated_clone_scan(path: Path, language: str | None):
     except UnicodeDecodeError:
         source.decode("latin-1")
 
+    from roam.parser_pack import LanguageNotFoundError, get_parser, has_language
+
     if language in ("vue", "svelte"):
-        source, language = _preserve_sfc_script_lines_for_clone_scan(source)
+        try:
+            source, language = _preserve_sfc_script_lines_for_clone_scan(source)
+        except (LanguageNotFoundError, LookupError, ValueError) as exc:
+            print(f"[rename-invariant-clones] script unavailable for {path}: {exc}", file=sys.stderr)  # noqa: T201
+            return None
 
     grammar = _CLONE_SCAN_GRAMMAR_ALIASES.get(language, language)
-
-    from roam.parser_pack import LanguageNotFoundError, get_parser, has_language
 
     if not has_language(grammar):
         print(  # noqa: T201

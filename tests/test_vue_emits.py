@@ -21,6 +21,21 @@ def _run_text(project, cli_runner):
     return invoke_cli(cli_runner, ["vue-emits"], cwd=project, json_mode=False)
 
 
+def test_component_unsupported_script_preserves_other_emits(project_factory, cli_runner):
+    project = project_factory(
+        {
+            "Skipped.vue": '<script lang="coffee">value = 1</script>',
+            "Child.vue": "<script setup>const emit = defineEmits(['save'])\nemit('save')</script>",
+            "Parent.vue": "<template><Child /></template>\n<script setup>import Child from './Child.vue'</script>",
+        }
+    )
+    data = parse_json_output(_run(project, cli_runner), "vue-emits")
+    assert data["summary"]["partial_success"] is True
+    assert data["summary"]["finding_count"] == 1
+    assert "Skipped.vue" in data["warnings_out"][0]
+    assert "skipped" in data["summary"]["verdict"].lower()
+
+
 def test_vue_child_emit_without_parent_handler_is_reported(project_factory, cli_runner):
     project = project_factory(
         {

@@ -361,6 +361,7 @@ def _walk_nodes_near_row(node, row: int):
 
 
 def _matching_function(tree, original, source: bytes):
+    """Approximate relocation for shifted source. Never use row proximity to score an extraction."""
     original_start = original.start_point[0]
     original_name = original.child_by_field_name("name")
     name_text = _node_text(original_name, source) if original_name is not None else None
@@ -386,6 +387,10 @@ def _recomputed_parent_score(
 ) -> float | None:
     from roam.commands.changed_files import parse_source_with_grammar
 
+    if func_node.type not in _FUNCTION_NODES or func_node.has_error:
+        return None
+    if not (func_node.start_byte < boundary.start_byte < boundary.end_byte <= func_node.end_byte):
+        return None
     language = language or _infer_language(func_node, source)
     if not language:
         return None
@@ -394,10 +399,18 @@ def _recomputed_parent_score(
     tree, parsed, _ = parse_source_with_grammar(rewritten, language)
     if tree is None or parsed is None:
         return None
-    rewritten_func = _matching_function(tree, func_node, parsed)
-    if rewritten_func is None:
-        return None
-    if any(node.type == "ERROR" for node in _walk_nodes(rewritten_func)):
+    # Only the interior changed. The start is fixed and the end moves by
+    # exactly the size of the edit, even for adjacent anonymous functions.
+    start = func_node.start_byte
+    end = func_node.end_byte + len(rewritten) - len(source)
+    rewritten_func = tree.root_node.descendant_for_byte_range(start, end)
+    if (
+        rewritten_func is None
+        or rewritten_func.type != func_node.type
+        or rewritten_func.start_byte != start
+        or rewritten_func.end_byte != end
+        or rewritten_func.has_error
+    ):
         return None
     return float(_walk_complexity(rewritten_func, parsed, 0)["cognitive"])
 

@@ -245,7 +245,8 @@ def split(ctx, path, min_group):
 
         groups.sort(key=lambda c: -len(c))
 
-        # Compute metrics for each group
+        # Assign dense IDs after filtering and sorting. Each group is appended
+        # once, so cross_detail can use these IDs as positions in group_data.
         group_data = []
         for i, comm in enumerate(groups):
             comm_syms = [sym_by_id[sid] for sid in comm if sid in sym_by_id]
@@ -384,10 +385,7 @@ def split(ctx, path, min_group):
                         ungrouped_breakdown={k: c for k, c in ungrouped_kinds.most_common()},
                         cross_group_edges=[
                             {
-                                "groups": [
-                                    next(g["label"] for g in group_data if g["id"] == a),
-                                    next(g["label"] for g in group_data if g["id"] == b),
-                                ],
+                                "groups": [group_data[a]["label"], group_data[b]["label"]],
                                 "count": len(edges),
                                 "edges": [
                                     {
@@ -488,8 +486,7 @@ def split(ctx, path, min_group):
             click.echo()
             click.echo("=== Cross-group Edges ===")
             for (a, b), edges in sorted(cross_detail.items()):
-                ga = next(g for g in group_data if g["id"] == a)
-                gb = next(g for g in group_data if g["id"] == b)
+                ga, gb = group_data[a], group_data[b]
                 click.echo(f"  {ga['label']} <-> {gb['label']}: {len(edges)} edges")
                 for edge in edges[:5]:
                     click.echo(f"    {edge['source']} -> {edge['target']} ({edge['kind']})")

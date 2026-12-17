@@ -125,7 +125,7 @@ def _modularity_only(G: nx.DiGraph, clusters: dict[int, int]) -> float:
 def compute_graph_metrics(G: nx.DiGraph) -> dict:
     """Compute all graph-derivable metrics on any DiGraph."""
     from roam.graph.clusters import detect_clusters
-    from roam.graph.cycles import algebraic_connectivity, find_cycles, propagation_cost
+    from roam.graph.cycles import _PROPAGATION_COST_NODE_LIMIT, algebraic_connectivity, find_cycles, propagation_cost
     from roam.graph.layers import detect_layers, find_violations
     from roam.graph.pagerank import BETWEENNESS_SEED
 
@@ -151,8 +151,9 @@ def compute_graph_metrics(G: nx.DiGraph) -> dict:
     # Fiedler
     fiedler = algebraic_connectivity(G)
 
-    # Propagation cost
-    pc = propagation_cost(G) if n <= 500 else 0.0
+    # Compare exact measurements only. metric_delta omits a metric when
+    # either side is unavailable, including deletes that cross the limit.
+    pc = propagation_cost(G) if n <= _PROPAGATION_COST_NODE_LIMIT else None
 
     # God components: nodes with total degree > 20
     god_count = sum(1 for nd in G.nodes if G.degree(nd) > 20)

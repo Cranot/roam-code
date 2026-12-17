@@ -53,7 +53,7 @@ first-run flow and the canonical agent sequence, and the
 | `roam_adversarial` | Frame architectural issues in changed files as challenges the developer must defend: CRITICAL (new cyclic dependencies), HIGH (layer violations, high-confidence anti-patterns), WARNING (cross-cluster coupling, high fan-out), INFO (orphaned symbols). Composes cycles + clusters + layers + catalog + dead + complexity. Different from ``roam_diff`` (blast-radius facts) -- this is the architecture-review framing for code-review agents. |
 | `roam_adversarial_review` | Adversarial architecture review: challenges about cycles, anti-patterns, coupling. |
 | `roam_affected` | Monorepo impact analysis: find all affected packages/modules from changes. |
-| `roam_affected_tests` | List the tests you actually need to run after editing a symbol or file. Use when user asks 'which tests do I run?', 'what tests cover X?', or after Edit/Write. Walks reverse-dependencies with hop distance — closer hops run first. For a full pre-commit check (blast radius + fitness + tests), use roam_prepare_change. |
+| `roam_affected_tests` | List test candidates after editing a symbol or file. Runtime inputs may affect other tests. Run broader checks for unverified configuration paths. Use when user asks 'which tests do I run?', 'what tests cover X?', or after Edit/Write. Walks reverse-dependencies with hop distance — closer hops run first. For a full pre-commit check (blast radius + fitness + tests), use roam_prepare_change. |
 | `roam_agent_context` | Extract a single agent's partition from the full agent plan: write scope, read-only dependencies, interface contracts, coordination instructions, and key symbols. Different from ``roam_agent_plan`` (full multi-agent view) and ``roam_orchestrate`` (operational dispatch with merge order) -- this is the focused per-worker packet for one agent. |
 | `roam_agent_export` | Generate AI agent context file (CLAUDE.md/AGENTS.md/.cursorrules) from index. |
 | `roam_agent_opt` | Detect weak agent-contract shape in roam's tool descriptions and envelopes and recommend the stronger shape. |
@@ -62,7 +62,7 @@ first-run flow and the canonical agent sequence, and the
 | `roam_ai_ratio` | Inspect AI-associated source/Git patterns as an uncalibrated score, not an authorship estimate. |
 | `roam_ai_readiness` | AI readiness score (0-100): how effectively AI agents can work on this codebase. |
 | `roam_alerts` | Active health alerts: thresholds breached on tangle, complexity, churn, or coverage. |
-| `roam_algo` | Detect suboptimal algorithms with better alternatives and complexity analysis. |
+| `roam_algo` | Review algorithm choices. Use task='repeated-lookup' for first matches and ordered groups. |
 | `roam_annotate_symbol` | Add persistent annotation to a symbol/file for future agent sessions. |
 | `roam_api` | List the public API surface — exported public symbols with signatures and docs. |
 | `roam_api_changes` | Detect breaking and non-breaking API changes vs a git ref. |
@@ -249,7 +249,7 @@ first-run flow and the canonical agent sequence, and the
 | `roam_review_change` | Change review bundle: pr-risk + breaking changes + structural diff in one call. |
 | `roam_risk` | Rank symbols by domain-weighted risk: combines static risk (fan-in + fan-out + betweenness) with domain criticality weights so financial / auth / data-integrity symbols rank higher than UI symbols. Different from ``roam_fan`` (raw fan-in/out degree) and ``roam_hotspots`` (runtime hotspot classification) -- this is the semantic-domain-weighted risk heatmap. |
 | `roam_rules_check` | Evaluate custom governance rules from .roam/rules/ YAML files. |
-| `roam_rules_suggest` | Suggest .roam/rules.yml entries and CI gates from repository history. Promotes the review-suggestion capability from roam_guard_rules. Returns candidate rules ranked by historical evidence. |
+| `roam_rules_suggest` | Inspect recurring findings and example commits. Set review_import to test a specific module against added lines and preview a WARN rule. |
 | `roam_rules_validate` | Lint a `.roam/rules.yml` for shippability before customers see it. |
 | `roam_runtime_hotspots` | Runtime hotspots where static and runtime rankings disagree (UPGRADE/DOWNGRADE). |
 | `roam_safe_delete` | Fuse dead-code, blast-radius, and test-coverage signals into a single deletion verdict: SAFE / REVIEW / UNSAFE. Reports direct callers (non-test), transitive dependents, affected files, and a public-API bump that flips SAFE -> REVIEW for exported symbols whose name matches a common public-API prefix. Different from ``roam_dead_code`` (all unreferenced symbols) and ``roam_impact`` (transitive blast radius) -- this is the focused deletion review. Imported files with unresolved symbol use require REVIEW; absent indexed references do not prove absence of use. |
@@ -289,7 +289,7 @@ first-run flow and the canonical agent sequence, and the
 | `roam_trends` | Historical metric tracking: record and query health metric trends over time. |
 | `roam_tx_boundaries` | Classify functions by transactional safety: ``transactional`` (begin matched by commit/rollback, all mutations inside scope), ``partial_transactional`` (mutations both inside AND outside scope), ``unsafe_mutation`` (mutations OUTSIDE any transaction wrapper -- latent bug), ``unmatched_begin`` (begin without commit/rollback -- leak), ``unmatched_commit``, ``non_transactional``, or ``unknown``. Composes on top of ``roam_side_effects``. Different from ``roam_idempotency`` (retry safety) -- this gates transaction correctness. |
 | `roam_understand` | Codebase briefing in one call. Returns stack + architecture layers + entry points + hotspots + conventions in ~2-4K tokens. Triggers: 'what is this repo?', 'where do I start?', 'give me the lay of the land'. Run this FIRST in an unfamiliar repo — Glob/Grep around comes later. |
-| `roam_uses` | Use for: 'who calls X?' / 'where is Y referenced?' / 'what breaks if I rename Z?'. Pick over multi-pattern grep — graph-resolved callers, importers, and subclasses grouped by edge type, zero comment/string-literal false positives. For 3+ symbols use roam_batch_get; for counts only, roam_impact. |
+| `roam_uses` | Use for: 'who calls X?' Find indexed callers, importers and subclasses. Bare names can combine definitions. For Python use Class.method or app.py:Class.method to disambiguate. Check base classes for inherited methods. Set type_paths=true with an exact definition such as models.ts:Row to trace consumers through types. Static edges may miss runtime dispatch. |
 | `roam_validate_plan` | Pre-apply validator for a multi-step change plan. Returns blockers, warnings, advice per operation. |
 | `roam_verdict` | Compute a closed-enum verdict (pass / pass_with_warnings / needs_review / blocked) from the active pr-bundle. Pure judgment layer — no rendering, no log, no GH POST. |
 | `roam_verification_contract` | Compute the minimal `{required, skipped}` verification set for the current changed_files × risk × mode × policy. Surfaces what an agent MUST run before its PR can pass. |

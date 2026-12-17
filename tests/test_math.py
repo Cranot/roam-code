@@ -29,6 +29,996 @@ pytestmark = pytest.mark.xdist_group("grammar_heavy")
 # ============================================================================
 
 
+class TestAvoidMaterialization:
+    @pytest.mark.parametrize(
+        "task,report,source",
+        [
+            ("avoid-materialization", "operation_scan", "def score(s: str):\n    return s.split(':')[0]\n"),
+            (
+                "repeated-lookup",
+                "lookup_scan",
+                "def score(keys, rows):\n    for key in keys:\n"
+                "        emit(next((row for row in rows if row.id == key), None))\n",
+            ),
+        ],
+    )
+    def test_skip_changed_source_before_binding_owner(self, project_factory, task, report, source):
+        import os
+
+        proj = project_factory({"left.py": source, "right.py": source})
+        args = ["algo", "--task", task, "--limit", "0"]
+
+        def scan():
+            return parse_json_output(invoke_cli(CliRunner(), args, cwd=proj, json_mode=True), "algo")
+
+        assert len(scan()["findings"]) == 2
+        path = proj / "left.py"
+        stamp = path.stat()
+        path.write_bytes(path.read_bytes().replace(b"score", b"price"))
+        os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        stale = scan()
+        assert [f["location"].split(":")[0] for f in stale["findings"]] == ["right.py"]
+        summary = stale["summary"]
+        assert summary["partial_success"] and "roam index" in summary["verdict"]
+        assert summary[report]["stale_files"] == 1 and summary[report]["files_checked"] == 1
+        raw = invoke_cli(CliRunner(), ["--sarif", *args], cwd=proj)
+        run = json.loads(raw.stdout)["runs"][0]
+        assert len(run["results"]) == 1 and "roam index" in json.dumps(run["invocations"])
+        assert invoke_cli(CliRunner(), ["index", "--force"], cwd=proj).exit_code == 0
+        fresh = scan()
+        assert not fresh["summary"]["partial_success"]
+        assert {f["symbol_name"] for f in fresh["findings"]} == {"price", "score"}
+
+    def test_exact_operands_and_receiver_evidence(self, project_factory, monkeypatch):
+        proj = project_factory(
+            {
+                "cost.py": """\
+def score(xs, ys):
+    a = set(xs)
+    b = {v for v in ys}
+    overlap = len(a & b)
+    size = len(a | b)
+    return overlap / size if size else 0
+
+def ratio(a: set[str], b: set[str]):
+    return len(a & b) / len(a | b)
+
+def first(s: str):
+    return s.split(':')[0], s.split('::')[0]
+""",
+                "skip.py": """\
+def gaps(a: set, b: set, c: set):
+    k = len(a & b)
+    b.clear()
+    n = len(a | b)
+    return len(a & b) / len(a | c), n, k
+
+def unrelated(a, b):
+    return len(a & b) / len(a | b)
+
+def custom(a: set, b: set, len):
+    return len(a & b) / len(a | b)
+
+def rebound(a: set, b: set, other):
+    a = other
+    return len(a & b) / len(a | b)
+
+def changed(a: set, b: set):
+    a = len(a & b)
+    n = len(a | b)
+    return n
+
+def controls(name: str, other, sep):
+    return (name.split()[0], name.split(sep)[0], name.split('')[0],
+            name.split('aa')[-1], name.split(':', 1)[0], other.split(':')[0],
+            name.split(':')[False], name.split(':')[0:1])
+
+def hidden(name: str):
+    name = get_custom()
+    return name.split(':')[0]
+""",
+                "shadow.py": """\
+set = custom
+def ratio(xs, ys):
+    a, b = set(xs), set(ys)
+    return len(a & b) / len(a | b)
+""",
+            }
+        )
+        args = ["algo", "--task", "avoid-materialization", "--limit", "0"]
+
+        def scan(*extra):
+            result = invoke_cli(CliRunner(), [*args, *extra], cwd=proj, json_mode=True)
+            return parse_json_output(result, "algo")
+
+        data = scan()
+        assert data["summary"]["operation_scan"]["files_checked"] == 3
+        assert not data["summary"]["partial_success"]
+        hits = data["findings"]
+        assert sorted(f["location"] for f in hits) == ["cost.py:12"] * 2 + ["cost.py:5", "cost.py:9"]
+        assert all(f["review_only"] and not f["suggested_way"] for f in hits)
+        sizes = [f for f in hits if f["evidence"]["operation"]["kind"] == "union_size"]
+        assert len(sizes) == 2 and all("len(a) + len(b)" in f["tip"] for f in sizes)
+        fields = [f for f in hits if f["evidence"]["operation"]["kind"] == "first_field"]
+        assert len(fields) == 2 and all(f["evidence"]["operation"]["limit"] == 1 for f in fields)
+        baseline = proj / "baseline.json"
+        baseline.write_text(json.dumps({"findings": sizes + fields[:1]}), encoding="utf-8")
+        (new,) = scan("--since", str(baseline))["findings"]
+        assert new["evidence"]["operation"] == fields[1]["evidence"]["operation"]
+        result = invoke_cli(CliRunner(), ["--sarif", *args], cwd=proj)
+        results = json.loads(result.output)["runs"][0]["results"]
+        assert len(results) == 4 and all(r["properties"]["operation"] and "fixes" not in r for r in results)
+        assert len({r["partialFingerprints"]["roamFindingFingerprint/v1"] for r in results}) == 4
+        empty = scan("--path", "skip.py")
+        assert empty["summary"]["operation_scan"]["files_selected"] == 1 and not empty["findings"]
+        assert "filters" in empty["summary"]["verdict"]
+        from roam.catalog import python_idioms
+        from roam.catalog.detectors import run_detectors
+        from roam.db.connection import open_db
+
+        with open_db(readonly=True, project_root=proj) as conn:
+            assert "avoid-materialization" not in run_detectors(conn, return_meta=True)[1]["detector_metadata"]
+        read = python_idioms._file_text
+
+        def malformed(conn, fid, **kwargs):
+            source = read(conn, fid, **kwargs)
+            return "def split(" if source and "def gaps" in source else source
+
+        monkeypatch.setattr(python_idioms, "_file_text", malformed)
+        broken = scan()
+        assert broken["summary"]["partial_success"] and len(broken["findings"]) == 4
+        assert broken["summary"]["operation_scan"]["unparsed"] == 1
+        assert "incomplete" in broken["summary"]["verdict"].lower()
+
+    def test_first_field_limits_depend_on_the_language(self, project_factory):
+        proj = project_factory(
+            {
+                "sample.ts": """\
+export function head(s: string) { return s.split(':')[0] }
+""",
+                "Fields.php": """<?php
+function head(string $s) { return explode('::', $s)[0]; }
+function skip($s, $sep, $obj) {
+    return [explode(':', $s, 2)[0], explode($sep, $s)[0], explode('', $s)[0],
+            $obj->explode(':', $s)[0], explode(':', $s)[1], explode("$sep", $s)[0]];
+}
+""",
+                "Alias.php": """<?php
+use function Vendor\\cut as explode;
+function custom($s) { return explode(':', $s)[0]; }
+""",
+                "Imported.php": """<?php
+use function Vendor\\explode;
+function custom($s) { return explode(':', $s)[0]; }
+""",
+                "Upper.php": """<?php
+function head($value) { return EXPLODE(':', $value)[0]; }
+""",
+            }
+        )
+        args = ["algo", "--task", "avoid-materialization"]
+        data = parse_json_output(invoke_cli(CliRunner(), args, cwd=proj, json_mode=True), "algo")
+        assert not data["summary"]["partial_success"]
+        assert {f["location"]: f["evidence"]["operation"]["limit"] for f in data["findings"]} == {
+            "sample.ts:1": 1,
+            "Fields.php:2": 2,
+            "Upper.php:2": 2,
+        }
+        text = invoke_cli(CliRunner(), args, cwd=proj).output
+        assert "split(sep, 1)[0]" in text and "explode($sep, $s, 2)[0]" in text
+        assert "Fix:" not in text
+
+    def test_baseline_and_sarif_reopen_changed_operations(self, project_factory, tmp_path):
+        def project(sep, right):
+            return project_factory(
+                {
+                    "head.py": f"def head(s: str): return s.split('{sep}')[0]\n",
+                    "head.ts": f"function head(s: string) {{ return s.split('{sep}')[0] }}\n",
+                    "Head.php": f"<?php\nfunction head($s) {{ return explode('{sep}', $s)[0]; }}\n",
+                    "ratio.py": f"def ratio(a: set, b: set, c: set): return len(a & {right}) / len(a | {right})\n",
+                    "same.py": "def same(s: str): return s.split('unchanged')[0]\n",
+                }
+            )
+
+        before, after = project("alpha_marker", "b"), project("bravo_marker", "c")
+        args = ["algo", "--task", "avoid-materialization", "--limit", "0"]
+
+        def scan(repo, *extra):
+            result = invoke_cli(CliRunner(), [*args, *extra], cwd=repo, json_mode=True)
+            data = parse_json_output(result, "algo")
+            assert not data["summary"]["partial_success"]
+            assert "_marker" not in result.stdout
+            return data["findings"]
+
+        baseline = tmp_path / "baseline.json"
+        old = scan(before)
+        assert len(old) == 5
+        baseline.write_text(json.dumps({"findings": old}), encoding="utf-8")
+        assert not scan(before, "--since", str(baseline))
+        changed = scan(after, "--since", str(baseline))
+        assert {f["location"] for f in changed} == {"head.py:1", "head.ts:1", "Head.php:2", "ratio.py:1"}
+
+        def fingerprints(repo):
+            result = invoke_cli(CliRunner(), ["--sarif", *args], cwd=repo)
+            assert "_marker" not in result.stdout
+            rows = json.loads(result.stdout)["runs"][0]["results"]
+            assert len(rows) == 5
+            return [r["partialFingerprints"] for r in rows]
+
+        prev, current = fingerprints(before), fingerprints(after)
+        for key in ("primaryLocationLineHash", "roamFindingFingerprint/v1"):
+            assert len({r[key] for r in prev} & {r[key] for r in current}) == 1
+
+        # A baseline made before separator evidence existed cannot close first-field reviews.
+        for f in old:
+            f["evidence"]["operation"].pop("separator_digest", None)
+        baseline.write_text(json.dumps({"findings": old}), encoding="utf-8")
+        assert len(scan(before, "--since", str(baseline))) == 4
+
+    def test_set_advice_never_overwrites_an_operand(self):
+        from roam.catalog.detectors import _operation_advice, _operation_sites
+
+        source = "def score(overlap: set, b: set): return len(overlap & b) / len(overlap | b)"
+        ((_, _, detail),) = _operation_sites(source, "python")
+        _, tip, _ = _operation_advice(detail, "python")
+        assert "overlap =" not in tip and "len(overlap) + len(b)" in tip
+
+    def test_one_hop_set_factory_and_rebound_control(self):
+        from roam.catalog.detectors import _operation_sites
+
+        source = """\
+def parts(s):
+    return {t for t in s.split('-') if t}
+
+def match(x, y):
+    a = parts(x)
+    b = parts(y)
+    common = len(a & b)
+    count = len(a | b)
+    return common, count
+"""
+        ((line, _, detail),) = _operation_sites(source, "python")
+        assert line == 8 and detail["basis"] == ["set_factory", "set_factory"]
+        assert not list(_operation_sites(source + "\nparts = external\n", "python"))
+        assert not list(_operation_sites(source.replace("match(x, y)", "match(x, y, parts)"), "python"))
+        assert not list(
+            _operation_sites(source.replace("return {t", "if not s: return other\n    return {t"), "python")
+        )
+
+
+class TestFirstResult:
+    def test_import_alias_binding_and_separate_calls_on_same_line(self, project_factory):
+        proj = project_factory(
+            {
+                "pkg/ordering.py": "def rank(xs):\n    return sorted(xs)\n",
+                "pkg/alias.py": """\
+from pkg.ordering import rank as order
+
+def pick(a, b):
+    return order(a)[0], order(b)[0]
+
+@register
+def preview(xs):
+    return order(xs)[:5]
+
+def shadow(xs, order):
+    return order(xs)[0]
+""",
+                "unrelated.py": """\
+def rank(rows):
+    return sorted(rows)
+
+def delayed(xs):
+    answer = rank(xs)
+    def child(answer):
+        return answer[0]
+    return child(xs)
+
+def fake(rows, sorted=list):
+    return sorted(rows)
+
+def rebound(xs):
+    return sorted(xs)
+
+rebound = list
+
+def use(xs):
+    return fake(xs)[0], rebound(xs)[0]
+""",
+                "overridden.py": """\
+from pkg.ordering import rank as order
+order = list
+
+def pick_again(xs):
+    return order(xs)[0]
+""",
+                "builtin.py": """\
+sorted = list
+
+def rank(xs):
+    return sorted(xs)
+
+def caller(xs):
+    return rank(xs)[0]
+""",
+            }
+        )
+
+        def scan(*extra):
+            args = ["algo", "--task", "py-first-result", *extra]
+            return parse_json_output(invoke_cli(CliRunner(), args, cwd=proj, json_mode=True), "algo")
+
+        hits = scan()["findings"]
+        assert [f["location"] for f in hits] == ["pkg/alias.py:4"] * 2
+        details = [hit["evidence"]["result_use"] for hit in hits]
+        assert all(d["producer"] == "pkg/ordering.py:1" for d in details)
+        assert all(d["observed_uses"] == {"first": 2, "prefix": 1} for d in details)
+        assert len({d["column"] for d in details}) == 2
+        baseline = proj / "baseline.json"
+        baseline.write_text(json.dumps({"findings": hits[:1]}), encoding="utf-8")
+        (new,) = scan("--since", str(baseline))["findings"]
+        assert new["evidence"]["result_use"]["column"] == details[1]["column"]
+        filtered = scan("--confidence", "high")
+        assert not filtered["findings"] and "filters" in filtered["summary"]["verdict"]
+        args = ["--sarif", "algo", "--task", "py-first-result"]
+        results = json.loads(invoke_cli(CliRunner(), args, cwd=proj).output)["runs"][0]["results"]
+        for key in ("primaryLocationLineHash", "roamFindingFingerprint/v1"):
+            assert len({r["partialFingerprints"][key] for r in results}) == 2
+
+    def test_compare_call_sites_without_changing_shared_result(self, project_factory):
+        proj = project_factory(
+            {
+                "choices.py": """\
+def rank(rows):
+    return sorted(rows, key=lambda x: x.score)
+
+def pick(rows):
+    ranked = rank(rows)
+    if not ranked:
+        return None
+    return ranked[0]
+
+def preview(rows):
+    return rank(rows)[:5]
+
+def need_both(rows):
+    full = rank(rows)
+    first = full[0]
+    return first, full
+
+def strict(rows):
+    return rank(rows)[0]
+
+def shadow(rank, rows):
+    return rank(rows)[0]
+
+def passthrough(rows):
+    return rows
+
+def unrelated(rows):
+    return passthrough(rows)[0]
+"""
+            }
+        )
+        args = ["algo", "--task", "py-first-result"]
+        report = parse_json_output(invoke_cli(CliRunner(), args, cwd=proj, json_mode=True), "algo")
+        assert not report["summary"]["partial_success"]
+        findings = report["findings"]
+        assert {f["location"] for f in findings} == {"choices.py:5", "choices.py:19"}
+        assert all(f["review_only"] and not f["suggested_way"] for f in findings)
+        details = {f["symbol_name"]: f["evidence"]["result_use"] for f in findings}
+        assert details["pick"]["empty"] == "guarded"
+        assert details["strict"]["empty"] == "unguarded"
+        assert details["pick"]["producer"] == "choices.py:1"
+        assert details["pick"]["link"] == "indexed_call"
+        assert details["pick"]["observed_uses"] == {"first": 2, "prefix": 1, "other": 1}
+        assert details["pick"]["other_example"] == "choices.py:11"
+        assert "choices.py:1" in invoke_cli(CliRunner(), args, cwd=proj).output
+        sarif = json.loads(invoke_cli(CliRunner(), ["--sarif", *args], cwd=proj).output)
+        results = sarif["runs"][0]["results"]
+        assert len(results) == 2 and all(r["properties"]["result_use"] and "fixes" not in r for r in results)
+
+    def test_import_evidence_scope_and_incomplete_input(self, project_factory, monkeypatch):
+        proj = project_factory(
+            {
+                "ranks.py": "def choose(items):\n    return sorted(items)\n",
+                "other/ranks.py": "def choose(items):\n    return sorted(items, reverse=True)\n",
+                "consume.py": """\
+try:
+    import ranks
+except ImportError:
+    from . import ranks
+
+def take(xs):
+    rows = ranks.choose(xs)
+    return rows[0] if rows else None
+
+def other(ranks, xs):
+    return ranks.choose(xs)[0]
+
+def delayed(xs):
+    rows = ranks.choose(xs)
+    def keep():
+        return rows
+    return rows[0]
+
+def unbound(xs, external):
+    return external.choose(xs)[0]
+""",
+            }
+        )
+        monkeypatch.chdir(proj)
+        from roam.catalog.detectors import run_detectors
+        from roam.db.connection import open_db
+
+        with open_db(readonly=False, project_root=proj) as conn:
+            conn.execute("DELETE FROM edges")
+            conn.commit()
+            assert "py-first-result" not in run_detectors(conn, return_meta=True)[1]["detector_metadata"]
+
+        def scan(*extra):
+            args = ["algo", "--task", "py-first-result", *extra]
+            return parse_json_output(invoke_cli(CliRunner(), args, cwd=proj, json_mode=True), "algo")
+
+        data = scan()
+        (hit,) = data["findings"]
+        detail = hit["evidence"]["result_use"]
+        assert hit["symbol_name"] == "take" and detail["link"] == "sibling_import"
+        assert detail["producer"] == "ranks.py:1" and detail["empty"] == "guarded"
+        assert hit["confidence"] == "low"
+        scoped = scan("--path", "consume.py")
+        assert not scoped["findings"] and "scope" in scoped["summary"]["verdict"].lower()
+        assert scoped["summary"]["result_use_scan"]["files_checked"] == 1
+        from roam.catalog import python_idioms
+
+        original = python_idioms._file_text
+
+        def missing(conn, file_id):
+            text = original(conn, file_id)
+            return None if text and "reverse=True" in text else text
+
+        monkeypatch.setattr(python_idioms, "_file_text", missing)
+        incomplete = scan()
+        assert incomplete["summary"]["partial_success"] and len(incomplete["findings"]) == 1
+        assert incomplete["summary"]["result_use_scan"]["unreadable"] == 1
+        assert "incomplete" in incomplete["summary"]["verdict"].lower()
+
+
+class TestScanReview:
+    def test_limit_counts_suppression_on_the_returned_page(self, project_factory):
+        proj = project_factory(
+            {
+                "report.py": "".join(
+                    f"def scan{i}(text, pat):\n"
+                    "    for m in pat.finditer(text):\n"
+                    '        yield text.count("\\n", 0, m.start())  # roam: ignore-math[py-prefix-recount]\n'
+                    for i in range(3)
+                )
+            }
+        )
+        args = ["algo", "--task", "py-prefix-recount", "--limit", "1"]
+        report = parse_json_output(invoke_cli(CliRunner(), args, cwd=proj, json_mode=True), "algo")
+        summary = report["summary"]
+        assert summary["total"] == len(report["findings"]) == 1
+        assert summary["unsuppressed_total"] == 0 and summary["suppressed_count"] == 1
+        assert summary["total_before_limit"] == summary["suppressed_before_limit"] == 3
+        assert summary["truncated"] and "1 of 3" in summary["verdict"]
+
+    def test_prefix_recount_requires_the_same_match_and_input(self, project_factory):
+        proj = project_factory(
+            {
+                "report.py": r"""
+def lines(text, pattern):
+    out = []
+    for m in pattern.finditer(text):
+        out.append(text[:m.start()].count("\n") + 1)
+    return out
+
+def twice(raw, patterns):
+    for pattern in patterns:
+        yield from (raw.count("\n", 0, match.start()) for match in pattern.finditer(raw))
+
+def as_bytes(body):
+    return [body.count(b"\n", 0, m.start()) for m in re.finditer(rb"x", body)]
+
+def unrelated(text, other, pattern, last):
+    pos = 0
+    for m in pattern.finditer(text):
+        other.count("\n", 0, m.start())
+        text[:last.start()].count("\n")
+        text.count("\n", pos, m.start())
+        text.count("x", 0, m.start())
+        text[:m.start():2].count("\n")
+        pos = m.start()
+    return text.count("\n", 0, m.start())
+
+def reassigned(text, pattern):
+    for m in pattern.finditer(text):
+        text = new_text()
+        text.count("\n", 0, m.start())
+
+def inner(text, pattern):
+    for m in pattern.finditer(text):
+        def delayed():
+            return text.count("\n", 0, m.start())
+""",
+                "other.py": r"""def report(text, pat):
+    for match in pat.finditer(text):
+        print(text[:match.start()].count("\n"))
+""",
+            }
+        )
+        args = ["algo", "--task", "py-prefix-recount", "--path", "report.py"]
+        result = invoke_cli(CliRunner(), args, cwd=proj, json_mode=True)
+        assert result.exit_code == 0, result.output
+        data = parse_json_output(result, "algo")
+        assert not data["summary"]["partial_success"]
+        hits = data["findings"]
+        assert {f["location"] for f in hits} == {"report.py:5", "report.py:10", "report.py:13"}
+        assert len(hits) == 3
+        assert {f["evidence"]["prefix_scan"]["form"] for f in hits} == {"slice", "range"}
+        assert all(f["review_only"] and "reset" in f["tip"].lower() for f in hits)
+        assert all("previous" in f["fix"] and "start" in f["fix"] for f in hits)
+        limited = invoke_cli(CliRunner(), [*args, "--limit", "1"], cwd=proj, json_mode=True)
+        summary = parse_json_output(limited, "algo")["summary"]
+        assert "1 of 3" in summary["verdict"] and summary["total_before_limit"] == 3
+        report = json.loads(invoke_cli(CliRunner(), ["--sarif", *args], cwd=proj).output)
+        results = report["runs"][0]["results"]
+        assert len(results) == 3
+        assert all(r["properties"]["prefix_scan"] and "fixes" not in r for r in results)
+
+    def test_front_insert_does_not_claim_pop_or_mapping(self, project_factory):
+        proj = project_factory(
+            {
+                "work.py": """\
+def drain(items):
+    queue = list(items)
+    while queue:
+        yield queue.pop(0)
+
+def zero_key(items):
+    d = {0: 1}
+    for item in items:
+        d.pop(0)
+
+def unrelated_insert(items):
+    d = {0: 1}
+    out = []
+    for item in items:
+        d.pop(0)
+        out.insert(3, item)
+
+def prepend(items):
+    out = []
+    for item in items:
+        out.insert(0, item)
+    return out
+"""
+            }
+        )
+        result = invoke_cli(CliRunner(), ["algo", "--task", "list-prepend"], cwd=proj, json_mode=True)
+        (hit,) = parse_json_output(result, "algo")["findings"]
+        assert hit["symbol_name"] == "prepend"
+
+
+class TestSelectionReview:
+    """A sort by itself cannot tell us which values a caller needs."""
+
+    def test_vue_sort_covers_computed_and_component_callbacks_but_excludes_template(self, project_factory):
+        proj = project_factory(
+            {
+                "Ranking.vue": """\
+<script setup lang="ts">
+const latest = computed(() => {
+    const sorted = [...rows.value].sort(byRank)
+    return sorted[0] ?? null
+})
+watch(rows, () => {
+    listen(entries => {
+        const winner = entries.filter(row => row.visible).sort(bySize)[0]
+        render(winner)
+    })
+})
+</script>
+<template><p>{{ rows.sort(byTime)[0] }}</p></template>
+<!-- <script>const cached = rows.sort()[0]</script> -->
+""",
+                "outside.ts": "export const best = items.toSorted()[0]\n",
+            }
+        )
+        args = ["algo", "--task", "sort-to-select", "--limit", "0"]
+        report = parse_json_output(invoke_cli(CliRunner(), args, cwd=proj, json_mode=True), "algo")
+        assert not report["summary"]["partial_success"]
+        assert sorted((h["location"], h["symbol_name"]) for h in report["findings"]) == [
+            ("Ranking.vue:3", "latest"),
+            ("Ranking.vue:8", "Ranking"),
+            ("outside.ts:1", "best"),
+        ]
+        scoped = invoke_cli(CliRunner(), [*args, "--path", "Ranking.vue"], cwd=proj, json_mode=True)
+        hits = parse_json_output(scoped, "algo")["findings"]
+        assert sorted(h["location"] for h in hits) == ["Ranking.vue:3", "Ranking.vue:8"]
+        assert all(any(line["is_match"] for line in h["evidence"]["context_lines"]) for h in hits)
+
+    def test_javascript_sort_nested_ownership_and_mixed_consumers(self, project_factory):
+        proj = project_factory(
+            {
+                "nested.ts": """\
+function outer(rows) {
+    function inner(xs) {
+        return xs.sort().pop()!
+    }
+    return inner(rows)
+}
+function compare(xs, ys) {
+    const sorted = xs.sort()
+    return sorted[ys.length - 1]
+}
+function both(xs) {
+    const sorted = xs.sort()
+    const first = sorted[0]
+    return {first, sorted}
+}
+function other(xs) {
+    const sorted = xs.sort()
+    return (() => sorted[0])()
+}
+function take(xs) {
+    return xs.sort().slice(1, 3)
+}
+class Ranker {
+    rank(rows: string[]) { return rows.toSorted().at(-1) }
+}
+"""
+            }
+        )
+        args = ["algo", "--task", "sort-to-select", "--limit", "0"]
+        report = parse_json_output(invoke_cli(CliRunner(), args, cwd=proj, json_mode=True), "algo")
+        assert not report["summary"]["partial_success"]
+        hits = sorted(report["findings"], key=lambda hit: hit["symbol_line"])
+        assert [f["location"] for f in hits] == ["nested.ts:3", "nested.ts:24"]
+        # Some extractors only index the enclosing function. Prefer the
+        # narrowest indexed range, never report the same source call twice.
+        from roam.db.connection import open_db
+
+        with open_db(readonly=True, project_root=proj) as conn:
+            owner = conn.execute(
+                "SELECT id FROM symbols WHERE kind IN ('function', 'method') "
+                "AND line_start <= 3 AND line_end >= 3 ORDER BY line_end - line_start LIMIT 1"
+            ).fetchone()
+        assert hits[0]["symbol_id"] == owner[0]
+        assert [f["evidence"]["selection"]["access"] for f in hits] == ["pop", "at"]
+        assert "removal" in hits[0]["tip"]
+
+    def test_javascript_sort_uses_the_actual_receiver_and_keeps_stable_ties(self, project_factory):
+        proj = project_factory(
+            {
+                "choices.ts": """\
+function all(rows: number[][]) {
+    return rows.sort((a, b) => a[0] - b[0])
+}
+function unrelated(rows, labels) {
+    rows.sort()
+    return labels[0]
+}
+function keepBoth(rows) {
+    const ordered = rows.sort()
+    return [ordered[0], ordered]
+}
+function top(rows: string[], count: number) {
+    return rows.sort((a, b) => b.length - a.length).slice(0, count)
+}
+function last(rows: string[]) {
+    const ordered = [...rows].sort((a, b) => a.localeCompare(b))
+    return ordered[ordered.length - 1] ?? ''
+}
+function negativeProperty(rows) {
+    return rows.sort()[-1]
+}
+function replace(rows) {
+    rows.sort()[0] = 4
+}
+function comment(rows) {
+    return "rows.sort()[0]"
+}
+function first(rows) {
+    rows.sort()
+    return rows[0]
+}
+""",
+                "same.js": "function ends(a, b) { return [a.toSorted()[0], b.sort().at(-1)] }\n",
+                "List.vue": """\
+<script setup lang="ts">
+function full(rows) {
+    return [...rows].sort((a, b) => String(a[1]).localeCompare(String(b[1])))
+}
+function observe(rows) {
+    return rows.map(items => items.filter(x => x.active)
+        .sort((a, b) => b.height - a.height)[0])
+}
+</script>
+<template><p>rows.sort()[0]</p></template>
+""",
+            }
+        )
+        args = ["algo", "--task", "sort-to-select", "--limit", "0"]
+        report = parse_json_output(invoke_cli(CliRunner(), args, cwd=proj, json_mode=True), "algo")
+        assert not report["summary"]["partial_success"]
+        hits = report["findings"]
+        assert sorted(f["location"] for f in hits) == [
+            "List.vue:7",
+            "choices.ts:13",
+            "choices.ts:16",
+            "choices.ts:29",
+            "same.js:1",
+            "same.js:1",
+        ]
+        detail = {f["location"]: f["evidence"]["selection"] for f in hits}
+        assert detail["choices.ts:13"]["position"] == "prefix"
+        assert detail["choices.ts:16"]["position"] == "last"
+        assert detail["choices.ts:29"]["position"] == "first"
+        assert detail["List.vue:7"]["in_place"] and detail["List.vue:7"]["comparator"]
+        ends = [f["evidence"]["selection"] for f in hits if f["location"] == "same.js:1"]
+        assert [(s["position"], s["in_place"], s.get("occurrence", 1)) for s in ends] == [
+            ("first", False, 1),
+            ("last", True, 2),
+        ]
+        for hit in hits:
+            assert hit["review_only"] and not hit["suggested_way"]
+            assert hit["evidence"]["selection"]["candidate"] is None
+            assert "ties" in hit["fix"] and "undefined" in hit["fix"]
+
+    def test_require_the_named_result_to_have_one_local_use(self, project_factory):
+        proj = project_factory(
+            {
+                "owned.py": """\
+def need_all(xs):
+    ordered = sorted(xs)
+    first = ordered[0]
+    return first, ordered
+
+def different_binding(xs, ys):
+    ordered = sorted(xs)
+    return (lambda ordered: ordered[0])(ys)
+
+def just_one(xs):
+    ordered = sorted(xs)
+    first = ordered[0]
+    return first
+"""
+            }
+        )
+        result = invoke_cli(CliRunner(), ["algo", "--task", "sort-to-select"], cwd=proj, json_mode=True)
+        assert [f["location"] for f in parse_json_output(result, "algo")["findings"]] == ["owned.py:11"]
+
+    def test_same_line_selections_survive_baseline_and_sarif(self, project_factory):
+        proj = project_factory({"two.py": "def ends(xs, ys):\n    return sorted(xs)[0], sorted(ys)[-1]\n"})
+        args = ["algo", "--task", "sort-to-select"]
+        result = invoke_cli(CliRunner(), args, cwd=proj, json_mode=True)
+        findings = parse_json_output(result, "algo")["findings"]
+        assert len(findings) == 2
+        baseline = proj / "since.json"
+        baseline.write_text(json.dumps({"findings": findings[:1]}), encoding="utf-8")
+        delta = invoke_cli(CliRunner(), [*args, "--since", str(baseline)], cwd=proj, json_mode=True)
+        (added,) = parse_json_output(delta, "algo")["findings"]
+        assert added["evidence"]["selection"]["position"] == "last"
+        sarif = json.loads(invoke_cli(CliRunner(), ["--sarif", *args], cwd=proj).output)
+        results = sarif["runs"][0]["results"]
+        assert all(r["properties"]["review_only"] for r in results)
+        for key in ("primaryLocationLineHash", "roamFindingFingerprint/v1"):
+            assert len({r["partialFingerprints"][key] for r in results}) == 2
+
+    def test_select_through_projection_and_ignore_unrelated_reads(self, project_factory):
+        proj = project_factory(
+            {
+                "labels.py": """\
+def label(names):
+    names.sort(key=lambda pair: pair[0])
+    title = names[0][1].lower()
+    return title
+
+def all_names(names):
+    names.sort()
+    result = names[0], names
+    return result
+
+def mixed(names):
+    names.sort()
+    return names[0], names[-1]
+"""
+            }
+        )
+        result = invoke_cli(CliRunner(), ["algo", "--task", "sort-to-select"], cwd=proj, json_mode=True)
+        (hit,) = parse_json_output(result, "algo")["findings"]
+        assert hit["location"] == "labels.py:2"
+        assert hit["evidence"]["selection"]["in_place"]
+
+    def test_mixed_file_and_unresolved_reads_require_receiver_evidence(self, project_factory):
+        proj = project_factory(
+            {
+                "mixed.py": """\
+def mixed(paths, labels):
+    out = []
+    for path in paths:
+        out.append((labels.get(path), path.find("."), open(path).read()))
+    return out
+
+def unresolved(ids):
+    out = []
+    for key in ids:
+        out.append(get(key))
+    return out
+"""
+            }
+        )
+        args = ["algo", "--task", "io-in-loop"]
+        data = parse_json_output(invoke_cli(CliRunner(), args, cwd=proj, json_mode=True), "algo")
+        assert len(data["findings"]) == 2
+        for hit in data["findings"]:
+            assert hit["review_only"] and not hit["suggested_way"]
+            assert "receiver" in hit["reason"] and "fetch_many" not in str(hit)
+        assert "file" in next(f["tip"] for f in data["findings"] if f["symbol_name"].endswith("mixed"))
+
+    def test_file_io_has_no_database_template(self, project_factory):
+        proj = project_factory(
+            {
+                "folder.py": """\
+def picture(paths):
+    out = {}
+    for path in paths:
+        out[path] = open(path, 'rb').read()
+    return out
+"""
+            }
+        )
+        args = ["algo", "--task", "io-in-loop", "--limit", "0"]
+        data = parse_json_output(invoke_cli(CliRunner(), args, cwd=proj, json_mode=True), "algo")
+        (hit,) = data["findings"]
+        assert not data["summary"]["truncated"]
+        assert hit["review_only"] and not hit["suggested_way"]
+        assert "file" in hit["tip"] and "fetch_many" not in hit["fix"]
+        assert "batch-query" not in str(hit)
+        output = invoke_cli(CliRunner(), args, cwd=proj).output
+        assert "N+1" not in output and "WHERE IN" not in output
+        sarif = json.loads(invoke_cli(CliRunner(), ["--sarif", *args], cwd=proj).output)
+        (result,) = sarif["runs"][0]["results"]
+        assert "fixes" not in result and "file" in result["message"]["text"]
+
+    def test_require_the_actual_consumer(self, project_factory):
+        proj = project_factory(
+            {
+                "report.py": """\
+def histogram(rows, options):
+    counts = {s: rows.count(s) for s in sorted(set(rows))}
+    return counts, options[0]
+
+def display(items):
+    items.sort()
+    for x in items:
+        print(x)
+    return items[0]
+
+def shadows(sorted, items):
+    return sorted(items)[0]
+
+def unrelated(items, other):
+    items.sort()
+    return other[0]
+
+def doc():
+    return "sorted(items)[0]"
+
+def keep_all(items):
+    return sorted(items)[:]
+
+def outer(items):
+    def inner():
+        return sorted(items)[0]
+    return inner
+
+def actual(items):
+    log(sorted(items))
+    return sorted(items, key=lambda x: (x.rank, x.id))[0]
+"""
+            }
+        )
+        result = invoke_cli(CliRunner(), ["algo", "--task", "sort-to-select"], cwd=proj, json_mode=True)
+        data = parse_json_output(result, "algo")
+        assert not data["summary"]["partial_success"]
+        assert {f["location"] for f in data["findings"]} == {"report.py:26", "report.py:31"}
+        assert len(data["findings"]) == 2
+
+    def test_selection_advice_survives_cli_and_sarif(self, project_factory):
+        proj = project_factory(
+            {
+                "rank.py": """\
+def first(xs):
+    return sorted(xs)[0]
+
+def last(xs):
+    return sorted(xs, key=lambda x: x[0])[-1]
+
+def second(xs):
+    return sorted(xs)[1]
+
+def mutating(xs):
+    xs.sort()
+    return xs[0]
+
+def descending(xs):
+    return sorted(xs, reverse=True)[0]
+
+def page(xs, k):
+    return sorted(xs)[:k]
+
+def varying(xs, desc):
+    return sorted(xs, reverse=desc)[-1]
+
+def assigned(xs):
+    ordered = sorted(xs, reverse=True)
+    return ordered[-1]
+"""
+            }
+        )
+        args = ["algo", "--task", "sort-to-select", "--max-per-task", "20"]
+        result = invoke_cli(CliRunner(), args, cwd=proj, json_mode=True)
+        data = parse_json_output(result, "algo")
+        assert "Review" in data["summary"]["verdict"]
+        by_name = {f["symbol_name"]: f for f in data["findings"]}
+        assert len(by_name) == 8
+        sel = {name: f["evidence"]["selection"] for name, f in by_name.items()}
+        assert sel["first"]["candidate"] == "min"
+        assert "IndexError" in by_name["first"]["fix"] and "ValueError" in by_name["first"]["fix"]
+        assert sel["descending"]["candidate"] == "max"
+        assert sel["last"]["keyed"] and sel["last"]["position"] == "last"
+        assert "last" in by_name["last"]["tip"] and "first" in by_name["last"]["tip"]
+        assert sel["second"]["position"] == "interior" and sel["second"]["index"] == 1
+        assert sel["mutating"]["in_place"] and "input" in by_name["mutating"]["fix"]
+        assert sel["varying"]["reverse"] is None
+        assert sel["assigned"]["candidate"] == "min"
+        assert sel["page"]["candidate"] == "heapq.nsmallest"
+        assert "negative" in by_name["page"]["fix"]
+        for name in ("mutating", "second", "varying"):
+            assert sel[name]["candidate"] is None
+            assert by_name[name]["suggested_way"] != "direct-select"
+        for f in by_name.values():
+            assert f["tip"] in f["evidence_path"]
+            assert "best = min(items)" not in f["fix"]
+        text = invoke_cli(CliRunner(), args, cwd=proj).output
+        assert "Better:" not in text and "Fix:" not in text
+        assert by_name["mutating"]["fix"] in text and by_name["second"]["tip"] in text
+        sarif = json.loads(invoke_cli(CliRunner(), ["--sarif", *args], cwd=proj).output)
+        results = sarif["runs"][0]["results"]
+        assert len(results) == 8
+        assert all("fixes" not in r for r in results)
+        assert all(r["properties"]["selection"]["position"] for r in results)
+        assert any("IndexError" in r["message"]["text"] for r in results)
+        assert "Prefer direct-select" not in str(sarif)
+
+    def test_runtime_changes_priority_only(self, project_factory):
+        from roam.db.connection import open_db
+
+        proj = project_factory({"rank.py": "def best(xs):\n    return sorted(xs)[-1]\n"})
+
+        def query(*extra):
+            result = invoke_cli(CliRunner(), ["algo", "--task", "sort-to-select", *extra], cwd=proj, json_mode=True)
+            data = parse_json_output(result, "algo")
+            assert not data["summary"]["partial_success"]
+            return data["findings"]
+
+        (cold,) = query()
+        with open_db(readonly=False, project_root=proj) as conn:
+            conn.execute(
+                "INSERT INTO runtime_stats (symbol_id, symbol_name, trace_source, call_count, p99_latency_ms) "
+                "SELECT id, name, 'generic', 6000, 900 FROM symbols WHERE name='best'"
+            )
+            conn.commit()
+        (hot,) = query()
+        assert hot["impact_score"] > cold["impact_score"]
+        assert cold["confidence"] == hot["confidence"] != "high"
+        assert hot["tip"] == cold["tip"]
+        assert query("--confidence", "high") == []
+
+
 class TestCatalog:
     """Validate the universal catalog data structure."""
 
@@ -46,7 +1036,8 @@ class TestCatalog:
         # math invariant counts only the algorithm-family tasks — those with NO
         # ``family`` tag. Generic so each new family is excluded for free.
         math_tasks = {tid for tid, t in CATALOG.items() if not t.get("family")}
-        assert len(math_tasks) == 34, f"Expected 34 algorithm-family tasks, got {len(math_tasks)}"
+        # Includes both opt-in cross-language collection reviews.
+        assert len(math_tasks) == 36, f"Expected 36 algorithm-family tasks, got {len(math_tasks)}"
 
     def test_detector_registry_covers_catalog(self):
         from roam.catalog.detectors import _MATH_DETECTORS
@@ -1022,6 +2013,55 @@ class TestDetectors:
             hits = detect_io_in_loop(conn)
             assert len(hits) == 0
 
+    def test_io_uses_qualified_receivers_without_inventing_bare_calls(self, project_factory):
+        proj = project_factory(
+            {
+                "lookup.ts": """export function byCode(keys: string[]) {
+  const idByCode = new Map<string, number>();
+  for (const id of keys) {
+    consume(idByCode.get(id));
+  }
+}
+export function byFilter(keys: number[], rows: Item[]) {
+  for (const id of keys) {
+    consume(rows.find(x => x.id === id));
+  }
+}
+export async function remote(keys: string[]) {
+  for (const id of keys) {
+    consume(await api.get(id));
+  }
+}
+""",
+                "entries.py": """def offsets(keys):
+    path_offsets = {}
+    for key in keys:
+        consume(path_offsets.get(key))
+
+def both(keys, data):
+    for key in keys:
+        consume(data.get(key), get(key))
+
+def load(keys, db_client):
+    for key in keys:
+        consume(db_client.get(key))
+
+async def remote_value(keys, store):
+    for key in keys:
+        consume(await store.get(key))
+""",
+            }
+        )
+        result = invoke_cli(CliRunner(), ["algo", "--task", "io-in-loop", "--limit", "0"], cwd=proj, json_mode=True)
+        data = parse_json_output(result, "algo")
+        assert not data["summary"]["partial_success"]
+        hits = {f["symbol_name"]: f["evidence"] for f in data["findings"]}
+        assert set(hits) == {"both", "remote", "load", "remote_value"}
+        assert hits["both"]["ambiguous_io_calls"] == ["get"]
+        assert hits["remote"]["io_calls"] == ["api.get"]
+        assert hits["load"]["io_calls"] == ["db_client.get"]
+        assert hits["remote_value"]["io_calls"] == ["store.get"]
+
     def test_detect_io_in_loop_ambiguous_bare_get_low_confidence(self, project_factory, monkeypatch):
         proj = project_factory(
             {
@@ -1047,7 +2087,7 @@ class TestDetectors:
             assert evidence.get("ambiguous_io_only") is True
             assert "get" in evidence.get("ambiguous_io_calls", [])
 
-    def test_ambiguous_io_in_loop_runtime_escalates_confidence(self, project_factory, monkeypatch):
+    def test_ambiguous_io_runtime_raises_priority_without_resolving_receiver(self, project_factory, monkeypatch):
         proj = project_factory(
             {
                 "fetcher.py": (
@@ -1066,6 +2106,7 @@ class TestDetectors:
         with open_db(readonly=False, project_root=proj) as conn:
             sym = conn.execute("SELECT id FROM symbols WHERE name = 'fetch_users' LIMIT 1").fetchone()
             assert sym is not None
+            (cold,) = run_detectors(conn, task_filter="io-in-loop")
             conn.execute(
                 "INSERT INTO runtime_stats "
                 "(symbol_id, symbol_name, trace_source, call_count, p99_latency_ms, error_rate) "
@@ -1078,7 +2119,9 @@ class TestDetectors:
             assert len(hits) >= 1
             hit = next((h for h in hits if "fetch_users" in h.get("symbol_name", "")), None)
             assert hit is not None
-            assert hit["confidence"] in {"medium", "high"}
+            assert hit["impact_score"] > cold["impact_score"]
+            assert hit["confidence"] == cold["confidence"] == "low"
+            assert hit["review_only"] and not hit["suggested_way"]
             assert "runtime:" in hit.get("reason", "")
 
     def test_detect_io_in_loop_httpx_framework_pack(self, project_factory, monkeypatch):
@@ -1314,6 +2357,98 @@ class TestDetectors:
 
 class TestSerialAwaitLoop:
     """serial-await-loop detector for JS/TS Promise.all opportunities."""
+
+    @pytest.mark.parametrize("language", ["javascript", "typescript", "tsx", "jsx", "vue", "svelte"])
+    def test_script_slice_keeps_source_lines(self, language):
+        from roam.catalog.detectors import _serial_await_line
+
+        snippet = (
+            "async function run(xs) {\n"
+            "  for (const x of xs) {\n"
+            "    // await fake(x)\n"
+            "    await Promise.all(x);\n"
+            "    await λ(x);\n"
+            "  }\n"
+            "}"
+        )
+        assert _serial_await_line(snippet, language, method=False) == 4
+
+    def test_only_calls_inside_ordinary_for_of(self, project_factory):
+        proj = project_factory(
+            {
+                "jobs.js": """async function independent(xs) {
+  const values = [];
+  for (const x of xs) values.push(await compute(x));
+  return values;
+}
+async function ordered(xs) {
+  for (const x of xs) await publish(x);
+}
+async function separate(xs) {
+  for (const x of xs) log(x);
+  while (active()) await tick();
+}
+async function mixed(xs) {
+  await Promise.all([warm()]);
+  for (const x of xs) await compute(x);
+}
+async function stream(xs) {
+  for await (const x of xs) await publish(x);
+}
+async function quoted(xs) {
+  for (const x of xs) log("await publish(x)");
+}
+async function batched(xs) {
+  for (const x of xs) await Promise.all(x);
+}
+class Jobs {
+  async read(xs) {
+    for (const x of xs) await compute(x);
+  }
+}
+async function nested(xs) {
+  for (const x of xs) queue(async () => { await compute(x); });
+}
+async function keys(xs) {
+  for (const x in xs) await compute(x);
+}
+async function after(xs) {
+  for (const x of xs) log(x);
+  await compute(xs);
+}
+""",
+            }
+        )
+        result = invoke_cli(
+            CliRunner(),
+            ["algo", "--only", "detect_serial_await_loop", "--max-per-task", "20"],
+            cwd=proj,
+            json_mode=True,
+        )
+        data = parse_json_output(result, "algo")
+        assert not data["summary"]["partial_success"]
+        assert sorted(f["location"] for f in data["findings"]) == sorted(
+            ["jobs.js:3", "jobs.js:7", "jobs.js:15", "jobs.js:28"]
+        )
+
+    def test_parallelism_is_conditional_in_both_outputs(self, project_factory):
+        proj = project_factory(
+            {"save.ts": ("async function save(ids: string[]) {\n  for (const id of ids) await publish(id);\n}\n")}
+        )
+        args = ["algo", "--only", "detect_serial_await_loop"]
+        result = invoke_cli(CliRunner(), args, cwd=proj, json_mode=True)
+        data = parse_json_output(result, "algo")
+        (finding,) = data["findings"]
+        assert finding["location"] == "save.ts:2"
+        assert "independent" in finding["tip"]
+        assert "order" in finding["tip"]
+        assert "failure" in finding["tip"]
+        assert "replace `for-of-await`" not in " ".join(finding["evidence_path"])
+        assert "review" in data["summary"]["verdict"].lower()
+        text = invoke_cli(CliRunner(), args, cwd=proj)
+        assert text.exit_code == 0
+        assert finding["tip"] in text.output
+        assert "O(1) wall" not in text.output and "Better:" not in text.output
 
     def test_detects_for_of_with_await(self, project_factory, monkeypatch):
         proj = project_factory(
@@ -1888,6 +3023,72 @@ class TestDetectorsTier2:
             hits = detect_branching_recursion(conn)
             assert len(hits) >= 1
             assert hits[0]["task_id"] == "branching-recursion"
+
+    def test_recursion_requires_review_before_reuse(self, project_factory):
+        proj = project_factory(
+            {
+                "rates.py": """import functools
+
+def cost(n):
+    # @functools.cache would be stale after a rate change.
+    if n < 2:
+        return rate
+    return cost(n-1) + cost(n-2)
+
+def leaves(n):
+    if n >= 8:
+        return 1
+    return leaves(2*n) + leaves(2*n+1)
+
+@functools.cache
+def paths(n):
+    if n < 2:
+        return 1
+    return paths(n-1) + paths(n-2)
+
+@functools.lru_cache(maxsize=32)
+def bounded(n):
+    return 1 if n < 2 else bounded(n-1) + bounded(n-2)
+"""
+            }
+        )
+        args = ["algo", "--only", "detect_branching_recursion"]
+        report = parse_json_output(invoke_cli(CliRunner(), args, cwd=proj, json_mode=True), "algo")
+        assert not report["summary"]["partial_success"]
+        assert {f["symbol_name"] for f in report["findings"]} == {"cost", "leaves"}
+        assert {f["location"] for f in report["findings"]} == {"rates.py:7", "rates.py:12"}
+        for finding in report["findings"]:
+            assert "repeat" in finding["tip"].lower()
+            assert "effect" in finding["tip"].lower()
+            assert "maxsize=None" not in finding["fix"]
+            assert "replace `naive-branching`" not in " ".join(finding["evidence_path"])
+            assert "early-return" not in finding["evidence"]["to_suppress"]
+        text = invoke_cli(CliRunner(), args, cwd=proj)
+        assert text.exit_code == 0
+        assert "O(2^n)" not in text.output and "Better:" not in text.output
+        assert "Review" in text.output
+
+    def test_recursion_anchor_skips_declaration_and_other_receivers(self, project_factory):
+        proj = project_factory(
+            {
+                "counts.ts": (
+                    "export function paths(n: number): number {\n"
+                    "  if (n < 2) return 1;\n"
+                    "  return paths(n - 1) + paths(n - 2);\n"
+                    "}\n"
+                    "class Shape {\n"
+                    "  size(n: number): number {\n"
+                    "    if (n < 2) return other.size(n);\n"
+                    "    return this.size(n-1) + this.size(n-2);\n"
+                    "  }\n"
+                    "}\n"
+                )
+            }
+        )
+        result = invoke_cli(CliRunner(), ["algo", "--only", "detect_branching_recursion"], cwd=proj, json_mode=True)
+        report = parse_json_output(result, "algo")
+        assert not report["summary"]["partial_success"]
+        assert sorted(f["location"] for f in report["findings"]) == ["counts.ts:3", "counts.ts:8"]
 
     def test_branching_recursion_skips_fib(self, project_factory, monkeypatch):
         """Fibonacci is handled by its own detector — skip here."""

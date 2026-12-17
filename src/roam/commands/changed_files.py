@@ -637,6 +637,16 @@ class GitComparisonError(RuntimeError):
         super().__init__(detail)
 
 
+def indexed_symbols_for_path(conn, file_path: str) -> list[dict]:
+    """Fetch only the exact Git path. A suffix match can conceal a deleted API."""
+    rows = conn.execute(
+        "SELECT s.name, s.qualified_name, s.kind, s.signature, s.line_start, s.line_end, "
+        "s.visibility, s.is_exported FROM symbols s JOIN files f ON s.file_id = f.id WHERE f.path = ?",
+        (file_path,),
+    )
+    return [dict(row, is_exported=bool(row["is_exported"])) for row in rows]
+
+
 def git_changed_files_against_ref(root: Path, ref: str) -> list[str]:
     """Return changed paths; raise GitComparisonError when comparison is unavailable.
 
@@ -732,22 +742,29 @@ def parse_source_with_grammar(source: bytes, language: str):
     """
     from roam.index.parser import GRAMMAR_ALIASES
 
-    grammar = GRAMMAR_ALIASES.get(language, language)
-
     try:
         from roam.parser_pack import get_parser
 
+        if language in ("vue", "svelte"):
+            from roam.languages.js_imports import component_script_source
+
+            source, language = component_script_source(source)
+        grammar = GRAMMAR_ALIASES.get(language, language)
         parser = get_parser(grammar)
     except Exception as _exc:  # noqa: BLE001 — defensive
         # Grammar unavailable -> documented (None, None, None) sentinel;
         # surface the cause so a missing grammar isn't silently dropped.
         from roam.observability import log_swallowed
 
-        log_swallowed(f"changed_files:parse_source_with_grammar:get_parser:{grammar}", _exc)
+        log_swallowed(f"changed_files:parse_source_with_grammar:get_parser:{language}", _exc)
         return None, None, None
 
     try:
         tree = parser.parse(source)
+        if tree is not None and grammar in {"typescript", "tsx"}:
+            from roam.languages.js_module_use import recover_import_type_tree
+
+            tree = recover_import_type_tree(source, grammar, tree)
     except Exception as _exc:  # noqa: BLE001 — defensive
         # Parse failure -> documented (None, None, None) sentinel; surface
         # the cause so a malformed source isn't mistaken for "no symbols".

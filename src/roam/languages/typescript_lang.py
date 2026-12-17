@@ -118,6 +118,8 @@ _TS_TYPE_CONTEXT_NODES = frozenset(
 class TypeScriptExtractor(JavaScriptExtractor):
     """TypeScript extractor extending JavaScript with TS-specific constructs."""
 
+    VERSION = "2.3.1"
+
     @property
     def language_name(self) -> str:
         return "typescript"
@@ -125,6 +127,43 @@ class TypeScriptExtractor(JavaScriptExtractor):
     @property
     def file_extensions(self) -> list[str]:
         return [".ts", ".tsx", ".mts", ".cts"]
+
+    def extract_references(self, tree, source: bytes, file_path: str) -> list[dict]:
+        from .js_module_use import inline_type_imports
+
+        refs = super().extract_references(tree, source, file_path)
+        if b"import" not in source or b"(" not in source:
+            return refs
+        modules = None
+        for path, member, namespace in inline_type_imports(source, tree.root_node):
+            if modules is None:
+                modules = {(r["line"], r["target_name"]) for r in refs if r["kind"] == "module_import"}
+            operand = member.parent
+            key = (operand.start_point[0] + 1, path)
+            if key not in modules:
+                self._record_module_dependency(operand, path, refs)
+                modules.add(key)
+            name = self.node_text(member, source)
+            # A local variable can share its name with an unrelated exported
+            # constant. Prefer the enclosing callable before looking for a
+            # top-level type declaration or variable.
+            scope = self._call_scope(member, source)
+            ancestor = member.parent
+            while scope is None and ancestor is not None:
+                if ancestor.type in {"type_alias_declaration", "interface_declaration", "variable_declarator"}:
+                    declared = ancestor.child_by_field_name("name")
+                    if declared is not None and declared.type in {"type_identifier", "identifier"}:
+                        scope = self.node_text(declared, source)
+                    break
+                ancestor = ancestor.parent
+            ref = self._make_reference(
+                target_name=name, kind="type_ref", line=member.start_point[0] + 1, source_name=scope
+            )
+            # typeof import("m").X reads the value declaration in a type
+            # position. X may also be exported as a distinct type alias.
+            ref.update(binding_import_path=path, binding_export=name, binding_namespace=namespace)
+            refs.append(ref)
+        return refs
 
     def extract_symbols(self, tree, source: bytes, file_path: str) -> list[dict]:
         symbols = super().extract_symbols(tree, source, file_path)
@@ -447,6 +486,116 @@ class TypeScriptExtractor(JavaScriptExtractor):
                 decorators.append(self.node_text(child, source))
         return decorators
 
+    def _extract_call(self, node, source, refs, scope_name):
+        self._invocation_type_refs(node, source, refs, scope_name)
+        super()._extract_call(node, source, refs, scope_name)
+
+    def _extract_new(self, node, source, refs, scope_name):
+        self._invocation_type_refs(node, source, refs, scope_name)
+        super()._extract_new(node, source, refs, scope_name)
+
+    def _invocation_type_refs(self, node, source, refs, scope_name):
+        """Bind explicit call/constructor type arguments separately from runtime arguments.
+
+        The JS walker visits only the callee and value arguments. Limit these
+        additional edges to simple module types and imports. In particular a
+        function's type parameter must not pick up a like-named imported type.
+        """
+        args = node.child_by_field_name("type_arguments")
+        if args is None:
+            return
+        pending = list(reversed(args.named_children))
+        while pending:
+            child = pending.pop()
+            if child.type in {"function_type", "constructor_type", "call_signature", "method_signature"}:
+                # Callback-local generics can shadow module names. Leave those
+                # signatures to a scope-aware type checker.
+                if child.child_by_field_name("type_parameters") is None:
+                    pending.extend(reversed(child.named_children))
+                continue
+            if child.type in {
+                "array_type",
+                "formal_parameters",
+                "generic_type",
+                "index_type_query",
+                "intersection_type",
+                "lookup_type",
+                "object_type",
+                "optional_parameter",
+                "optional_type",
+                "parenthesized_type",
+                "property_signature",
+                "readonly_type",
+                "required_parameter",
+                "rest_type",
+                "tuple_type",
+                "type_annotation",
+                "type_arguments",
+                "union_type",
+            }:
+                pending.extend(reversed(child.named_children))
+                continue
+            if child.type != "type_identifier":
+                continue
+            name = self.node_text(child, source)
+            binding = self._lexical_binding(node, name, source, type_only=True)
+            imported = self._member_imports.get(name)
+            if binding is not None:
+                decl = binding.declaration
+                parent = decl.parent
+                if parent is not None and parent.type == "export_statement":
+                    parent = parent.parent
+                if decl.type == "type_parameter" or parent is None or parent.type != "program":
+                    continue
+            elif imported is None or imported[1] == "*":
+                continue
+            ref = self._make_reference(
+                target_name=name, kind="type_ref", line=child.start_point[0] + 1, source_name=scope_name
+            )
+            if binding is None:
+                ref.update(binding_import_path=imported[0], binding_export=imported[1], binding_namespace="type")
+            refs.append(ref)
+
+    def _annotation_reference(self, node, source, refs, scope_name):
+        """Retain the module identity of a named type used in a declaration."""
+        name = self.node_text(node, source)
+        if not name or name in _TS_BUILTIN_TYPES:
+            return
+        imported = getattr(self, "_member_imports", {}).get(name)
+        if imported is not None:
+            if imported[1] == "*" or self._lexical_binding(node, name, source, local_only=True, type_only=True):
+                return
+        elif hasattr(self, "_binding_cache"):
+            # A bare alias (including the head of Box<T>) must not resolve
+            # to an unrelated module just because the spelling is unique.
+            value = node.parent if node.parent.type == "generic_type" else node
+            if value.parent.type == "type_alias_declaration" and value == value.parent.child_by_field_name("value"):
+                binding = self._lexical_binding(node, name, source, type_only=True)
+                if binding is None:
+                    return
+                parent = binding.declaration.parent
+                if parent is not None and parent.type == "export_statement":
+                    parent = parent.parent
+                if parent is None or parent.type != "program":
+                    return
+        # A type parameter on an interface, alias or callback doesn't
+        # introduce a JavaScript value scope. It still hides an import.
+        ancestor = node.parent
+        while ancestor is not None and ancestor.type != "program":
+            params = ancestor.child_by_field_name("type_parameters")
+            if params is not None:
+                for param in params.named_children:
+                    declared = param.child_by_field_name("name")
+                    if declared is not None and self.node_text(declared, source) == name:
+                        return
+            ancestor = ancestor.parent
+        ref = self._make_reference(
+            target_name=name, kind="type_ref", line=node.start_point[0] + 1, source_name=scope_name
+        )
+        if imported is not None:
+            ref.update(binding_import_path=imported[0], binding_export=imported[1], binding_namespace="type")
+        refs.append(ref)
+
     def _walk_type_node(self, node, source, refs, scope_name):
         """Collect type_ref edges from a TS type annotation / constraint / implements clause.
 
@@ -460,30 +609,18 @@ class TypeScriptExtractor(JavaScriptExtractor):
         # Handle being called directly on the type leaf itself
         ntype = node.type
         if ntype == "type_identifier":
-            name = self.node_text(node, source)
-            if name and name not in _TS_BUILTIN_TYPES:
-                refs.append(
-                    self._make_reference(
-                        target_name=name,
-                        kind="type_ref",
-                        line=node.start_point[0] + 1,
-                        source_name=scope_name,
-                    )
-                )
+            self._annotation_reference(node, source, refs, scope_name)
             return
         if ntype == "generic_type":
             name_part = node.child_by_field_name("name")
-            if name_part:
-                name = self.node_text(name_part, source)
-                if name and name not in _TS_BUILTIN_TYPES:
-                    refs.append(
-                        self._make_reference(
-                            target_name=name,
-                            kind="type_ref",
-                            line=node.start_point[0] + 1,
-                            source_name=scope_name,
-                        )
-                    )
+            # The inline-import pass owns these qualified types and binds
+            # them to the original module. Keep walking their type arguments.
+            if name_part and not (
+                name_part.type == "nested_type_identifier"
+                and source.startswith(b"import", name_part.start_byte)
+                and name_part.text.startswith(b"$")
+            ):
+                self._annotation_reference(name_part, source, refs, scope_name)
             for sub in node.children:
                 if sub.type in ("type_arguments", "type_annotation"):
                     self._walk_type_node(sub, source, refs, scope_name)
@@ -491,33 +628,12 @@ class TypeScriptExtractor(JavaScriptExtractor):
         for child in node.children:
             ctype = child.type
             if ctype == "type_identifier":
-                name = self.node_text(child, source)
-                if name not in _TS_BUILTIN_TYPES:
-                    refs.append(
-                        self._make_reference(
-                            target_name=name,
-                            kind="type_ref",
-                            line=child.start_point[0] + 1,
-                            source_name=scope_name,
-                        )
-                    )
+                if ntype == "type_parameter" and child == node.child_by_field_name("name"):
+                    # The parameter is declared here. Its constraint may still refer to another type.
+                    continue
+                self._annotation_reference(child, source, refs, scope_name)
             elif ctype == "generic_type":
-                name_part = child.child_by_field_name("name")
-                if name_part:
-                    name = self.node_text(name_part, source)
-                    if name not in _TS_BUILTIN_TYPES:
-                        refs.append(
-                            self._make_reference(
-                                target_name=name,
-                                kind="type_ref",
-                                line=child.start_point[0] + 1,
-                                source_name=scope_name,
-                            )
-                        )
-                # Recurse into type arguments for nested generics like Foo<Bar<Baz>>
-                for sub in child.children:
-                    if sub.type in ("type_arguments", "type_annotation"):
-                        self._walk_type_node(sub, source, refs, scope_name)
+                self._walk_type_node(child, source, refs, scope_name)
             elif ctype == "formal_parameters":
                 # Parameter list inside function_type / constructor_type.
                 # Each parameter may carry a type_annotation; walk those.
@@ -595,7 +711,15 @@ class TypeScriptExtractor(JavaScriptExtractor):
         """
         for child in node.children:
             ctype = child.type
-            if ctype in _TS_TYPE_CONTEXT_NODES:
+            if (
+                node.type == "type_alias_declaration"
+                and child == node.child_by_field_name("value")
+                and ctype in {"type_identifier", "generic_type"}
+            ):
+                declared = node.child_by_field_name("name")
+                owner = self.node_text(declared, source) if declared is not None else scope_name
+                self._walk_type_node(child, source, refs, owner)
+            elif ctype in _TS_TYPE_CONTEXT_NODES:
                 self._walk_type_node(child, source, refs, scope_name)
             elif ctype == "import_statement":
                 self._extract_esm_import(child, source, refs, scope_name)

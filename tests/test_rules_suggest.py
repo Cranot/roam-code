@@ -84,6 +84,111 @@ def _run(args, cwd):
 # ---------------------------------------------------------------------------
 
 
+def test_observed_import_rule_roundtrips_and_rejects_a_one_commit_burst(tmp_path):
+    proj = _seed_repo(tmp_path)
+    for name in ("left", "right"):
+        (proj / "src" / f"{name}.py").write_text(
+            "from legacy.prices import lookup\nfrom legacy.prices import rate\n", encoding="utf-8"
+        )
+        subprocess.run(["git", "add", "src"], cwd=proj, check=True)
+        subprocess.run(["git", "commit", "-qm", name], cwd=proj, check=True)
+    args = ["--json", "rules-suggest", "--review-import", "legacy.prices", "--write"]
+    target = proj / ".roam" / "rules.yml"
+    result, one = _run(args + ["--range", "HEAD~1..HEAD"], cwd=proj)
+    assert result.exit_code == 0, result.output
+    assert one["import_review"]["matched_commits"] == 1
+    assert not one["summary"]["write"]["written"] and not target.exists()
+    result, two = _run(args + ["--range", "HEAD~2..HEAD"], cwd=proj)
+    assert result.exit_code == 0, result.output
+    assert two["import_review"]["matched_commits"] == 2
+    assert len(set(two["import_review"]["example_commits"])) == 2
+    assert two["summary"]["write"]["written"]
+    assert target.read_text(encoding="utf-8") == two["suggested_roam_rules_yml"]
+    from roam.rules.engine import _parse_simple_yaml
+
+    assert _parse_simple_yaml(target)["rules"][0]["forbidden_target_glob"] == "legacy.prices"
+    for module, expected in (("legacy.prices", 1), ("legacy.prices_v2", 0)):
+        (proj / "review.patch").write_text(
+            "diff --git a/other.py b/other.py\n--- a/other.py\n+++ b/other.py\n"
+            f"@@ -0,0 +1 @@\n+from {module} import price\n",
+            encoding="utf-8",
+        )
+        result, check = _run(["--json", "rules-validate", "--against", "review.patch"], cwd=proj)
+        assert result.exit_code == 0, result.output
+        assert check["summary"]["dry_run_matches"] == expected
+        assert check["summary"]["warnings_count"] == 0
+        if expected:
+            assert check["dry_run_violations"][0]["severity"] == "WARN"
+    result, _ = _run(["rules-suggest", "--review-import", "legacy.*"], cwd=proj)
+    assert result.exit_code == 2
+
+
+def test_unscanned_history_is_not_a_clean_review(tmp_path):
+    proj = _seed_repo(tmp_path)
+    for scope, state in [("HEAD..HEAD", "no_commits_in_range"), ("no-such-ref..HEAD", "range_unavailable")]:
+        result, _ = _run(["--json", "rules-suggest", "--range", scope, "--write"], cwd=proj)
+        data = json.loads(result.stdout)
+        assert data["summary"]["state"] == state
+        assert data["summary"]["partial_success"] and data["summary"]["commits_scanned"] == 0
+        assert data["suggested_ci_gates"] == [] and not data["summary"]["write"]["written"]
+        assert not (proj / ".roam/rules.yml").exists()
+
+
+def test_partial_history_keeps_observations_without_gate(tmp_path, monkeypatch):
+    proj = _seed_repo(tmp_path)
+    commits = [{"sha": c * 40, "kinds": ["impact x1"]} for c in "ab"]
+    monkeypatch.setattr(
+        cmd_rules_suggest,
+        "_run_postmortem",
+        lambda *a, **k: {
+            "summary": {"commits_scanned": 2, "partial_success": True},
+            "commits": commits,
+        },
+    )
+    result, _ = _run(["--json", "rules-suggest", "--write"], cwd=proj)
+    data = json.loads(result.stdout)
+    assert data["summary"]["partial_success"]
+    assert data["recurring_risk_classes"][0]["class"] == "impact"
+    assert not data["suggested_ci_gates"] and not data["summary"]["write"]["written"]
+
+
+def test_scope_is_forwarded_by_mcp(tmp_path):
+    import inspect
+
+    from roam.mcp_server import roam_rules_suggest
+
+    proj = _seed_repo(tmp_path)
+    data = inspect.unwrap(roam_rules_suggest)(root=str(proj), commit_range="HEAD~1..HEAD")
+    assert data["summary"]["range"] == "HEAD~1..HEAD"
+    assert data["summary"]["commits_scanned"] == 1
+
+
+def test_unknown_policy_cannot_be_invented_from_a_detector_count(tmp_path):
+    from roam.commands.cmd_pr_replay import _aggregate_by_detector, _build_review_suggestions
+
+    proj = _seed_repo(tmp_path)
+    commits = [{"sha": c * 40, "kinds": ["clones-not-edited x2", "layer-violation x1"]} for c in "ab"]
+
+    def build(rows):
+        return _build_review_suggestions(by_detector=_aggregate_by_detector(rows), commits=rows, tier="sample")
+
+    assert not build(commits[:1])["recurring_risk_classes"]
+    assert not build(commits[:1])["suggested_ci_gates"]
+    result = build(commits)
+    assert "suggested_roam_rules_yml" not in result
+    assert result["recurring_risk_classes"][0]["example_commits"] == ["a" * 40, "b" * 40]
+    assert len(result["suggested_ci_gates"]) == 1
+    (proj / "review.patch").write_text(
+        "diff --git a/src/b.py b/src/b.py\n--- a/src/b.py\n+++ b/src/b.py\n"
+        "@@ -1,2 +1,2 @@\n def beta():\n-    return 2\n+    return 3\n",
+        encoding="utf-8",
+    )
+    gate = result["suggested_ci_gates"][0]["gate"].split()
+    assert gate[:2] == ["roam", "critique"]
+    observed, parsed = _run(["--json", *gate[1:]], cwd=proj)
+    assert observed.exit_code == 0 and parsed["command"] == "critique", observed.output
+
+
 def test_command_is_registered():
     """``rules-suggest`` is wired into the root CLI group."""
     assert "rules-suggest" in cli.list_commands(None)
@@ -116,6 +221,8 @@ def test_text_mode_on_range_no_crash(tmp_path):
 def test_text_mode_no_recurring_findings_message(tmp_path):
     """The empty case prints a clean 'no suggestions' line, never a traceback."""
     proj = _seed_repo(tmp_path)
+    setup, _ = _run(["clones", "--persist"], cwd=proj)
+    assert setup.exit_code == 0, setup.output
     result, _ = _run(["rules-suggest", "--range", "HEAD~1..HEAD"], cwd=proj)
     assert result.exit_code == 0, result.output
     assert "no suggestions" in result.output.lower()

@@ -36,6 +36,47 @@ def cli_runner():
 # ---------------------------------------------------------------------------
 
 
+def test_base_signature_uses_only_the_first_line():
+    from types import SimpleNamespace
+
+    from roam.languages.generic_lang import GenericExtractor
+
+    extractor = GenericExtractor()
+    assert extractor.get_signature(None, b"") is None
+    for data, expected in [
+        (b"\nbody", None),
+        (b"single", "single"),
+        (b"fn(x) { \r\n" + b"body\n" * 10000, "fn(x)"),
+        ("  def α():\npass".encode(), "  def α()"),
+        (b"\xff\xfa\nignored", "\ufffd\ufffd"),
+    ]:
+        node = SimpleNamespace(start_byte=3, end_byte=3 + len(data))
+        assert extractor.get_signature(node, b"abc" + data + b"tail") == expected
+
+
+def test_base_signature_limits_decoding_and_respects_custom_text():
+    from types import SimpleNamespace
+
+    from roam.languages.generic_lang import GenericExtractor
+
+    class ObservedBytes(bytes):
+        def __getitem__(self, key):
+            part = super().__getitem__(key)
+            assert len(part) <= 8, "signature extraction copied the body"
+            return part
+
+    data = ObservedBytes(b"old\nname():\n" + b"body\n" * 1000)
+    node = SimpleNamespace(start_byte=4, end_byte=len(data))
+    extractor = GenericExtractor()
+    assert extractor.get_signature(node, data) == "name()"
+
+    class Custom(GenericExtractor):
+        def node_text(self, node, source):
+            return "custom:\nignored"
+
+    assert Custom().get_signature(node, data) == "custom"
+
+
 def _parse_and_extract(source_text: str, file_path: str, language: str = None):
     """Parse source text and extract symbols + references.
 
@@ -2209,6 +2250,53 @@ class TestCSharpReferenceExtraction:
 # ===========================================================================
 # W646 -- drift guard: _LANGUAGE_EXTRACTORS vs _SUPPORTED_LANGUAGES
 # ===========================================================================
+
+
+def test_all_mapped_extensions_agree_on_extractor():
+    from roam.index.parser import EXTENSION_MAP, detect_language
+    from roam.languages.registry import (
+        get_extractor,
+        get_extractor_for_file,
+        get_language_for_file,
+        get_supported_languages,
+    )
+
+    for ext, expected in EXTENSION_MAP.items():
+        path = "src/Example" + ext
+        assert get_language_for_file(path) == detect_language(path) == expected
+        assert get_extractor_for_file(path) is get_extractor(expected), path
+    assert get_language_for_file("Thing.object-meta.xml") == detect_language("Thing.object-meta.xml") == "sfxml"
+    assert get_extractor_for_file("Thing.object-meta.xml") is get_extractor("sfxml")
+    assert "bash" not in get_supported_languages()
+    assert get_extractor_for_file("file.unregistered_language") is None
+    with pytest.raises(ValueError, match="Unsupported language"):
+        get_extractor("unregistered_language")
+
+
+def test_shell_functions_reach_file_after_full_and_incremental_index(project_factory, cli_runner, monkeypatch):
+    from conftest import index_in_process
+
+    proj = project_factory(
+        {
+            "tools/helpers.sh": "# fake() { echo x; }\nreal_task() { echo ok; }\n",
+            "tools/empty.sh": "# no functions here\n",
+            "tools/sample.py": "def ordinary(): pass\n",
+        }
+    )
+    monkeypatch.chdir(proj)
+
+    def names(filename):
+        result = invoke_cli(cli_runner, ["--json", "file", filename])
+        assert result.exit_code == 0, result.output
+        return {s["name"] for s in json.loads(result.stdout)["symbols"]}
+
+    assert names("tools/helpers.sh") == {"real_task"}
+    assert names("tools/empty.sh") == set()
+    assert names("tools/sample.py") == {"ordinary"}
+    (proj / "tools/helpers.sh").write_text("revised_task() { echo revised; }\n")
+    output, rc = index_in_process(proj)
+    assert rc == 0, output
+    assert names("tools/helpers.sh") == {"revised_task"}
 
 
 class TestExtractorRegistryDriftGuard:

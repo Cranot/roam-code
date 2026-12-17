@@ -155,18 +155,284 @@ additional scope rules outside this guard.
 Static impacted-test selection still needs corroboration from real tests.
 For method calls, Roam can identify the lexical target of `self.method()`
 in an ordinary instance method or a closure that captures that receiver.
+Python extractor 3.5.0 follows an indexed result such as `build()[0].strip()`
+back to a locally resolved or imported `build`. This does not identify the
+type of the selected element. Refresh older indexes with `roam index --force`.
 It can follow zero-argument `super()` through a single, directly named
 base class in the same file. A runtime subclass may override a method.
 Decorators, multiple inheritance and receivers without an established type
 can leave a call unresolved.
 
 Affected tests can reach a base class through a function-local subclass,
-including through an unambiguous explicit package re-export. Run `roam index`
-after upgrading to refresh Python files with the earlier extractor.
-Snapshot metrics definition 4 covers the changed graph. Historical snapshots
-keep their definition, so cross-version deltas are withheld.
+including through an unambiguous explicit package re-export.
+
+For Python functions with the same name, start with a file-qualified target.
+For example, after indexing a checkout containing `billing/current.py`, use
+`roam --json impact billing/current.py:amount` and
+`roam --json affected-tests billing/current.py:amount`. Inspect the named
+callers and test files. A direct reference is a static relationship. It
+does not establish that the test would fail after an edit.
+
+Roam uses the module in a plain `from billing.current import amount` for
+lowercase function calls and callback arguments. An import directly inside
+a function or method can also distinguish same-named helpers. This requires
+an earlier, unambiguous binding in that function. Competing writes and
+local shadowing can prevent resolution. Conditional imports, dynamically
+constructed exports, custom import paths and runtime replacements can
+still need inspection. Recheck a missing edge against the actual import
+and run the relevant tests before excluding an implementation.
+
+For an explicit module-level `from billing import charge as submit`, Roam
+can follow a bare `submit(order)` call to an indexed function or class,
+including through an unambiguous package re-export. It also checks the
+binding for callbacks passed by name, bare decorators and a renamed
+constructor used in `Record().read()`. A local parameter, assignment or
+competing import can block the alias lookup. A plain imported class can
+also disambiguate constructors that share a name. Ordinary name lookup
+remains heuristic when the class cannot be established.
+
+For Python expressions such as `build().read().strip()` and
+`factory()()`, look for the call to the named helper. Roam checks local
+declarations and explicit imports when recovering that call. The return
+type and subsequent method dispatch can still be unknown. In a
+comprehension, the loop variable can hide an outer name in the body,
+filters and subsequent iterables. The first iterable uses the outer scope.
+
+An augmented assignment such as `parts += convert(items)` can also
+contribute calls. The separate string-reference scan in `impact` looks
+for quoted names in eligible files. It excludes compiled gettext catalogs
+identified by the file suffix and binary signature. If a file it tries to
+read is unavailable or cannot be decoded, it keeps readable matches and
+reports a partial result. The scan is bounded and cannot infer computed
+strings or prove runtime use.
+
+For explicit Python imports, Roam checks the repository root, `src/` and
+the nearest enclosing directory with an indexed `manage.py` that imports
+and calls Django's `execute_from_command_line`. It reads source without
+starting Django. A renamed import with competing module paths stays
+unresolved. Relative imports in a nested project stay with their package.
+These paths approximate a launch environment. Overloads, multiple
+declarations, wildcard imports, other package roots and computed attributes
+can leave real callers absent. Inspect the import, the receiving code and
+the behavior under test before excluding work. Python methods in the direct
+dependents of `roam impact` include the owning class when available, so
+two constructors in one file can be distinguished.
+
+Run `roam index` after upgrading to refresh Python files with the earlier
+extractor. Snapshot metrics definition 8 includes Python import resolution
+for same-named functions. Historical snapshots keep their definition, so
+cross-version deltas are withheld.
+
+### Follow a call through an imported module
+
+Use the exact indexed path when modules share a name.
+
+```bash
+roam --json uses billing/totals.py:calculate
+roam --json test-map billing/totals.py:calculate
+roam --json affected-tests billing/totals.py:calculate
+```
+
+In Python, a direct `import totals` or `import billing.totals as totals`
+can identify the target of `totals.calculate()`, including a call inside
+another call's arguments. This also applies to direct imports in a
+function body. A shadowing parameter, competing write or conditional
+import can leave the receiver unresolved. A driver that receives a
+module as an argument can exercise the code without a resolved edge.
+
+For symbol queries, `test-map` counts incoming edges from test files in
+`summary.direct_tests`. A test can pass a function as a value without
+calling it. Use `summary.direct_call_edges` for the call subset and
+`direct_tests[].line` to inspect the site. Repeated calls in one caller
+can share an edge. Importers and direct references can overlap.
+
+Inspect `review_suggestions` separately. An indexed call from a Python
+`selftest` or `self_test` function gives a source location. An import in
+a custom driver such as `local_selftest_orders.py` is weaker evidence.
+Read its entry point to identify the real test runner and invocation.
+Both suggestions stay outside automatic test selection and run commands.
+
+### Django tests to inspect
+
+When several definitions match an exact symbol name, `affected-tests` flags
+the result as partial, shows candidates for one definition and withholds
+generated test commands. Inspect `target_choices` (up to eight entries)
+and `summary.target_matches`. Use a repository-relative path and qualified
+name, for example `roam affected-tests backend/common/custom_fields.py:validate_payload`.
+This form requires an exact match within that file. Two declarations can
+still share a qualified name in one file.
+
+For example, a shared `custom_fields.py` validator may have a caller in
+`orders/views.py`. The app's endpoint test can reach the view through
+framework dispatch, leaving no direct static path from that test.
+`roam --json affected-tests validate_payload` can list
+`orders/tests/test_custom_fields.py` in `review_suggestions`. Inspect the
+reported caller, route, request and assertions. Check that the test reloads
+the object and compares the values your change should preserve or update.
+
+This heuristic looks for an indexed call in a sibling Django app with a
+recognised `AppConfig` declaration, a matching multiword feature filename
+and a test definition. It shows up to eight extra files and four call sites
+per file, favouring views. Check omitted counts and search independently for
+other names, routes and test layouts. Suggestions stay outside the selected
+test list, generated commands and Verify. A match establishes neither
+execution nor coverage. An empty list cannot justify skipping tests.
+When an exact Python symbol has no selected or suggested tests, Roam can
+offer a literal search such as `roam grep --test-only -F ProductContainer`.
+It can find mentions in test names, strings and documentation. Verify
+the actual behavior independently. Indirect calls can omit the name entirely.
+
+## How a file reaches the language tools
+
+Run `roam index --force` once when moving an existing project to these
+extractors. Check a representative file with `roam --json file src/main.ts`
+using a path in that project. Follow an actual symbol with `roam --json uses MyType`.
+A file row confirms discovery. A declaration, a reference to it and a
+resolved edge to the right declaration are three separate observations.
+
+The parser and registry share file detection. A mapped extension can use a
+generic extractor when the grammar is installed. For instance, shell
+function declarations can appear in the index without language-specific
+shell call resolution. The primary language list remains separate from
+these best-effort mappings. An empty symbol list for a data or markup file
+gives little information about its contents.
+
+In `roam --json index`, `corpus.parseable_files` counts files in the
+primary language set and `corpus.parsed_files` counts those with a
+symbol other than a synthetic module anchor. Check
+`parse_coverage_excluded_languages` for generic and plugin mappings.
+When the denominator is zero, the numeric zero in `parse_coverage_pct`
+has no eligible files behind it. Use `roam --json file` with a specific
+path to inspect declarations from a generic mapping.
+
+`roam --json algo --list-detectors` reports declared language identifiers.
+Use the indexed language name, for example `c_sharp` for C#. A grammar may
+have a different spelling. JavaScript and TypeScript family checks include
+module variants such as `.mts` and `.cts` through their recorded language.
+Detector availability alone cannot establish that the specific operation
+in the file is recognized.
+
+For PHP, a named class literal inside a receiver such as
+`app(OrderService::class)->run()` can contribute a reference to the class
+even when the method returned by a factory cannot be resolved. Check import
+aliases and collisions before interpreting a missing or ambiguous use.
+In PHP, `$row?->amount` reads a property. A method call needs
+parentheses. In `$this->order()?->amount`, Roam can retain the call to
+`order` when the declaring class or trait defines it. The receiver of a
+call through an arbitrary variable can remain unknown.
+
+A short `roam uses` query can combine several definitions. For PHP, use
+the backslash-separated **indexed** name. For instance, run
+`roam --json uses 'App\Invoice\amount' --full` or restrict it to a
+single repository-relative path with
+`roam --json uses 'src/Invoice.php:App\Invoice\amount' --full`.
+An unresolved qualified lookup differs from a resolved definition with
+zero consumers.
+
+## Check the exact definition before measuring impact
+
+Use `roam --json impact src/models.ts:Row` for one definition. A supplied
+repository path restricts the search to that file. Check `target_location`
+when resolved and inspect the candidate definitions when ambiguous.
+Missing and ambiguous targets mark the result partial. For compatibility
+the numeric risk fields retain their floor. When `risk_classification` is
+`unknown`, impact was not measured. Even a measured zero means the indexed
+graph supplied no dependents within the reported scope.
+
+## Follow a type to its consumers
+
+A change to a record can matter to code that only mentions a container.
+After rebuilding the index, try an exact definition in your repository.
+
+```bash
+roam uses src/models.ts:Item --type-paths
+roam --json uses src/models.ts:Item --type-paths --full
+```
+
+With the MCP tool, set `type_paths=true` on `roam_uses` with the same
+`symbol`. A missing or ambiguous definition stops the traversal. Use the
+file and qualified name to disambiguate when the definitions allow it.
+The normal `consumers` counts still describe direct evidence.
+
+For example, a witness might run from `Item` through the field
+`Packet.item`, its enclosing interface `Packet`, the alias `Card`, and
+finally a component's `emit` declaration. The field-to-interface step
+is labeled `member_of`. Each other step follows an indexed `type_ref`
+back to the symbol that refers to that type. Open the reported source
+locations before deciding which tests to run.
+
+- `type_paths.paths` holds one shortest witness per reached symbol.
+  Indirect consumers appear first. The default shows up to 20.
+  `--full` includes all observed witnesses within the same search limits.
+- A search follows up to three type references and processes up to 2,000
+  reference rows. A field or property can lead to its enclosing interface
+  or struct in the same file. Calls, imports and arbitrary class members
+  do not extend the path.
+- A `complete` search covers that bounded portion of the current index.
+  `truncated` indicates the row limit interrupted it. `unavailable`
+  indicates a failed check. Both conditions mark the result partial.
+  Zero paths means the index supplied no such link. A type reference can
+  arise in an annotation, a cast or a runtime check depending on the
+  language. It alone establishes neither execution nor a breaking change.
+
+## Check the boundary between two repositories
+
+In a configured workspace, `roam --json ws resolve` rebuilds cross-repo
+edges. It can match typed client calls such as `api.get<Result>('/items')`
+to routes inside literal Laravel prefix groups. Compare the frontend and
+backend file and line before inferring which controller handles a request.
+A backend symbol can be empty even when a route line is known.
+
+`matched_count` counts frontend calls with candidates per configured
+connection. `candidate_pairs` counts all plausible pairs. A call with
+several candidates contributes once to the first count and creates no
+stored edge. Check `ambiguous_calls`, `stored_edges`, `scan_omissions` and
+`matches_truncated` alongside the rate. Dynamic URLs and prefixes passed
+through helper methods can leave real connections unresolved. A route
+match alone says nothing about response fields or compatibility.
 
 ## TypeScript and browser projects
+
+Vue and Svelte scripts keep the component's file identity. Indexing,
+historical comparisons and clone scans share the inline script regions.
+The byte positions of code survive non-ASCII markup, CRLF and inline tags.
+The shared reader handles JS, JSX, TS and TSX. External script paths are
+handled separately by import verification. The combined index tree uses
+one grammar for all inline blocks. Mixed dialects and unsupported script
+languages can limit extraction.
+
+`roam syntax-check` checks the component markup and supported inline
+scripts separately. A skipped or incomplete script check limits the result.
+For a Vue template interpolation misread as markup, the command can check
+a single-line TypeScript generic cast and retry the surrounding markup
+with just the generic arguments masked. It does not type-check the
+expression, run the component compiler or check external script contents.
+The JS algorithm checks for queue shifts, repeated concatenation, repeated
+sorting, JSON cloning and deletion in loops use script bodies in components.
+They still rely on source patterns and can miss compact or indirect code.
+
+An explicit type argument in `ref<Row[]>()`, `defineProps<{ row: Row }>()`
+or `new Map<string, Row>()` can now contribute a type reference, including
+an imported alias. In `factory(load())(save())`, the factory and both
+arguments can contribute calls. The returned callable can remain unknown.
+Named tuples and simple callback signatures in generic arguments can
+also name imported types. A locally generic callback can introduce its
+own type parameters, so that signature is skipped.
+
+An inline `import('./models').Row[]` references a type. In
+`typeof import('./models').build`, the type depends on the exported
+value. Neither expression establishes a call. Roam keeps the original
+module and exported name, follows explicit type re-exports, and separates
+these two kinds of lookup even when a module exports both under the same
+name. For some array and generic forms the grammar needs a retry. The
+index and historical reader check the type position, require a clean
+retry and keep the original bytes for locations and signatures.
+
+Check inferred types, nested namespaces, escaped specifiers, anonymous
+defaults, declaration merging and dependencies outside the index with the
+project compiler. An indexed edge can represent several occurrences of
+the same relationship. Its line is one location, so a count of consumer
+edges is unsuitable for counting every use in the source.
 
 JavaScript/TypeScript member calls require receiver ownership evidence: a
 class instance or static context for `this`, a direct TypeScript annotation,
@@ -330,6 +596,33 @@ does not prove purity. Likewise, `beginPath()` and `beginRound()` are not
 transaction openers, and browser/network mutations alone do not establish that
 a database transaction is missing.
 
+### Nested applications and component scripts
+
+For a conventional `@/` import, a matching configured path takes
+precedence. Without one, Roam can look in the importing application's
+`src/` from that tree and its sibling test directories. When both an
+inner and an outer source tree supply the target, inspect the bundler
+configuration. Use `roam index --force` after changing alias configuration
+or adding a previously missing dependency.
+
+The component reader preserves script line numbers. Indexing can keep a
+supported script from a mixed component while reporting the unsupported
+block as a parse issue. Check the index summary before using missing
+edges. A supported TypeScript loader such as
+`original<typeof import('./module')>()` uses that module in a type
+query. A separate `import('./module')` at runtime has a different role.
+
+### PHP static calls
+
+For a named static call such as `Totals::calculate()`, Roam can follow
+class imports, aliases and fully qualified names, including calls inside
+callbacks in method chains. Check the declaring namespace and method.
+The resolver requires a unique exact static declaration. A property,
+an instance method or an ambiguous declaration does not supply that
+evidence. `Totals::calculate(...)` creates a callable reference.
+`Totals::calculate(...$args)` calls the method. Check dynamic receivers
+and inherited dispatch separately.
+
 ## Rust method calls
 
 A Rust method call `value.method()` becomes an edge only when the code shows the
@@ -352,6 +645,275 @@ patterns and closure parameters, a chain through a method declared in another
 file, and a type whose `impl` has two methods of one name.
 
 ## Review an algorithm finding
+
+Use `roam algo --list-tasks --task sort-to-select` to read a worked example
+without indexing a project. With an index, run
+`roam --json algo --task sort-to-select` to inspect actual sites.
+The example asks which record wins a tie. Given two equally ranked records
+A and B in that order, Python's stable sort puts B last. Calling `max`
+with the same key returns A. A change that preserves the score can still
+change the winning record.
+
+For JavaScript and TypeScript, run
+`roam --json algo --list-tasks --task js-json-deepclone` for six examples.
+Try a plain object and then a proxy around the same object. A JSON
+round trip can succeed while `structuredClone` raises `DataCloneError`.
+This matters for [Vue reactive objects](https://vuejs.org/api/reactivity-core.html#reactive)
+and [proxies nested inside a value](https://html.spec.whatwg.org/multipage/structured-data.html#structuredserializeinternal).
+Even with two successful copies, check the type of a date, the presence
+of an undefined field and the identity of shared children. A JSON
+snapshot can be a caller requirement. Measure the sizes and number
+of copies before drawing a conclusion about cost.
+
+For a matching copy wrapper, `roam --json algo --task js-json-deepclone`
+can include `evidence.vue_copy_input` on a finding. Follow the caller
+and origin lines. A value from `ref` or `reactive` makes the proxy case
+worth testing with the application's actual input. The check looks for
+a direct single-parameter arrow wrapper, a named Vue import and immutable
+bindings. It can follow one local factory with an explicit shorthand
+return. It reports one example caller. Neither the presence nor the
+absence of that example determines the runtime value.
+
+For Python sorts, `evidence.selection` records the position, index where
+known, key presence, direction and whether the receiver was sorted in place.
+A null `reverse` means the direction depends on an expression. A null
+`candidate` means the detector has no specific alternative. Check empty
+inputs, mutation, and ties. For a prefix, try negative and boundary sizes
+and measure with representative input orders. The detector follows direct
+subscripts and a narrow adjacent-statement pattern. It can miss aliases or
+intervening branches. A local syntax match cannot establish the runtime
+binding of a global name or method. Same-line selections after the first
+carry an `occurrence` in source order for baseline and SARIF comparisons.
+Reordering those selections can change their identity.
+
+The catalog also includes worked examples for `nested-lookup`,
+`loop-invariant-call`, `io-in-loop`, `branching-recursion` and
+`serial-await-loop`. When a finding has `review_only: true`, use the
+`tip` and `fix` fields as questions and checks. SARIF omits replacement
+edits for these findings. Runtime frequency can raise review priority.
+Establish that the changed behavior is acceptable before measuring a speedup.
+
+### Choose an example that can change the decision
+
+Run `roam --json algo --list-tasks --task sort-to-select` and read
+`tasks[0].review.cases`. These inputs describe a small reference operation.
+Check that the caller requires the same behavior before adapting one to a
+test. For the last record of a stable ascending sort, the example scores
+`[1, 0, 1, 0]` select source position 2. A first-maximum implementation
+selects position 0. Both return a score of 1. A test comparing scores
+alone accepts the wrong record. Also check the empty-input exception and
+a late failing key, which these integer scores cannot exercise.
+
+For `nested-lookup`, compare ordered pairs of source positions. For
+`loop-invariant-call` and `io-in-loop`, compare attempted reads as well as
+values. For `branching-recursion`, change one input to the cached result.
+For `serial-await-loop`, observe which jobs start and which effects commit
+after a failure. These examples describe the catalog model only.
+
+Python `io-in-loop` locations derived from source use the matching call
+inside a repeated region. A loop's initial iterable is evaluated once per
+entry to that loop. A call in a nested loop's iterable can still repeat
+in the outer loop. When `evidence.location_basis` is `symbol_start`, inspect
+the whole function because a precise call site could not be established.
+Corrected line numbers can move entries in a line-based baseline. A
+matching receiver name does not establish a network or database operation.
+
+### When an earlier review still applies
+
+The `repeated-lookup` and `avoid-materialization` reviews combine source
+expressions with indexed symbols. They compare the bytes being parsed
+with the indexed file hash before using the symbol or its runtime data.
+A changed file or missing hash leaves that file unchecked. Inspect
+`summary.lookup_scan` or `summary.operation_scan` for `stale_files` and
+`missing_hashes`. Unchanged files remain eligible. Run `roam index` and
+repeat the review. Use `roam index --force` if a mismatch persists.
+
+For these two reviews, `--since` and SARIF compare the observed operation
+as well as its location. A changed lookup key, missing-result policy,
+separator or set operand can reopen a finding on the same line. Baselines
+missing required evidence reopen too. Expect the SARIF fingerprints for
+these rules to change once when upgrading.
+
+This comparison is deliberately narrow. Moving an expression can reopen
+it. Different spellings of a JavaScript or PHP separator can produce
+different digests. The lookup check distinguishes whether a default is
+present and can miss a change to its value. Changes to a caller or to the
+requested behavior can require review even with an unchanged fingerprint.
+
+### When only a count or a first field is needed
+
+Run `roam --json algo --task avoid-materialization --limit 0` on an
+indexed project. Use `--path` to narrow the review. Run
+`roam algo --list-tasks --task avoid-materialization` for small examples
+without an index. This review runs only when requested.
+
+**Set counts.** If the code already computed `shared = len(a & b)`,
+the union size is `len(a) + len(b) - shared` for ordinary Python sets.
+This saves one temporary set. Keep the existing behavior for empty sets,
+including any guard around division. Check element equality and hashing
+for side effects. Roam checks adjacent assignments and direct ratios
+with the same operands. The rule skips unknown operand types and can miss
+indirect expressions or an intersection stored as a set.
+
+**First fields.** Compare these alternatives only for a built-in split,
+a nonempty literal separator and an immediate read of element zero.
+
+| Language | Candidate | What the limit means |
+| --- | --- | --- |
+| [Python](https://docs.python.org/3/library/stdtypes.html#str.split) | `s.split(sep, 1)[0]` | One split. The second field can copy a large tail. |
+| [JavaScript and TypeScript](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/String/split) | `s.split(sep, 1)[0]` | One returned field. |
+| [PHP](https://www.php.net/manual/en/function.explode.php) | `explode($sep, $s, 2)[0]` | Two fields at most. A limit of one keeps the whole input. |
+
+Try missing, leading, adjacent and overlapping separators. A direct slice
+ending at `s.find(sep)` loses the last character when the search returns
+`-1`. Handle that case explicitly. Compare elapsed time and peak memory
+on typical inputs as well as long ones before choosing a change.
+
+Read `evidence.operation` for the operation, source of the type or call
+evidence and one-based UTF-8 byte column. Python and JS checks use local
+bindings. PHP checks a direct function call and a simple variable.
+Annotations, local declarations and aliases cannot establish the runtime
+implementation. Inspect custom types, imports and overrides. The review
+does not apply edits or predict a speedup.
+
+`summary.operation_scan` counts selected and checked files, including
+files ruled out by the token filter. Unreadable sources, failed parses,
+unbound sites and empty scope make the review partial. A zero result
+under a filter says only that no matching candidates were returned.
+
+### Review a repeated key search
+
+On an indexed project run `roam --json algo --task repeated-lookup --limit 0`.
+Use `--path` to narrow the files. The review is opt-in. The MCP review
+preset exposes `roam_algo(task="repeated-lookup", limit=0)`. Omitting the
+limit keeps the default page size. Check `summary.truncated` and use the
+handle for large responses.
+
+Read `evidence.lookup` to see the receiver, key field, equality rule,
+missing behavior, one-based UTF-8 byte column and demand. A first match
+must keep the earliest record for duplicate keys. An all-match consumer
+may need every row in the original order, including duplicate keys and
+repeated requests. A dictionary that overwrites earlier rows can break
+both contracts.
+
+| Supported example | Observation to preserve |
+| --- | --- |
+| Python `next` with a generator comparing a row field to the outer key | Keep the default or the original missing-item exception. Check whether iteration consumes state. |
+| JS, TS and component scripts with a strict `.find` arrow predicate | Keep the first object or `undefined`. Check array type, equality including NaN, and reactive changes between calls. |
+| PHP `firstWhere` on a collection after a visible `collect` or `query()->…->get()` | Check the actual comparison, coercion and null behavior. A method name cannot establish a query. |
+| PHP `array_filter` with a strict field comparison in a `foreach` loop | Preserve order, key types and any original array keys the caller reads. |
+
+Compare the existing scan against building an index once per stable
+collection lifetime. Include index construction, memory, early matches,
+changes to the input, effects and any errors the alternative might skip.
+Use `roam --json algo --list-tasks --task repeated-lookup` to get examples
+with expected positions under typed equality. Adapt them to the language
+and caller. No replacement edit is emitted.
+
+`summary.lookup_patterns` shows up to five recurring combinations of field,
+demand, equality and missing behavior among unsuppressed findings before
+paging. Equal field names can belong to unrelated implementations.
+`summary.lookup_scan` covers eligible indexed files, including files
+dismissed by a spelling check. Unreadable files, failed parses, unbound
+sites or no eligible files produce an incomplete review. Missing index
+entries, aliases, indirect mutations, unsupported predicates and dynamic
+types can hide additional searches.
+
+### Interpret collection operations in context
+
+* JavaScript-family sort reviews follow the sorted value into a positional
+  read, a bounded prefix, `.at()` or `.pop()`. A comparator reading a
+  tuple element does not establish a selection. Check stability at the
+  prefix boundary, any comparator effects and mutation of the input.
+  A Vue or Svelte callback can be attached to its component when there
+  is no narrower indexed symbol.
+* PHP sort reviews check direct `sort` or `rsort` operations followed by
+  a nearby endpoint read of the same array. Check ordering mode,
+  reindexing, empty inputs and aliases. Custom comparisons, intervening
+  work and consumers of the whole array can fall outside this check.
+* A JavaScript DOM containment check, an unbound method name and a
+  receiver also used for string splitting are insufficient evidence for
+  a reusable membership set. Even a named collection may be a string.
+* The loop I/O review uses qualified calls when available. It avoids
+  counting a receiver's `.get` as a separate unresolved bare `get`.
+  Unresolved calls, asynchronous work and framework hints require
+  inspection. A method name cannot prove a network or database trip.
+  Unknown synchronous receivers can also hide actual I/O.
+
+### When a caller reads only the first result
+
+Run `roam --json algo --task py-first-result` on an indexed Python project.
+This opt-in review joins a caller reading item zero to a helper with a direct
+`return sorted(...)` on at least one path. For example, a search view may need
+five results while a resolver takes only the first. Keep both files in the
+scan. Check the actual branch and input size before proposing a separate
+path for the resolver. A branch containing a sort may never run at this site.
+
+Read `evidence.result_use` for the producer, empty-input guard, observed
+uses and one other call site when available. `prefix` indicates a slice
+of the form `[:end]`. `other` includes uses the detector cannot classify.
+`indexed_call` means the index also contains a call edge at that line.
+Confirm source-only matches (`local_name`, `sibling_import`, `direct_import`)
+before acting. A source location plus the one-based UTF-8 byte column
+helps distinguish calls on the same line. Moving the producer or changing
+the call column can change baseline and SARIF identity.
+
+The review checks indexed Python files outside test paths. It follows
+top-level synchronous functions, simple imports and either a direct read
+or a short local assignment and read with an optional guard. It skips
+decorated producers. Dynamic bindings, re-exports, methods, missing symbols
+and uses outside the selected scope can leave callers out. Import matches
+are source hints within that scope. `summary.result_use_scan` reports file
+reads and parses. Even a complete scan cannot establish all runtime uses.
+Check filters and `partial_success` before interpreting an empty result.
+
+Run `roam --json algo --list-tasks --task py-first-result` without an index.
+For each example, rank the original positions by increasing score and log
+each key evaluation in `visits`. Raise at a null score. Compare the selected
+position, the full order for other callers and any error. Check empty input
+separately. An unguarded `sorted(xs)[0]` raises `IndexError` on an empty
+list and `min(xs)` raises `ValueError`. A guard can supply its own fallback.
+Keep key calls, comparison effects and later failures observable. A match
+offers a review question and carries no replacement edit.
+
+### Test a proposed change with the catalog
+
+Run `roam --json algo --list-tasks --task py-prefix-recount` or
+`roam --json algo --list-tasks --task py-pop0-queue` without an index.
+Read `tasks[0].review.cases` for small inputs and expected outputs. An
+agent can run these examples against two implementations before generating
+an edit. Include a deliberately wrong version to check that the tests
+distinguish it. Supply the project's own requirements and workload separately.
+
+* **Line numbers.** Each `passes` entry contains half-open character spans in
+  a single ordered scan of `text`. For each span, add the number of LF
+  characters before its start to `start_line`. Concatenate results in pass
+  order and compare with `expected_lines`. Reset the cursor and line number
+  between passes. Counting from the previous end can lose newlines inside
+  the match. For an end-based finding use the end offset consistently instead.
+  Compare sparse and dense inputs. The detector recognizes direct Python
+  `finditer` loops and simple comprehensions, including generator expressions.
+  It requires the same source name and match variable. Aliases, complex
+  iteration, unsupported syntax and runtime rebinding can limit the result.
+* **Queues.** Start with `initial`. After removing the first item, append
+  `append_after_first` in order. Compare the entire sequence with `expected`.
+  Inspect `evidence.queue` for the receiver, list origin and growth observed
+  in the removal loop. Reversing once is useful only for some private fixed
+  batches. Check tie order, first-item tests and caller-visible mutation.
+  The Python check recognizes local lists, annotated parameters and selected
+  one-hop list factories. Unknown receivers can be missed. A method override
+  can change the runtime type. Check Python front insertions separately with
+  `--task list-prepend`.
+
+In JSON, `total`, `suppressed_count` and `unsuppressed_total` describe the
+selected page before any output-budget trimming. `total_before_limit` and
+`suppressed_before_limit` cover matching findings before the page limit.
+For a full local comparison run, for example,
+`roam --budget 0 --json algo --task py-prefix-recount --limit 0`.
+Check index freshness, scope, partial success and the actual number of rows
+returned. A site marked for review can be inexpensive in the real workload.
+
+### Review exception handling and other algorithm findings
 
 Broad-exception findings are recovery-review candidates, not proof that an
 error was silently lost. The Python detector checks each handler separately:
@@ -392,7 +954,617 @@ overlapping recursive subproblems, or safe parallelization in every program.
 Refresh derived signals with `roam index --force` after installing a detector
 change. Old indexed signals and newly read source can otherwise disagree.
 
+## Check what an API comparison actually saw
+
+Refresh the working index with `roam index` before running
+`roam api-changes --base HEAD` or `roam breaking HEAD`. Both read
+indexed declarations by exact Git path. If `src/api.py` is removed,
+`archive/src/api.py` cannot supply its replacement symbols.
+Both commands share this lookup, so agreement gives you one source
+of evidence about the current file. Verify the path in the diff.
+
+When shortened labels would make different signatures look identical,
+both text reports show a window around the first differing character
+of the stored signatures. Use `--json` to see the captured signatures
+and check other differences. An API comparison can miss changes to
+behavior inside an unchanged signature.
+
+## Check what an example establishes
+
+`roam --json case-table path/to/module.py:my_function` proposes inputs
+from supported branches, annotations and defaults. A truth test such as
+`if not name` can accept many strings. Empty and nonempty examples cover
+two outcomes of that test. Read `dimensions[].exhaustive` before treating
+any proposed list as a complete domain. An `other` entry stands for
+remaining possibilities. Choose a real value for it. Check the caller
+and run the examples before relying on them.
+
+Use `--call-sites` to expand repeated uses inside a resolved Vue script
+function or a test callback. One indexed module edge can represent
+several calls. For same-file JavaScript and TypeScript test helpers
+declared with `function`, a matching direct call in an `it` or `test`
+callback can also reveal sibling calls bound to the same declaration.
+This expansion supports plain `describe` and `suite` wrappers. Check
+other test frameworks, aliases and deferred callbacks separately.
+Review the source lines, `coverage.total_rows` and `coverage.truncated`.
+A row marked `unresolved_caller` retains the location without crediting
+a test call. An observed call still needs an independent assertion and a run.
+
+For a Python loop that looks up each key with `.get(key)`, handles a
+missing row and compares the first field with a literal string, a table
+with only unknown input dimensions can instead propose four linked
+examples. When `coverage.reduction` is `mapping_loop_examples`, review the
+empty, missing, matching and other cases together. Adapt the placeholder
+key, record shape and remaining inputs to the application. Loop outcomes
+and expected answers stay unknown. This is a bounded set of examples
+even when `--pairwise` is requested.
+
+For recorded calculations, name the field the owner needs and the
+tolerance they allow. For a corpus with `net`, `rate` and `amount`, run
+
+```bash
+roam --json calc-golden check cases.jsonl --rule half_up --base net --rate rate --target amount
+```
+
+Check `summary.target` and `summary.tolerance` against that requirement.
+In runner mode Roam checks the expected fields and reserves the runner's
+`id` for matching a response to a case. Read the result in two steps.
+
+1. Check coverage. `total` counts selected cases, `replayed` counts
+   comparable cases and `corpus_total` counts the available cases.
+   Inspect `buckets` and `omitted` for groups missed by a sample.
+2. Check the outcome. A pass for the entire supplied corpus needs exit
+   code 0 **and** `full_corpus_checked: true`. A complete run with a
+   mismatch exits 5. An empty corpus, unavailable comparison or nonzero
+   runner exit also fails the gate and sets `partial_success: true`.
+   Inspect failures even on incomplete runs.
+
+Recorded output can preserve an old defect. Use an independently agreed
+example to distinguish the intended rule from a plausible alternative.
+
+## Ask which calculation example would separate two rules
+
+If more than one rounding rule fits every supplied observation, choose
+a range of valid net inputs for one bucket and one rate. For example,
+with the corresponding keys in a local corpus, try
+
+```bash
+roam --json calc-golden audit cases.jsonl --base net --rate rate --target amount --probe-net 0.00 1.00 0.4
+```
+
+The probe tries ascending cents, including both endpoints, at 0.4 percent.
+Use at most 10,000 nonnegative values. A mapped rate code can replace the
+percentage when the audit supplies a rate map. Inspect `summary.net_probe`.
+A proposed input separates at least two predictions. Obtain an independent
+answer before adding it to the corpus. Agreement within the chosen interval
+leaves behavior outside it unresolved. The probe requires independent base and
+rate inputs and a single fully evaluated net-only bucket.
+
+## Compare the same inputs across two implementations
+
+An unchanged call graph can hide a change as small as trimming a value
+before a lookup. To test that kind of change, run the two implementations
+in your own harness. Give Roam one local JSON document with paired results.
+Use synthetic inputs, include relevant state, keep it outside the indexed
+project and name the evidence behind the reference. For example, replace
+both placeholders with lowercase SHA-256 digests of the exact file bytes.
+
+```json
+{
+  "target": "billing.py:total",
+  "sha256": "<billing.py digest>",
+  "dependencies": {"rates.py": "<rates.py digest>"},
+  "task": "accumulation",
+  "reference_kind": "source_model",
+  "reference": "Example integer model, 13 percent on the sum, half up to whole cents",
+  "cases": [
+    {"id":"a","inputs":{"credit_cents":[100,290,-340]},"reference":7,"observed":6},
+    {"id":"b","inputs":{"credit_cents":[100,-340,290]},"reference":7,"observed":7}
+  ]
+}
+```
+
+From the indexed project, inspect the difference, ask which input changed,
+then compare the three digests.
+
+```bash
+roam --json case-table billing.py:total --cases ../pairs.json
+roam --json algo --cases ../pairs.json
+roam --json fingerprint --cases ../pairs.json
+```
+
+- `case-table` normally shows differences first. Each `expected_answer` stays null
+  for independent review. The default 64-row display limit can be raised
+  with `--max-rows`. Omitted rows still count in the summary and digests.
+- `algo` (also available as `math`) uses the supplied catalog task to ask a
+  review question. When possible, it pairs a difference with an agreement
+  that differs in the fewest top-level input fields, breaking ties by ID.
+  An array counts as one field. The contrast is a lead for a test.
+- `fingerprint` returns the input and two output digests without the raw rows.
+  Input identity includes IDs and input values, sorted by ID. Each output
+  digest includes that input identity and the corresponding ordered results.
+  Compare the input digest first. Review source hashes and reference
+  provenance separately. Equal results apply only to these observations.
+
+Use a task with a review example such as `membership`, `groupby` or
+`accumulation`. Label the reference `source_model`, `runtime` or `agreed`.
+Roam checks a unique indexed path and symbol, the target file and up to 64
+optional indexed dependencies against the index and disk. Include every
+relevant helper you can bind. Roam does not run the implementations, verify
+the supplied reference, or track dependencies you leave out.
+
+Supply 1–256 unique IDs and distinct input objects in at most 1 MiB of UTF-8.
+Typed JSON equality preserves array order and ignores object key order.
+Use integers or strings for exact monetary values. JSON `null` is a value.
+Omitting either result makes the comparison incomplete and withholds the
+digests. Invalid or stale input exits with code 2. A completed comparison
+can exit with code 0 even when results differ. Inspect `summary.differences`,
+`summary.missing` and `summary.partial_success` before using it in automation.
+Run generation, ordinary scanning and graph export or comparison separately.
+
+### Choose the next legacy observation
+
+Two ports can pass the same fixtures because both copied the same assumption.
+Before booking another desktop session, list plausible translations that
+would also pass. Run each on the same feasible, independent inputs in your
+harness. Use `alternatives` to supply their predicted results by case ID.
+Keep the current port in `observed`. Reserve row-level `reference` for
+independently obtained answers.
+
+Suppose a legacy classifier might accept any invoice with a discount,
+any invoice with a credit, or neither. Use the actual target and digest
+in the following local document.
+
+```json
+{
+  "target": "billing.py:eligible",
+  "sha256": "<billing.py digest>",
+  "task": "membership",
+  "reference_kind": "unavailable",
+  "reference": "Desktop check pending",
+  "cases": [
+    {"id":"a","inputs":{"discount":true,"credit":false},"observed":false},
+    {"id":"b","inputs":{"discount":false,"credit":true},"observed":false},
+    {"id":"c","inputs":{"discount":true,"credit":true},"observed":false}
+  ],
+  "alternatives": {
+    "discount_rule":{"a":true,"b":false,"c":true},
+    "credit_rule":{"a":false,"b":true,"c":true}
+  }
+}
+```
+
+Run `roam --json case-table billing.py:eligible --cases ../pairs.json`.
+All three comparison commands return the same `translation_plan`.
+
+- `challenge_ids` gives the smallest batch to separate the current port
+  from every distinguishable remaining alternative. Here it contains
+  only `c`. If the desktop returns false, both alternatives conflict.
+  If it returns true, the port conflicts and the two alternatives remain.
+  When the port already conflicts, this list and its minimum are null.
+- `selected_ids` gives a smallest fixed batch to distinguish **every**
+  separable pair of remaining predictions. Here it contains `c` and `a`.
+  The first check favors the smallest worst-case group among minimum
+  batches, then the most rivals separated from the port, then case ID.
+  The table displays selected cases first, followed by differences and
+  other rows. The display cap leaves both plans intact.
+- Record each answer under the corresponding row's `reference`, update
+  the provenance and `reference_kind`, and rerun. `rejected` maps each
+  conflicting candidate to one witness ID. `none_remaining` calls for
+  checking the answers and assumptions. `one_remaining` records a fit
+  to the known answers. Every unanswered row still counts as missing.
+- `needs_reference` means an existing input distinguishes candidates.
+  `unresolved` lists groups tied across the whole supplied domain.
+  With only ties left, expect `needs_inputs` and a zero minimum. Add a
+  feasible input or observe another effect. The report stays incomplete
+  while the number of remaining candidates differs from one.
+
+Use one to seven names other than `observed` and `reference`, following
+the case ID character and length limits. Include exactly one prediction
+per ID for each alternative and all observed results. Omit unknown
+reference answers. Use consistent output fields with `checks`. Planning
+uses full typed results even when a test watches fewer fields. The
+minimum counts equal-cost independent cases among the supplied rows.
+Include setup and relevant history in each input. A batch that requires
+unreachable states has no operational meaning.
+
+Roam never fills in an answer from a prediction. Existing paired digests
+cover the paired inputs and results only. Keep the candidate definitions,
+dependencies, reference provenance and plan with the local review.
+
+### Limit a case report to counts
+
+Keep the case file and detailed output local. A fingerprint can still
+identify the project through its target, dependencies, case IDs, hashes
+or free-text reference. For a reviewer who needs comparison totals,
+run one of these commands from an already indexed project.
+
+```bash
+roam --json algo --cases ../pairs.json --counts-only
+roam --json case-table billing.py:total --cases ../pairs.json --counts-only
+roam --json fingerprint --cases ../pairs.json --counts-only
+```
+
+Each command produces a fixed aggregate report with
+`summary.mode=paired_counts`. The report omits project identity, rows,
+paths, IDs, field names from your document, proposals, source hashes and
+result digests. It preserves comparable, missing and different counts.
+Optional `counts.probe`, `counts.checks`, `counts.state` and
+`counts.translations` include the denominators for the requested
+comparisons. Translation totals omit case IDs, candidate names and
+predictions. A missing side has zero
+checked results and a null minimum where applicable. Read the exit status
+and `summary.partial_success` before using any count. Differences can be
+present in a complete report with exit code zero.
+
+The aggregate covers all supplied cases regardless of `--max-rows`.
+`--compact`, `--agent` and token budgets leave this small report intact.
+Use it without `--select`. Missing or unfinished indexes require a
+separate indexing step. Stale or unknown freshness keeps the report
+incomplete. If generation fails, review the cause locally. Keep shell
+history, stderr, CI command echoes and host logs private.
+
+All three CLI commands skip automatic response collection for `--cases`,
+including detailed results. They mark results non-cacheable. Previously
+saved artifacts remain where they were. These settings do not control
+caller logging or retention. Review even aggregate results before sharing,
+especially with small groups. See [the data-sharing guide](../network-boundary.md#before-sharing-evidence).
+
+### Example of a security fix review
+
+Suppose a team requires a completed recheck on the build being reviewed.
+An update may be present while the only recheck covers a previous build.
+For a synthetic comparison, keep the target and file bindings of a local
+example and use these properties to evaluate the review decision.
+
+```json
+{
+  "task": "membership",
+  "reference_kind": "agreed",
+  "reference": "Mark reviewed only when the recheck covers this build",
+  "checks": ["update_present"],
+  "state_key": ["update_present"],
+  "cases": [
+    {"id":"current","inputs":{"update_present":true,"recheck":"matched"},
+     "reference":{"update_present":true,"reviewed":true},"observed":{"update_present":true,"reviewed":true}},
+    {"id":"prior","inputs":{"update_present":true,"recheck":"different_build"},
+     "reference":{"update_present":true,"reviewed":false},"observed":{"update_present":true,"reviewed":true}}
+  ]
+}
+```
+
+The report shows one difference in two pairs. Looking only at update
+presence hides it. `counts.state.reference.minimum_mismatches` is one.
+Correct the second observed decision to false and include `recheck` in
+the state key. The mismatch disappears. Now omit that entire observation.
+Zero differences remain, but only one pair was compared and the result
+is incomplete. Roam checks the supplied records. An authorized reviewer
+still needs to verify the build identity and actual recheck evidence.
+
+### Test a relationship within each implementation
+
+Two programs can agree on every example and still make the same mistake.
+A constant result can also be perfectly stable and consistently wrong.
+Pair a known answer with a question about how the answer should change
+when the input changes. For example, add this top-level property to the
+preceding document to test order sensitivity around row `a`.
+
+```json
+"probe": {"kind":"reorder", "seed":"a", "fields":["credit_cents"]}
+```
+
+Run the same three commands. The first run proposes the four missing
+orders at `probe_report.proposals` in the `case-table` result. Review the
+domain, run those inputs in your harness, and append the returned objects
+with their actual observations to the original `cases` array. Rerun the
+commands on the completed document. Keep input records distinct, preserve
+the seed ID and include any relevant state in the inputs. A proposal
+contains only an ID and inputs. Roam never executes an action string.
+
+| Probe kind | Seed and transformation | Check before treating a change as unexpected |
+| --- | --- | --- |
+| `reorder` | Permute two to four entries. List up to eight aligned arrays in `fields` to move them together. Identical arrangements count once. | Does order carry priority, affect ties or change a visible side effect? |
+| `padding` | Add one ASCII space to the left, right or both sides of one nonempty string without outer spaces. | Does the input contract allow normalization? |
+| `transfer` | Shift one unit between two integers in one array, in both directions. | Do both terms share a unit, group and rounding rule? Are both new values valid? |
+| `round_trip` | Append `"cycle":["delete","undo"]` or another sequence of two to eight action names to one action array. | Which values must a reversal restore? Observe them after pending work settles. |
+| `continuation` | Start from two histories and apply identical steps to both. Compare the initial pair and each subsequent pair. | Can two apparently identical states respond differently to the next action? |
+
+For example, declare `"probe":{"kind":"round_trip","seed":"saved","fields":["actions"],"cycle":["delete","undo"]}`
+for a seed whose inputs include `"actions":["insert"]`. Compare the fields
+the caller needs to recover. A newly assigned internal ID may be expected.
+
+Each probe holds all other inputs fixed. The report lists matched IDs.
+Except for `continuation`, it compares every unordered pair of distinct
+planned inputs. For six permutations there are 15 pairs.
+Each side reports its own checked and changed counts
+and first differing pair. The `patterns` buckets show which side changed
+within a pair. `both` can include different changes. `unknown` means at
+least one of the four results is missing. These counts describe correlated
+comparisons, and carry no automatic ruling about which side is correct.
+
+If a reference is unavailable, set `reference_kind` to `unavailable`,
+explain why in the top-level `reference` and omit all row-level references.
+The paired comparison stays incomplete. A complete observed side still
+gets its own probe digest. Probe digests bind the plan and ordered input
+family, independently of the ordinary full-table digests. Check the
+reference source and actual output values separately.
+
+Use `pending` for absent input rows, `missing_ids` for supplied rows without
+a result on either side and `proposals_omitted` for clipped suggestions.
+`--max-rows` caps the two displayed lists independently. Pending inputs
+make the report partial. Keep the generated input family within 256 KiB
+of canonical UTF-8 JSON and the completed document within the ordinary
+file and case limits. Split unrelated controls into separate runs if needed.
+
+### Find differences a check would miss
+
+Suppose two jobs both say they finished. Does a retry change either
+job's result before the next refresh? Keep the target, hashes and task
+from a paired document and supply these properties for a local experiment.
+
+```json
+{
+  "reference_kind": "unavailable",
+  "reference": "Only the new implementation was run",
+  "checks": ["finished"],
+  "probe": {"kind":"continuation","seed":"a","peer":"b","fields":["actions"],"steps":["retry","refresh"]},
+  "cases": [
+    {"id":"a","inputs":{"actions":["submit"]},"observed":{"finished":true,"copies":1}},
+    {"id":"b","inputs":{"actions":["restore"]},"observed":{"finished":true,"copies":1}}
+  ]
+}
+```
+
+Run the four proposed inputs externally and add the observations. Use
+one array of actions, distinct starting histories and one to eight steps.
+Every other input must match, including its type. Histories that would
+overlap during the experiment are rejected. `probe_report.timeline`
+compares the two histories at step zero, after retry and after refresh.
+If only the restored job briefly reports two copies, the observed
+sequence is `equal`, `different`, `equal`. The reference stays `unknown`.
+When both jobs produce two copies, the histories agree. A separate
+known answer is needed to detect that shared error.
+
+Use the optional `checks` list with or without a probe. Name the fields
+you currently compare. Every supplied result must use the same one to
+sixteen top-level keys, each up to 100 letters, digits, underscores,
+periods or hyphens. A null field is a value. Omit a missing result.
+Roam compares typed values across the full document before limiting the
+display. The choice of checks leaves the full result digests unchanged.
+
+- `check_report.direct` compares each reference with its observation.
+  With a probe, `reference` and `observed` also compare within each side.
+  Each section counts comparable pairs, lists per-field changes and
+  gives the first pair whose differences the selected checks would miss.
+- `summary.hidden_comparisons` adds these misses across sections. The
+  same cause can affect several comparisons. Read the section counts
+  before estimating how many distinct problems you found.
+- `minimum_extra` gives one smallest set of additional fields that
+  exposes every measured miss. Ties use alphabetical order and
+  `minimum_sets` counts the optimal choices. An empty list means no
+  measured misses. Null means no comparable results. A sequence number
+  might separate all examples while saying little about the outcome
+  users need. Keep meaningful assertions and try an independent example.
+
+### Can the retained inputs determine the answer?
+
+Before caching a result, reducing a record or generating a replacement,
+try adding `"state_key":["net"]` to a paired document with rows like these.
+
+```json
+[
+  {"id":"a","inputs":{"net":2,"original":2},"reference":2,"observed":2},
+  {"id":"b","inputs":{"net":2,"original":3},"reference":3,"observed":2}
+]
+```
+
+Both rows retain the same net. Any deterministic function of that net
+alone must miss at least one original value. The observed implementation
+is perfectly consistent with the key. It still loses a distinction the
+reference requires. Investigate which information survives the operation
+before trying a different formula.
+
+Name one to sixteen distinct top-level input fields present on every
+row. `state_report` groups rows by the typed values of those fields.
+For each side it counts supplied results, groups with two or more
+results, and groups with conflicting results. Inspect `witness` for two
+case IDs to replay. Within each group, the best fixed answer can match
+only the most frequent result. `minimum_mismatches` adds the remaining
+rows across groups, before display limits. It is null for a side with
+no results. A missing reference still leaves the run incomplete.
+
+The bound assumes exact results, a deterministic function, and access
+only to the selected fields. Other state might be available at runtime.
+Check for accidental distinctions such as timestamps. A key unique to
+each example has no repeated groups and provides no test of reuse.
+Keep a second example that changes a retained value after the operation.
+
+### Compare outcomes across histories
+
+Two implementations can each return two answers and still disagree on
+which histories belong together. Choose a shared starting condition or
+follow-up action as `state_key`. Select the outputs a user relies on with
+`checks`. Keep the actual sequence in each row so you can replay it.
+
+Try this synthetic example with the symbol and file digest for your
+target. Save the document outside the index and run
+`roam --json case-table billing.py:eligible --cases ../pairs.json`.
+The harness supplies the results. Roam compares them without executing
+the target.
+
+```json
+{
+  "target": "billing.py:eligible",
+  "sha256": "<billing.py digest>",
+  "task": "membership",
+  "reference_kind": "agreed",
+  "reference": "Example rule for a restored cart",
+  "state_key": ["cart"],
+  "checks": ["eligible"],
+  "cases": [
+    {"id":"a","inputs":{"cart":"A","history":["set"]},"reference":{"eligible":true,"audit":1},"observed":{"eligible":true,"audit":1}},
+    {"id":"b","inputs":{"cart":"A","history":["set","restore"]},"reference":{"eligible":true,"audit":2},"observed":{"eligible":false,"audit":2}},
+    {"id":"c","inputs":{"cart":"A","history":["clear"]},"reference":{"eligible":false,"audit":3},"observed":{"eligible":false,"audit":3}}
+  ]
+}
+```
+
+In `state_report.history_pairs`, inspect `split_witness` (a, b) and
+`collapsed_witness` (b, c). The port separates two histories that should
+agree and merges two that should differ. Replaying **b** checks both.
+The third pair (a, c) differs on both sides. One incorrect row accounts
+for two changed relationships.
+
+* `total` counts unordered row pairs within each typed key. `compared`
+  requires both results for both rows. `missing` counts the rest. With
+  no comparable pairs the comparison stays incomplete.
+* `collapsed`, `split`, `both_equal` and `both_different` partition those
+  compared pairs by equality **within** each implementation on the selected
+  fields. Always check `value_mismatches` over `value_rows` too. Reversing
+  every boolean preserves all pair relationships. These two row counts
+  include singleton keys. With no comparable rows the mismatch count is null.
+* Each side also counts its own comparable pairs, selected differences
+  and `hidden` differences visible only in other fields. Here each side
+  hides one audit difference. Those counts can include pairs missing on
+  the opposite side. Keep them separate from direct and probe comparisons
+  in `check_report`. A hidden difference may be incidental.
+
+Use the same document with `roam --json algo --cases ../pairs.json`
+or `roam --json fingerprint --cases ../pairs.json`. Both read the target
+from the document. `math` is the older alias for `algo`.
+`--counts-only` puts the counts under `counts.state.history_pairs` and
+omits the witnesses. Preserve the full report locally for replay. Check
+that each history is feasible and the reference independent before
+treating a changed relationship as a migration defect.
+
+### Choose actions and fields for the next replay
+
+Use `followups` when you can reset each starting history and try the same
+actions independently. A continuation probe follows two histories through
+an ordered sequence. A follow-up matrix starts fresh for each action.
+Keep the starting screen, event and parameters in the action's meaning.
+Pressing Enter from two different fields can have different effects.
+
+In this synthetic example two shopping carts have the same total. Saving
+them exposes which credit is retained. The receipt number changes on
+every row and would make a poor test of the business rule. Use the actual
+target and file digest in a local document outside the indexed tree.
+
+```json
+{
+  "target": "billing.py:eligible",
+  "sha256": "<billing.py digest>",
+  "task": "membership",
+  "reference_kind": "agreed",
+  "reference": "Example cart carry rule",
+  "checks": ["total"],
+  "followups": {"history":"past","action":"event","consider":["credit"]},
+  "cases": [
+    {"id":"a","inputs":{"past":"new","event":"view"},"reference":{"total":0,"credit":0,"receipt":1},"observed":{"total":0,"credit":0,"receipt":1}},
+    {"id":"b","inputs":{"past":"restored","event":"view"},"reference":{"total":0,"credit":0,"receipt":2},"observed":{"total":0,"credit":0,"receipt":2}},
+    {"id":"c","inputs":{"past":"new","event":"save"},"reference":{"total":0,"credit":0,"receipt":3},"observed":{"total":0,"credit":0,"receipt":3}},
+    {"id":"d","inputs":{"past":"restored","event":"save"},"reference":{"total":0,"credit":5,"receipt":4},"observed":{"total":0,"credit":0,"receipt":4}}
+  ]
+}
+```
+
+Run `roam --json case-table billing.py:eligible --cases ../pairs.json`.
+The full comparison already detects a difference in **d**. On total alone
+no action separates the histories. In `followup_report`, `next.kind` is
+`observe` and `field_review.add` recommends credit. Move `credit` into
+`checks`, remove it from `consider` and rerun. The selected action is now
+`save`. Inspect **c** and **d** together to reproduce the lost distinction.
+After a correction, repeat **all four** cases to test the other path too.
+
+#### Run the loop
+
+1. **Declare the whole experiment.** Name distinct top-level input fields
+   for `history`, `action` and optionally `repeat`. Use 2–16 histories,
+   1–12 actions with simple names, and at most 256 rows in total. Keep all
+   other inputs fixed. Supply one row per combination of history, action
+   and repeat. If a combination is impossible, split the experiment into
+   feasible groups. Leave a missing answer out of its row. A declared
+   result field containing JSON null is a measured value.
+2. **Freeze the layout.** Copy `followup_report.plan_sha256` into
+   `followups.plan_sha256` before collecting more results. This optional
+   pin covers the target name, task, axes, checks, considered fields,
+   IDs, inputs and alternative predictions. Row order is immaterial.
+   Reference metadata, measured answers and source revisions can change.
+   Verify each run's source and dependency digests separately. Review and
+   repin intentional changes to the layout.
+3. **Act on the next step.** Rerun after each independent answer or change.
+   Use the same input with `roam --json algo --cases ../pairs.json` or
+   `roam --json fingerprint --cases ../pairs.json` for their paired views.
+
+| `next.kind` | Action |
+|---|---|
+| `resolve_conflict` | Reproduce the two named repeats. Look for an uncontrolled input or timing difference. Keep the contradictory observations. |
+| `capture` | Obtain the missing results for the named side and IDs. The ranking prefers the greatest number of newly comparable cross-side pairs, then same-side pairs, then fewer missing repeats. Gains assume the new repeats agree. |
+| `obtain_reference` | Get a genuinely independent answer. Set `reference_kind` to its actual basis and update the reference description when adding it. |
+| `inspect` | Replay a collapsed or split pair, or a direct value mismatch even when every relationship is preserved. |
+| `observe` | Review the additional fields before widening the checks. Keep incidental values such as timestamps out of the candidate list. |
+| `extend` | Try another action or explain why the remaining histories should agree. Inspect `unchallenged` for alternatives the selected fields cannot distinguish from the observed build. |
+| `replay` | Use `selected_ids` for a focused rerun. Run the entire matrix after changes. |
+
+#### Interpret the counts
+
+Each cell represents one history and one action. A side is stable only
+when all planned repeats are present and agree on the checked fields.
+`counts.stable_cells` requires both sides. `mismatched_cells` compares
+only those stable cells. Direct row differences remain visible in the
+main comparison even during a conflict.
+
+For each side, `distinct` counts history pairs separated by at least one
+action. `tied` requires agreement under every action. Remaining pairs are
+`unknown`. Matching on partially overlapping evidence is not transitive.
+`paired`, `collapsed` and `split` count pairs **per action** with both
+sides stable. The denominator is `planned_pairs`, the number of history
+pairs multiplied by the number of actions. Repeats do not inflate it.
+
+Roam minimizes the number of actions needed to preserve each measured
+distinction on each side, every action with a direct disagreement, and
+at least one observable difference from each distinguishable alternative.
+Ties break by action name. Provisional selections use only stable evidence.
+An empty selection means the current checks found no distinction to keep.
+No selection justifies dropping other tests. Use `alternatives` for known
+incorrect outcomes as well as competing translations. The translation
+plan separately uses full results to test predictions against references.
+
+Optional `consider` names up to six additional output fields, with at
+most sixteen including `checks`. The field review waits for complete,
+consistent primary results and excludes candidate fields that vary across
+repeats. It seeks the fewest additional fields that expose all reachable
+history distinctions, hidden direct mismatches and observable alternatives.
+`field_review.tradeoffs` shows when adding more fields reduces the number
+of actions. Choose a feasible observation and rerun with the revised
+checks. The comparison assumes equal costs per action and makes no claim
+about elapsed time. `--counts-only` shares `counts.followups` without
+the case IDs, field names, action names, control names or plan digest.
+
+## Explain a fingerprint comparison
+
+Save a baseline with `roam fingerprint --export baseline.json`. Compare it
+using `roam --json fingerprint --compare baseline.json`. Use the raw export
+and a distinct path for any new export. Missing metrics, invalid coordinates
+and comparison errors can make the score unavailable.
+
+Inspect `largest_contributor`, each metric's `squared_distance_share` and
+`similarity_clipped`. A single coordinate can account for the entire
+distance and push the displayed similarity to zero. The shares explain the
+score before clipping. They cannot establish which changes caused the
+difference. Check source scope and freshness independently. Similar
+topology alone cannot establish equal behavior.
+
 ## Graph scope and work planning
+
+Propagation cost in the cycles helper counts reachable ordered pairs of
+different vertices divided by `n * (n - 1)`. The value is zero for fewer
+than two vertices. A cycle never adds a vertex as its own dependent.
+The helper estimates this fraction above 500 vertices using a seeded
+sample of source vertices. Renumbering symbols can change the sample.
+For `roam simulate`, if either side exceeds 500 vertices, the command
+skips the propagation comparison and reports partial success. An absent
+delta gives no evidence that reachability stayed constant.
 
 `observability-opt` reports raw-print **review candidates**, not confirmed
 debug leftovers or instructions to replace a CLI's output. Python findings
@@ -484,8 +1656,29 @@ narrows the scan. Frequency alone does not make common numeric literals bugs.
 to install it. Use the platform names printed by `roam mcp-setup`, such as
 `claude-code`, `codex-cli`, `cursor`, or `gemini-cli`.
 
-`hotspots` analyzes ingested runtime traces. Static churn/complexity hotspots
-in dashboards are a different metric; use `weather` to inspect that ranking.
+`hotspots` analyzes ingested traces. Use `weather` for the static
+churn and complexity ranking.
+
+After `roam --json ingest-trace trace.json`, check `resolution_counts` and
+`matched_symbols`. A literal name needs one matching declaration after
+applying any supplied path. Include a repository-relative file when
+names repeat. Unmatched observations remain available to `why-slow`.
+Re-ingest the original traces to refresh earlier matches. A file and
+name match alone cannot verify which revision produced a trace.
+
+| Question | Command | Interpretation |
+|---|---|---|
+| Which individual observations deserve inspection? | `roam --json why-slow --min-calls 100 --top 5` | Separate sources. Filters apply before the page limit. Check `indexed`. The score uses 1 ms when p99 is missing and keeps measured zero. |
+| Which symbols rank differently by traffic? | `roam --json --detail hotspots --runtime` | One observation per matched symbol, ranked by call count. Check `unmatched_observations` for excluded rows. |
+| Which optimization should I investigate? | `roam --json algo --task avoid-materialization` | Check the selected source and count in `evidence.runtime` where available. Measure the proposed change on representative inputs. |
+
+When sources overlap, `hotspots` and `algo` use the individual observation
+with the highest runtime score for a symbol. Its call count and latency
+stay together. `observation_count` reports how many records competed.
+Repeated imports of the same symbol from the same source update that
+record. A high score can justify spending time on a measurement.
+It cannot establish that a replacement is faster or preserves behavior.
+
 `bus-factor` staleness is scoped to a directory's change history, not the person's
 activity elsewhere. `ai-ratio` keeps legacy JSON keys for compatibility, but
 `ai_ratio` and per-file `probability` are normalized heuristic scores; their names

@@ -18,6 +18,28 @@ pytestmark = pytest.mark.usefixtures("pinned_index_freshness_budget")
 ROOT = repo_root()
 
 
+def test_algo_mcp_can_request_the_remaining_sites(monkeypatch):
+    import inspect
+
+    pytest.importorskip("mcp")
+    from roam import mcp_server
+
+    calls = []
+
+    def fake_run(args, root):
+        calls.append((args, root))
+        return {"summary": {"verdict": "fixture"}}
+
+    monkeypatch.setattr(mcp_server, "_run_roam", fake_run)
+    dispatch = inspect.unwrap(mcp_server.algo)
+    dispatch("repeated-lookup", "", ".")
+    dispatch("repeated-lookup", "", ".", limit=0)
+    assert calls == [
+        (["algo", "--task", "repeated-lookup"], "."),
+        (["algo", "--task", "repeated-lookup", "--limit", "0"], "."),
+    ]
+
+
 def test_algo_capability_presets_match_registered_membership():
     # Use the canonical AST-derived registry, not a second handwritten tool list.
     from roam.capability import REGISTRY
@@ -68,9 +90,295 @@ def test_canonical_and_legacy_alias_retain_index_free_task_listing(name, monkeyp
     assert not (tmp_path / ".roam").exists()
 
 
+def test_catalog_cases_detect_lost_order_and_line_offsets(review_cases):
+    from collections import deque
+
+    loses_duplicate = merges_types = False
+    for case in review_cases("repeated-lookup"):
+        buckets = {}
+        for index, key in enumerate(case["keys"]):
+            buckets.setdefault((type(key), key), []).append(index)
+        matches = [buckets.get((type(q), q), []) for q in case["queries"]]
+        assert matches == case["all"]
+        assert [next(iter(group), None) for group in matches] == case["first"]
+        loses_duplicate |= [group[-1] if group else None for group in matches] != case["first"]
+        merges_types |= [
+            [i for i, key in enumerate(case["keys"]) if str(key) == str(q)] for q in case["queries"]
+        ] != case["all"]
+    assert loses_duplicate and merges_types
+
+    missed_tail = wrong_winner = False
+    for case in review_cases("py-first-result"):
+        scores = case["scores"]
+        rows = list(range(len(scores)))
+        for variant in ("sorted", "min", "skip-tail"):
+            visits = []
+
+            def score(i):
+                visits.append(i)
+                if scores[i] is None:
+                    raise ValueError(i)
+                return scores[i]
+
+            try:
+                if variant == "sorted":
+                    ranking = sorted(rows, key=score)
+                    assert ranking == case["order"]
+                    winner = ranking[0] if ranking else None
+                else:
+                    winner = min(rows[:1] if variant == "skip-tail" else rows, key=score, default=None)
+            except ValueError as exc:
+                assert exc.args == (case["error_at"],)
+            else:
+                if variant == "skip-tail":
+                    missed_tail |= "error_at" in case
+                    wrong_winner |= bool(case.get("order")) and winner != case["order"][0]
+                    continue
+                assert "error_at" not in case
+                assert winner == next(iter(case["order"]), None)
+            assert visits == case["visits"]
+    assert missed_tail and wrong_winner
+    with pytest.raises(IndexError):
+        sorted([])[0]
+    with pytest.raises(ValueError):
+        min([])
+
+    lost_reset = previous_end = 0
+    for case in review_cases("py-prefix-recount"):
+        text = case["text"]
+        base = case["start_line"]
+        expected = case["expected_lines"]
+        assert expected == [base + text[:i].count("\n") for spans in case["passes"] for i, _ in spans]
+        for variant in ("cursor", "missing-reset", "previous-end"):
+            result = []
+            offset, line = 0, base
+            for spans in case["passes"]:
+                if variant != "missing-reset":
+                    offset, line = 0, base
+                for start, end in spans:
+                    assert 0 <= start <= end <= len(text)
+                    line += text.count("\n", offset, start)
+                    result.append(line)
+                    offset = end if variant == "previous-end" else start
+            if variant == "cursor":
+                assert result == expected
+            elif variant == "missing-reset":
+                lost_reset += result != expected
+            else:
+                previous_end += result != expected
+    assert lost_reset and previous_end
+
+    stack_errors = 0
+    for case in review_cases("py-pop0-queue"):
+        for variant in ("list", "deque", "stack"):
+            work = (deque if variant == "deque" else list)(case["initial"])
+            result = []
+            while work:
+                result.append(work.popleft() if variant == "deque" else work.pop(0 if variant == "list" else -1))
+                if len(result) == 1:
+                    work.extend(case["append_after_first"])
+            if variant == "stack":
+                stack_errors += result != case["expected"]
+            else:
+                assert result == case["expected"]
+    assert stack_errors
+
+
+@pytest.fixture
+def review_cases(tmp_path, monkeypatch):
+    """Read the actual public examples without indexing a project."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("ROAM_NO_AUTO_INDEX", "1")
+
+    def get(task_id):
+        args = ["algo", "--list-tasks", "--task", task_id]
+        result = CliRunner().invoke(cli, ["--json", *args])
+        assert result.exit_code == 0, result.output
+        (task,) = json.loads(result.stdout)["tasks"]
+        assert task["task_id"] == task_id
+        review = task["review"]
+        assert review.get("cases"), task_id
+        text = CliRunner().invoke(cli, args)
+        assert text.exit_code == 0, text.output
+        assert f"Measure: {review['cost']}" in text.output
+        assert text.output.count("  Cost:") <= 1
+        assert not (tmp_path / ".roam").exists()
+        return review["cases"]
+
+    return get
+
+
+def test_materialization_cases_preserve_counts_and_fields(review_cases):
+    seen = set()
+    for case in review_cases("avoid-materialization"):
+        seen.add(case["kind"])
+        if case["kind"] == "union_size":
+            a, b = set(case["a"]), set(case["b"])
+            assert len(a | b) == case["size"] == len(a) + len(b) - len(a & b)
+        else:
+            text, sep = case["text"], case["sep"]
+            assert text.split(sep)[0] == case["first"] == text.split(sep, 1)[0]
+    assert seen == {"first_field", "union_size"}
+
+
+def test_clone_examples_distinguish_serialization_and_identity(review_cases):
+    import shutil
+    import subprocess
+
+    cases = review_cases("js-json-deepclone")
+    assert {case["input"] for case in cases} == {"plain", "date", "undefined", "shared", "proxy", "nested-proxy"}
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("Node with structuredClone required to replay the JS examples")
+    script = """
+        if (typeof structuredClone !== 'function') process.exit(77)
+        const shared = {code: 1}, wrapped = new Proxy(shared, {})
+        const inputs = {
+            plain: {code: 1}, date: {d: new Date(0)}, undefined: {optional: undefined},
+            shared: [shared, shared], proxy: wrapped, 'nested-proxy': {row: wrapped}
+        }
+        function observe(kind, clone) {
+            try {
+                const value = clone(inputs[kind])
+                if (kind === 'date') return value.d instanceof Date ? 'Date' : value.d
+                if (kind === 'undefined') return Object.hasOwn(value, 'optional') ? 'present' : 'absent'
+                if (kind === 'shared') return value[0] === value[1] ? 'shared' : 'distinct'
+                return value
+            } catch (error) { return error.name }
+        }
+        const jsonCopy = x => JSON.parse(JSON.stringify(x))
+        console.log(JSON.stringify(Object.keys(inputs).map(input => ({
+            input, json: observe(input, jsonCopy), structured: observe(input, structuredClone)
+        }))))
+    """
+    result = subprocess.run([node, "-e", script], capture_output=True, text=True, timeout=15)
+    if result.returncode == 77:
+        pytest.skip("Node lacks structuredClone")
+    assert result.returncode == 0, result.stderr
+    assert {c["input"]: c for c in cases} == {c["input"]: c for c in json.loads(result.stdout)}
+
+
+def test_selection_examples_separate_eight_strategies(review_cases):
+    observations = []
+    for case in review_cases("sort-to-select"):
+        scores = case["scores"]
+        positions = range(len(scores))
+        if not scores:
+            with pytest.raises(IndexError):
+                sorted(positions, key=scores.__getitem__)[-1]
+            assert case["error"] == "IndexError"
+            observations.append(["IndexError"] * 6 + [None, "IndexError"])
+            continue
+        ranked = sorted(positions, key=scores.__getitem__)
+        last = ranked[-1]
+        assert case["winner"] == last
+        observations.append(
+            [
+                last,
+                max(positions, key=scores.__getitem__),
+                min(reversed(positions), key=scores.__getitem__),
+                ranked[0],
+                0,
+                len(scores) - 1,
+                last,
+                sorted(positions[:-1] or positions, key=scores.__getitem__)[-1],
+            ]
+        )
+    assert len(set(zip(*observations))) == 8
+
+
+def test_guard_examples_expose_eager_and_cached_reads(review_cases):
+    eager = cached = False
+    for case in review_cases("loop-invariant-call"):
+        calls = [i for i, take in enumerate(case["guards"]) if take]
+        assert calls == case["read_at"]
+        assert case["values"] == case["stream"][: len(calls)]
+        eager |= not calls
+        cached |= len(set(case["values"])) > 1
+    assert eager and cached
+
+
+def test_join_examples_expose_duplicate_and_order_loss(review_cases):
+    missing = duplicates = reordered = False
+    for case in review_cases("nested-lookup"):
+        left, right = case["left"], case["right"]
+        pairs = [[i, j] for i, x in enumerate(left) for j, y in enumerate(right) if x == y]
+        assert pairs == case["pairs"]
+        missing |= any(x not in right for x in left)
+        duplicates |= len({i for i, _ in pairs}) < len(pairs)
+        reordered |= pairs != sorted(pairs, key=lambda p: p[1])
+    assert missing and duplicates and reordered
+
+
+def test_io_examples_expose_stale_cache_and_extra_reads(review_cases):
+    stale = continued = False
+    for case in review_cases("io-in-loop"):
+        seen, reads, values = {}, [], []
+        for path, value in case["events"]:
+            reads.append(path)
+            if value is None:
+                break
+            stale |= seen.setdefault(path, value) != value
+            values.append(value)
+        assert reads == case["reads"] and values == case["values"]
+        continued |= len(reads) < len(case["events"])
+    assert stale and continued
+
+
+def test_recursion_examples_require_full_state(review_cases):
+    reused = invalidated = False
+    for case in review_cases("branching-recursion"):
+        full, by_node = {}, {}
+        values = []
+        for node, version in case["visits"]:
+            value = full.setdefault((node, version), case["versions"][version][node])
+            invalidated |= by_node.setdefault(node, value) != value
+            values.append(value)
+        assert values == case["values"]
+        assert len(full) == case["evaluations"]
+        reused |= len(full) < len(values)
+    assert reused and invalidated
+
+
+def test_await_examples_expose_early_launch_and_completion_order(review_cases):
+    early = unordered = False
+    for case in review_cases("serial-await-loop"):
+        starts, commits = [], []
+        for i, (_, succeeds) in enumerate(case["jobs"]):
+            starts.append(i)
+            if not succeeds:
+                break
+            commits.append(i)
+        assert starts == case["starts"] and commits == case["commits"]
+        early |= len(starts) < len(case["jobs"])
+        unordered |= commits != sorted(commits, key=lambda i: case["jobs"][i][0])
+    assert early and unordered
+
+
 def test_alias_remains_the_same_registered_command():
     from roam.cli import _COMMANDS, _DEPRECATED_COMMANDS
 
     assert _COMMANDS["algo"] == _COMMANDS["math"]
     assert "math" in _DEPRECATED_COMMANDS
     assert cli.get_command(None, "algo") is math_cmd
+
+
+@pytest.mark.parametrize("name", ["math", "algo"])
+def test_task_review_is_available_without_an_index(name, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("ROAM_NO_AUTO_INDEX", "1")
+    args = [name, "--list-tasks", "--task", "nested-lookup"]
+    result = CliRunner().invoke(cli, ["--json", *args])
+    assert result.exit_code == 0, result.output
+    data = json.loads(result.stdout)
+    (task,) = data["tasks"]
+    assert data["summary"]["detector_count"] == task["detector_count"]
+    assert task["task_id"] == "nested-lookup"
+    assert "z" in task["best_time"] and "duplicate" in task["review"]["observe"]
+    text = CliRunner().invoke(cli, args)
+    assert task["review"]["example"] in text.output
+    assert task["review"]["observe"] in text.output
+    invalid = CliRunner().invoke(cli, ["--json", name, "--list-tasks", "--task", "no-such-method"])
+    assert invalid.exit_code != 0
+    assert json.loads(invalid.stdout)["summary"]["partial_success"]
+    assert not (tmp_path / ".roam").exists()

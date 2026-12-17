@@ -219,7 +219,7 @@ class ConfigBridge(LanguageBridge):
         if config_key.lower() == code_key.lower():
             return True
         # Dotted path: config_key might be a prefix
-        if "." in code_key and code_key.split(".")[0].lower() == config_key.lower():
+        if "." in code_key and code_key.split(".", 1)[0].lower() == config_key.lower():
             return True
         return False
 

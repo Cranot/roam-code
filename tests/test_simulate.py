@@ -106,6 +106,70 @@ def sim_project(tmp_path):
 class TestComputeGraphMetrics:
     """Test compute_graph_metrics returns correct structure."""
 
+    def test_propagation_counts_distinct_ordered_pairs(self):
+        """Check all three-node graphs, including explicit loops and cyclic walks."""
+        from itertools import product
+
+        from roam.graph.cycles import _propagation_cost_sampled, propagation_cost
+
+        vertices = range(3)
+        pairs = list(product(vertices, repeat=2))
+        for mask in range(1 << len(pairs)):
+            graph = nx.DiGraph()
+            graph.add_nodes_from(vertices)
+            graph.add_edges_from(edge for i, edge in enumerate(pairs) if mask & (1 << i))
+            # Independent reachability oracle. A simple path between distinct
+            # vertices in this graph uses one edge or two.
+            count = sum(
+                graph.has_edge(u, v) or any(graph.has_edge(u, w) and graph.has_edge(w, v) for w in vertices)
+                for u, v in pairs
+                if u != v
+            )
+            expected = round(count / 6, 4)
+            assert propagation_cost(graph) == expected, list(graph.edges)
+            assert _propagation_cost_sampled(graph, 3, sample_size=3) == expected
+
+    def test_propagation_budget_is_distinct_from_zero(self):
+        from roam.graph.cycles import propagation_cost
+        from roam.graph.simulate import compute_graph_metrics, metric_delta
+
+        graph = nx.DiGraph()
+        graph.add_nodes_from(range(500))
+        assert compute_graph_metrics(graph)["propagation_cost"] == 0.0
+        graph.add_edges_from((0, i) for i in range(1, 500))
+        measured = compute_graph_metrics(graph)
+        assert measured["propagation_cost"] == 0.002
+        graph.add_node(500)
+        skipped = compute_graph_metrics(graph)
+        assert skipped["propagation_cost"] is None
+        assert "propagation_cost" not in metric_delta(skipped, measured)
+        assert "propagation_cost" not in metric_delta(skipped, skipped)
+        # The stand-alone graph metric still estimates above the simulation budget.
+        graph.add_edges_from((i, (i + 1) % 501) for i in range(501))
+        assert propagation_cost(graph) == 1.0
+
+    def test_simulation_discloses_skipped_propagation(self, project_factory, cli_runner):
+        source = "def hub(): return 1\ndef unused(): return 2\n"
+        source += "".join(f"def use_{i}(): return hub()\n" for i in range(499))
+        proj = project_factory({"model.py": source})
+        for transform, remaining in ((["delete", "unused"], 500), (["move", "unused", "other.py"], 501)):
+            args = ["simulate", *transform]
+            result = invoke_cli(cli_runner, args, cwd=proj, json_mode=True)
+            data = parse_json_output(result, "simulate")
+            metrics = data["metrics"]
+            assert metrics["nodes"]["before"] == 501 and metrics["nodes"]["after"] == remaining
+            assert "propagation_cost" not in metrics
+            summary = data["summary"]
+            assert summary["partial_success"] is True
+            assert "propagation cost skipped" in summary["verdict"].lower()
+            assert data["warnings_out"] == summary["warnings_out"]
+            assert any("propagation_cost" in warning and "500" in warning for warning in data["warnings_out"])
+            assert summary["degraded_metrics"] == sum(d["direction"] == "degraded" for d in metrics.values())
+        text = invoke_cli(cli_runner, ["simulate", "delete", "unused"], cwd=proj)
+        assert text.exit_code == 0
+        assert "propagation cost skipped" in text.stdout.lower()
+        assert "propagation_cost" in text.stderr and "500" in text.stderr
+
     def test_compute_graph_metrics(self):
         """Returns dict with all expected keys."""
         from roam.graph.simulate import compute_graph_metrics

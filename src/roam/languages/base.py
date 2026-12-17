@@ -58,8 +58,20 @@ class LanguageExtractor(ABC):
 
     def get_signature(self, node, source: bytes) -> str | None:
         """Get a function/class signature (first line, no body)."""
-        text = self.node_text(node, source)
-        first_line = text.split("\n")[0].rstrip()
+        # A newline byte cannot occur inside a UTF-8 multibyte character.
+        # Find it within the node before copying or decoding a large body.
+        if getattr(self.node_text, "__func__", None) is LanguageExtractor.node_text:
+            if node is None:
+                return None
+            start, stop = node.start_byte, node.end_byte
+            end = source.find(b"\n", start, stop)
+            if end >= 0:
+                stop = end
+            first_line = source[start:stop].decode("utf-8", errors="replace").rstrip()
+        else:
+            # An extractor may supply its own text representation.
+            text = self.node_text(node, source)
+            first_line = text.partition("\n")[0].rstrip()
         # Strip trailing colon/brace for cleaner signatures
         if first_line.endswith(("{", ":")):
             first_line = first_line[:-1].rstrip()

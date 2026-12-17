@@ -1,38 +1,13 @@
-"""``roam rules-suggest`` — suggest ``.roam/rules.yml`` + CI gates from history.
+"""Suggest a patch review from recurring history or replay a chosen import rule.
 
-This promotes the review-suggestion capability that has been hiding inside
-``roam pr-replay`` into a first-class advisory command. It runs
-``roam postmortem`` over a commit range, aggregates the findings by detector
-class, and — for the detector classes that *recur* across the window — emits:
-
-* a preview ``.roam/rules.yml`` body you can drop in to start gating, and
-* concrete ``roam <cmd> --ci`` gate invocations for CI.
-
-The heavy lifting is reused verbatim from ``cmd_pr_replay`` — this command is
-a thin, buyer-neutral front-end over the same heuristics (no LLM call, no
-external lookup). Detector classes with no rule template are silently skipped
-rather than mocked.
-
-Output formats: text (default), ``--json``. ``--write`` persists the preview
-to ``.roam/rules.yml`` (refuses to clobber an existing file unless ``--force``
-is also passed). SARIF is deliberately NOT emitted: this is an advisory
-config-suggestion surface, not a per-location violation report.
-
-Usage:
-
-    # Suggest rules from the last 30 commits on the current branch
-    roam rules-suggest --tier team
-
-    # Suggest from an explicit range and print the machine envelope
-    roam --json rules-suggest --range "v1.0..main"
-
-    # Write the suggested rules to .roam/rules.yml (won't clobber)
-    roam rules-suggest --write
-    roam rules-suggest --write --force   # overwrite an existing file
+SARIF is deliberately NOT emitted. Historical matches support a proposal
+for review. They do not establish an active rule or a violation in the current tree.
+Use text or JSON to inspect the scope and example commits.
 """
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import click
@@ -69,30 +44,120 @@ def _resolve_range(tier: str, commit_range: str | None) -> str:
     return commit_range
 
 
-def _gather_suggestions(tier: str, commit_range: str) -> dict | None:
-    """Run the postmortem, aggregate, and derive review suggestions.
-
-    Returns the suggestion dict (see ``_build_review_suggestions``) or
-    ``None`` when there were no recurring detector hits to suggest from.
-    """
-    tier_meta = _TIERS[tier]
-    postmortem = _run_postmortem(commit_range, limit=max(tier_meta["default_count"], 100)) or {}
+def _gather_suggestions(tier: str, commit_range: str) -> dict:
+    """Preserve postmortem scope even when no detector rows are available."""
+    postmortem = _run_postmortem(commit_range, limit=100) or {}
+    summary = postmortem.get("summary") or {}
     commits = postmortem.get("commits") or []
-    by_detector = _aggregate_by_detector(commits)
-    return _build_review_suggestions(by_detector=by_detector, commits=commits, tier=tier)
+    scanned = summary.get("commits_scanned", 0)
+    partial = bool(
+        not commits
+        or scanned != len(commits)
+        or summary.get("partial_success")
+        or postmortem.get("partial_success")
+        or postmortem.get("_parse_error")
+    )
+    suggestions = (
+        _build_review_suggestions(by_detector=_aggregate_by_detector(commits), commits=commits, tier=tier) or {}
+    )
+    if partial:
+        suggestions["suggested_ci_gates"] = []
+    suggestions["scan"] = {
+        "commits_scanned": scanned,
+        "state": (summary.get("state") or "replay_unavailable")
+        if not commits
+        else "incomplete"
+        if partial
+        else "observed",
+        "partial_success": partial,
+        "commit_limit": 100,
+        "warnings_out": summary.get("warnings_out", []),
+    }
+    return suggestions
+
+
+def _review_import(commit_range: str, module: str) -> dict:
+    """Try a user-selected WARN policy through the same matcher as pr-analyze."""
+    from roam.commands.cmd_postmortem import _diff_for_commit, _git_log_in_range
+    from roam.commands.cmd_rules_validate import _validate_rule
+    from roam.commands.pr_analyze.rules import _check_rules
+
+    if not re.fullmatch(r"[a-zA-Z0-9_@.][a-zA-Z0-9_@./-]{0,199}", module):
+        raise click.BadParameter("Choose one module name without wildcards.", param_hint="--review-import")
+    rule = {
+        "id": "review-import",
+        "description": f"Review added imports of {module}",
+        "pattern": "import_from",
+        "source_glob": "**",
+        "forbidden_target_glob": module,
+        "severity": "WARN",
+    }
+    errors, _ = _validate_rule(rule, 0)
+    if errors:
+        raise click.UsageError(" ".join(errors))
+    root = find_project_root()
+    state = "observed"
+    try:
+        commits = _git_log_in_range(commit_range, limit=101, root=root)
+    except RuntimeError:
+        commits = []
+        state = "range_unavailable"
+    else:
+        if not commits:
+            state = "no_commits_in_range"
+        elif len(commits) > 100:
+            state = "commit_limit_reached"
+
+    matches = {}
+    unobserved = 0
+    for commit in commits[:100]:
+        sha = commit["sha"]
+        patch = _diff_for_commit(sha, root=root)
+        if not patch.strip():
+            # git show can be empty for merges and empty commits, or fail.
+            unobserved += 1
+            continue
+        hits = _check_rules(patch, [rule])
+        if hits:
+            matches[sha] = len(hits)
+    if unobserved and state == "observed":
+        state = "incomplete"
+
+    result = {
+        "scan": {
+            "commits_scanned": min(len(commits), 100) - unobserved,
+            "commit_limit": 100,
+            "unobserved_diffs": unobserved,
+            "state": state,
+            "partial_success": state != "observed",
+        },
+        "import_review": {
+            "module": module,
+            "matched_commits": len(matches),
+            "matched_lines": sum(matches.values()),
+            "example_commits": list(matches)[:2],
+            "scope": "Added lines matched by the pr-analyze import_from rule across all paths. Review the intended policy.",
+        },
+    }
+    if len(matches) >= 2 and state == "observed":
+        # Quote all values, including module names that look like YAML scalars.
+        result["suggested_roam_rules_yml"] = (
+            "rules:\n  - " + "\n    ".join(f'{key}: "{value}"' for key, value in rule.items()) + "\n"
+        )
+    return result
 
 
 @roam_capability(
     name="rules-suggest",
     category="health",
-    summary="Suggest .roam/rules.yml rules and CI gates from recurring history findings",
+    summary="Review recurring findings or test a chosen import rule against history",
     inputs=["git commit range"],
     outputs=["suggested_roam_rules_yml", "suggested_ci_gates", "verdict"],
     examples=[
         "roam rules-suggest",
         "roam rules-suggest --range v1.0..main",
         "roam --json rules-suggest --tier team",
-        "roam rules-suggest --write",
+        "roam rules-suggest --review-import legacy.prices --write",
     ],
     tags=["rules", "ci", "history", "advisory"],
     ai_safe=True,
@@ -127,10 +192,16 @@ def _gather_suggestions(tier: str, commit_range: str) -> dict | None:
     ),
 )
 @click.option(
+    "--review-import",
+    metavar="MODULE",
+    help="Test one literal import target on up to 100 commits instead of running the detector replay. "
+    "Suggest a WARN rule for all paths only after matches in two distinct commits.",
+)
+@click.option(
     "--write",
     is_flag=True,
     default=False,
-    help="Write the suggested rules to .roam/rules.yml (refuses to clobber without --force).",
+    help="Write a supported --review-import preview to .roam/rules.yml. Existing files require --force.",
 )
 @click.option(
     "--force",
@@ -139,19 +210,25 @@ def _gather_suggestions(tier: str, commit_range: str) -> dict | None:
     help="Allow --write to overwrite an existing .roam/rules.yml.",
 )
 @click.pass_context
-def rules_suggest(ctx, tier, commit_range, write, force):
-    """Suggest ``.roam/rules.yml`` rules and CI gates from recurring findings."""
+def rules_suggest(ctx, tier, commit_range, review_import, write, force):
+    """Review repeated findings, or try --review-import MODULE before --write."""
     json_mode = bool(ctx.obj and ctx.obj.get("json"))
     token_budget = ctx.obj.get("budget", 0) if ctx.obj else 0
 
     tier = tier.lower()
     commit_range = _resolve_range(tier, commit_range)
-    suggestions = _gather_suggestions(tier, commit_range)
+    suggestions = (
+        _review_import(commit_range, review_import)
+        if review_import is not None
+        else _gather_suggestions(tier, commit_range)
+    )
+    scan = suggestions.get("scan", {})
+    review = suggestions.get("import_review")
 
-    rules_yaml = suggestions.get("suggested_roam_rules_yml") if suggestions else None
-    ci_gates = suggestions.get("suggested_ci_gates") if suggestions else []
-    recurring = suggestions.get("recurring_risk_classes") if suggestions else []
-    covered = suggestions.get("suggested_rules_cover_detectors") if suggestions else []
+    rules_yaml = suggestions.get("suggested_roam_rules_yml")
+    ci_gates = suggestions.get("suggested_ci_gates", [])
+    recurring = suggestions.get("recurring_risk_classes", [])
+    covered = suggestions.get("suggested_rules_cover_detectors", [])
 
     # ------------------------------------------------------------------
     # --write: persist the preview, guarded against clobbering.
@@ -163,12 +240,22 @@ def rules_suggest(ctx, tier, commit_range, write, force):
         # rules we still fall through to print the (empty) suggestion block
         # in JSON mode so the envelope carries the reason.
 
-    if rules_yaml:
+    if scan.get("partial_success"):
+        reason = {
+            "range_unavailable": "Git could not enumerate the requested range",
+            "no_commits_in_range": "The selected range contains no commits",
+            "commit_limit_reached": "The selected range exceeds 100 commits",
+        }.get(scan["state"], "History review incomplete")
+        verdict = f"{reason}. Observed commits: {scan['commits_scanned']}. Recommendations withheld."
+    elif review:
+        action = "Review the proposed WARN rule" if rules_yaml else "A suggestion requires two distinct commits"
         verdict = (
-            f"{len(recurring or [])} recurring detector class(es); {len(covered or [])} covered by a rule template"
+            f"{review['module']} matched in {review['matched_commits']} of {scan['commits_scanned']} commits. {action}."
         )
+    elif recurring:
+        verdict = f"{len(recurring)} recurring detector classes. Inspect the example commits before choosing a rule."
     else:
-        verdict = "No recurring detector classes with a rule template — no suggestions"
+        verdict = "No suggestions. No detector appeared in two observed commits."
 
     summary = {
         "verdict": verdict,
@@ -177,6 +264,7 @@ def rules_suggest(ctx, tier, commit_range, write, force):
         "ci_gate_count": len(ci_gates or []),
         "range": commit_range,
         "tier": tier,
+        **scan,
     }
     if write_result is not None:
         summary["write"] = write_result
@@ -188,6 +276,7 @@ def rules_suggest(ctx, tier, commit_range, write, force):
                     "rules-suggest",
                     summary=summary,
                     suggested_roam_rules_yml=rules_yaml,
+                    import_review=review,
                     suggested_ci_gates=ci_gates or [],
                     recurring_risk_classes=recurring or [],
                     suggested_rules_cover_detectors=covered or [],
@@ -202,10 +291,17 @@ def rules_suggest(ctx, tier, commit_range, write, force):
     # ------------------------------------------------------------------
     click.echo(f"VERDICT: {verdict}")
     click.echo("")
+    for warning in scan.get("warnings_out", [])[:5]:
+        click.echo(warning)
 
+    if review:
+        click.echo(review["scope"])
+    for row in [review] if review else recurring:
+        if not review:
+            click.echo(f"{row['class']} in {row.get('commits_with_finding', 0)} commits")
+        for sha in row.get("example_commits", []):
+            click.echo(f"  git show {sha}")
     if not rules_yaml and not ci_gates:
-        click.echo("No suggestions: no detector class recurred with a matching rule template.")
-        click.echo(f"(scanned range: {commit_range})")
         return
 
     click.echo("### Suggested .roam/rules.yml")
@@ -213,7 +309,7 @@ def rules_suggest(ctx, tier, commit_range, write, force):
     if rules_yaml:
         click.echo(rules_yaml.rstrip())
     else:
-        click.echo("_No rule templates matched the recurring detectors._")
+        click.echo("Choose an import with --review-import MODULE to test a specific policy.")
     click.echo("")
 
     click.echo("### Suggested CI gates")
@@ -238,7 +334,7 @@ def _do_write(rules_yaml: str | None, *, force: bool, json_mode: bool) -> dict:
     target = root / _RULES_PATH
 
     if not rules_yaml:
-        reason = "no rule templates matched — nothing to write"
+        reason = "no supported rule preview. Test a chosen target with --review-import MODULE"
         if not json_mode:
             click.echo(f"Not writing {target}: {reason}.")
             click.echo("")

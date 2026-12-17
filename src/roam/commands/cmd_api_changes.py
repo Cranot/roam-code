@@ -43,6 +43,9 @@ from roam.commands.changed_files import (
     git_show_at_ref as _git_show,
 )
 from roam.commands.changed_files import (
+    indexed_symbols_for_path as _get_current_symbols,
+)
+from roam.commands.changed_files import (
     parse_source_with_grammar as _parse_source_bytes,
 )
 from roam.commands.resolve import ensure_index
@@ -50,6 +53,7 @@ from roam.db.connection import find_project_root, open_db
 from roam.output.formatter import (
     abbrev_kind,
     format_signature,
+    format_signature_change,
     json_envelope,
     to_json,
 )
@@ -188,44 +192,6 @@ def _extract_symbols_from_source(source: bytes, file_path: str) -> list[dict]:
         return []
 
     return extract_symbols(tree, src, file_path, extractor)
-
-
-# ---------------------------------------------------------------------------
-# DB symbol lookup
-# ---------------------------------------------------------------------------
-
-
-def _get_current_symbols(conn, file_path: str) -> list[dict]:
-    """Fetch current symbols for *file_path* from the index DB."""
-    row = conn.execute("SELECT id FROM files WHERE path = ?", (file_path,)).fetchone()
-    if not row:
-        row = conn.execute(
-            "SELECT id FROM files WHERE path LIKE ? LIMIT 1",
-            (f"%{file_path}",),
-        ).fetchone()
-    if not row:
-        return []
-
-    file_id = row["id"]
-    rows = conn.execute(
-        "SELECT name, qualified_name, kind, signature, line_start, line_end, "
-        "visibility, is_exported FROM symbols WHERE file_id = ?",
-        (file_id,),
-    ).fetchall()
-
-    return [
-        {
-            "name": r["name"],
-            "qualified_name": r["qualified_name"],
-            "kind": r["kind"],
-            "signature": r["signature"],
-            "line_start": r["line_start"],
-            "line_end": r["line_end"],
-            "visibility": r["visibility"],
-            "is_exported": bool(r["is_exported"]),
-        }
-        for r in rows
-    ]
 
 
 # ---------------------------------------------------------------------------
@@ -629,11 +595,10 @@ def _format_change_text(change: dict) -> str:
         sig = _display_sig(change["old_signature"]) or change["symbol_name"]
         return f"  REMOVED {kind} {sig}    {loc}"
     elif cat == "SIGNATURE_CHANGED":
-        old = _display_sig(change["old_signature"]) or change["symbol_name"]
-        new = _display_sig(change["new_signature"]) or change["symbol_name"]
+        old, new = format_signature_change(change["old_signature"], change["new_signature"], _display_sig)
         lines = [f"  SIGNATURE {kind} {change['symbol_name']}    {loc}"]
-        lines.append(f"    was: {old}")
-        lines.append(f"    now: {new}")
+        lines.append(f"    was: {old or change['symbol_name']}")
+        lines.append(f"    now: {new or change['symbol_name']}")
         return "\n".join(lines)
     elif cat == "VISIBILITY_REDUCED":
         return f"  VISIBILITY {kind} {change['symbol_name']}    {loc}\n    {change['description']}"

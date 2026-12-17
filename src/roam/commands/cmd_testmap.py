@@ -21,6 +21,7 @@ from roam.capability import roam_capability
 from roam.commands.changed_files import is_test_file as _is_test_file
 from roam.commands.resolve import ensure_index, find_symbol
 from roam.db.connection import open_db
+from roam.db.edge_kinds import CALL_EDGE_KINDS
 from roam.output.formatter import (
     abbrev_kind,
     format_edge_kind,
@@ -29,6 +30,26 @@ from roam.output.formatter import (
     resolution_disclosure,
     to_json,
 )
+
+
+def _direct_label(rows):
+    calls = sum(row["edge_kind"] in CALL_EDGE_KINDS for row in rows)
+    return f"{len(rows)} direct test reference{'s' if len(rows) != 1 else ''} ({calls} call edge{'s' if calls != 1 else ''})"
+
+
+def _review_context(conn, sym, resolution_tier):
+    if resolution_tier == "fuzzy" or not sym["file_path"].endswith(".py"):
+        return "", {}, {}
+    from roam.commands.cmd_affected_tests import _REVIEW_DEFINITION, _REVIEW_LIMIT, _selftest_reviews
+
+    reviews = _selftest_reviews(conn, {sym["id"]}, {sym["file_path"]}, set())
+    if not reviews:
+        return "", {}, {}
+    counts = {"review_suggestions": len(reviews)}
+    if len(reviews) > _REVIEW_LIMIT:
+        counts["review_suggestions_omitted"] = len(reviews) - _REVIEW_LIMIT
+    details = {"review_suggestions": reviews[:_REVIEW_LIMIT], "review_suggestions_definition": _REVIEW_DEFINITION}
+    return f". Review {len(reviews)} local self-check file{'s' if len(reviews) != 1 else ''}", counts, details
 
 
 def _test_map_symbol(conn, sym, *, resolution_tier: str = "symbol"):
@@ -41,7 +62,7 @@ def _test_map_symbol(conn, sym, *, resolution_tier: str = "symbol"):
     fuzzy_suffix = " [fuzzy resolution]" if resolution_tier == "fuzzy" else ""
     # Pre-compute test counts for verdict (lightweight queries)
     callers_pre = conn.execute(
-        "SELECT s.name, f.path as file_path FROM edges e "
+        "SELECT s.name, f.path as file_path, e.kind AS edge_kind FROM edges e "
         "JOIN symbols s ON e.source_id = s.id "
         "JOIN files f ON s.file_id = f.id WHERE e.target_id = ?",
         (sym["id"],),
@@ -69,15 +90,16 @@ def _test_map_symbol(conn, sym, *, resolution_tier: str = "symbol"):
         ]
 
     if direct_pre:
-        sym_verdict = f"{len(direct_pre)} direct test{'s' if len(direct_pre) != 1 else ''} for {sym['name']}"
+        sym_verdict = f"{_direct_label(direct_pre)} for {sym['name']}"
     elif indirect_pre:
         sym_verdict = (
             f"no direct tests for {sym['name']}; {len(indirect_pre)} test file(s) "
-            "import the same module — coverage is indirect at best, this symbol is not exercised"
+            "import the same module. Check whether the runtime path reaches this symbol"
         )
     else:
         sym_verdict = f"no tests found for {sym['name']}"
-    click.echo(f"VERDICT: {sym_verdict}{fuzzy_suffix}\n")
+    suffix, counts, details = _review_context(conn, sym, resolution_tier)
+    click.echo(f"VERDICT: {sym_verdict}{suffix}{fuzzy_suffix}\n")
     click.echo(
         f"Test coverage for: {sym['name']} ({abbrev_kind(sym['kind'])}, {loc(sym['file_path'], sym['line_start'])})"
     )
@@ -95,7 +117,7 @@ def _test_map_symbol(conn, sym, *, resolution_tier: str = "symbol"):
 
     direct_tests = [c for c in callers if _is_test_file(c["file_path"])]
     if direct_tests:
-        click.echo(f"Direct tests ({len(direct_tests)}):")
+        click.echo(f"Direct test references ({len(direct_tests)}):")
         for t in direct_tests:
             edge = format_edge_kind(t["edge_kind"])
             click.echo(f"  {t['name']:<25s} {abbrev_kind(t['kind'])}  {loc(t['file_path'], t['edge_line'])}   ({edge})")
@@ -138,7 +160,11 @@ def _test_map_symbol(conn, sym, *, resolution_tier: str = "symbol"):
             click.echo(f"  {ct['name']:<25s} {abbrev_kind(ct['kind'])}  {ct['path']}")
 
     # Suggest when no tests found
-    if not direct_tests and not test_importers and not convention_tests:
+    if details:
+        from roam.commands.cmd_affected_tests import _print_review_suggestions
+
+        _print_review_suggestions(details["review_suggestions"], total=counts["review_suggestions"])
+    elif not direct_tests and not test_importers and not convention_tests:
         pr_row = conn.execute(
             "SELECT pagerank, in_degree FROM graph_metrics WHERE symbol_id = ?",
             (sym["id"],),
@@ -328,7 +354,7 @@ def _test_map_symbol_json(conn, sym, *, resolution_tier: str = "symbol"):
     degradation via the ``[fuzzy resolution]`` suffix.
     """
     callers = conn.execute(
-        "SELECT s.name, s.kind, f.path as file_path, e.kind as edge_kind "
+        "SELECT s.name, s.kind, f.path as file_path, e.kind as edge_kind, e.line as edge_line "
         "FROM edges e JOIN symbols s ON e.source_id = s.id "
         "JOIN files f ON s.file_id = f.id WHERE e.target_id = ?",
         (sym["id"],),
@@ -359,19 +385,24 @@ def _test_map_symbol_json(conn, sym, *, resolution_tier: str = "symbol"):
     fuzzy_suffix = " [fuzzy resolution]" if resolution_tier == "fuzzy" else ""
     sym_verdict = (
         f"{total_test_coverage} test reference{'s' if total_test_coverage != 1 else ''} for {sym['name']}: "
-        f"{len(direct_tests)} direct, {len(test_importers)} importer{'s' if len(test_importers) != 1 else ''}"
+        f"{_direct_label(direct_tests)}, {len(test_importers)} importer{'s' if len(test_importers) != 1 else ''}"
         f"{fuzzy_suffix}"
         if total_test_coverage
         else f"no tests found for {sym['name']}{fuzzy_suffix}"
     )
+    suffix, counts, details = _review_context(conn, sym, resolution_tier)
     resolution_block = resolution_disclosure(resolution_tier, target=resolved_name)
     click.echo(
         to_json(
             json_envelope(
                 "test-map",
                 summary={
-                    "verdict": sym_verdict,
+                    "verdict": sym_verdict + suffix,
+                    **counts,
                     "direct_tests": len(direct_tests),
+                    "direct_call_edges": sum(t["edge_kind"] in CALL_EDGE_KINDS for t in direct_tests),
+                    "direct_tests_definition": "Incoming edges from test files, including non-call references. "
+                    "Repeated calls by one caller may share an edge. Runtime coverage is unverified.",
                     "test_importers": len(test_importers),
                     "convention_tests": len(convention_tests),
                     **resolution_block,
@@ -379,12 +410,14 @@ def _test_map_symbol_json(conn, sym, *, resolution_tier: str = "symbol"):
                 name=sym["name"],
                 kind=sym["kind"],
                 location=loc(sym["file_path"], sym["line_start"]),
+                **details,
                 direct_tests=[
                     {
                         "name": t["name"],
                         "kind": t["kind"],
                         "file": t["file_path"],
                         "edge_kind": t["edge_kind"],
+                        "line": t["edge_line"],
                     }
                     for t in direct_tests
                 ],

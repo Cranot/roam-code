@@ -2,13 +2,50 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import math
 import sqlite3
+import sys
 from collections import Counter, defaultdict
 
 import networkx as nx
 
 from roam.graph.stats import gini_coefficient as _gini_coefficient
+
+
+def case_value(value) -> str:
+    """Canonical JSON keeps false distinct from 0, and preserves sequence order."""
+    return json.dumps(value, sort_keys=True, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+
+
+def probe_fingerprints(spec, family):
+    """Bind the plan and its ordered inputs. Only stamp a side with every value."""
+
+    def digest(value):
+        return hashlib.sha256(case_value(value).encode()).hexdigest()
+
+    inputs = digest([spec, [row["inputs"] for row in family]])
+    result = {"inputs": inputs}
+    for side in ("reference", "observed"):
+        result[side] = digest([inputs, [r[side] for r in family]]) if all(side in r for r in family) else None
+    return result
+
+
+def case_fingerprints(rows):
+    """Hash the paired input domain and both output vectors, independent of graph shape."""
+
+    def digest(items):
+        return hashlib.sha256(case_value(items).encode()).hexdigest()
+
+    if not rows or any("reference" not in row or "observed" not in row for row in rows):
+        return None
+    ordered = sorted(rows, key=lambda row: row["id"])
+    inputs = digest([[r["id"], r["inputs"]] for r in ordered])
+    return {
+        "inputs": inputs,
+        **{side: digest([inputs, [r[side] for r in ordered]]) for side in ("reference", "observed")},
+    }
 
 
 def _hub_bridge_ratio(G: nx.DiGraph) -> float:
@@ -210,70 +247,67 @@ def compute_fingerprint(conn: sqlite3.Connection, G: nx.DiGraph) -> dict:
     return fingerprint
 
 
+# Keep the original normalization scales. They are *not* validity bounds:
+# a Fiedler value can exceed 1 and there can be more than 50 high-degree nodes.
+_METRIC_SCALES = {
+    "layers": 20,
+    "modularity": 1,
+    "fiedler": 1,
+    "tangle_ratio": 1,
+    "hub_bridge_ratio": 1,
+    "pagerank_gini": 1,
+    "god_objects": 50,
+    "cyclic_clusters": 20,
+}
+
+
+def fingerprint_metrics(fp: dict) -> dict[str, float]:
+    """Read the comparison coordinates of a raw export without imputing missing data."""
+    if not isinstance(fp, dict) or not isinstance(fp.get("topology"), dict):
+        raise ValueError("Expected a raw topology fingerprint. Save one with roam fingerprint --export fp.json")
+    if fp.get("dependency_direction") not in ("top-down", "bottom-up"):
+        raise ValueError("Missing or invalid fingerprint dependency_direction")
+    topology = fp["topology"]
+    counts = fp.get("antipatterns")
+    if not isinstance(counts, dict):
+        raise ValueError("Missing fingerprint antipatterns")
+    metrics = {}
+    for name in _METRIC_SCALES:
+        if name in {"god_objects", "cyclic_clusters"}:
+            value = counts.get(name)
+        elif name in {"pagerank_gini", "hub_bridge_ratio"}:
+            value = fp.get(name)
+        else:
+            value = topology.get(name)
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError(f"Missing or nonnumeric fingerprint metric {name}")
+        # A graph cannot contain more nodes than an addressable Python container.
+        if name in {"layers", "god_objects", "cyclic_clusters"}:
+            valid = 0 <= value <= sys.maxsize and int(value) == value
+        elif name == "fiedler":
+            valid = 0 <= value <= sys.maxsize
+        else:
+            valid = (-1 if name == "modularity" else 0) <= value <= 1
+        if not valid:
+            raise ValueError(f"Out-of-range fingerprint metric {name}")
+        metrics[name] = float(value)
+    return metrics
+
+
 def compare_fingerprints(fp1: dict, fp2: dict) -> dict:
-    """Compute a vector distance between two fingerprints.
+    """Compare eight topology metrics, preserving the original scaled RMS score.
 
-    Parameters
-    ----------
-    fp1 : dict
-        First fingerprint (e.g. from this repo).
-    fp2 : dict
-        Second fingerprint (e.g. loaded from a file).
-
-    Returns
-    -------
-    dict
-        Comparison result with per-metric deltas, euclidean distance,
-        and an overall similarity score in [0, 1].
+    A squared-distance share explains the score before clipping. It measures
+    the influence of a coordinate, not the share of graph edges that changed.
     """
-    t1 = fp1.get("topology", {})
-    t2 = fp2.get("topology", {})
-
-    # Metrics to compare with normalization ranges
-    metrics = {
-        "layers": {"v1": t1.get("layers", 0), "v2": t2.get("layers", 0), "max_range": 20},
-        "modularity": {
-            "v1": t1.get("modularity", 0),
-            "v2": t2.get("modularity", 0),
-            "max_range": 1.0,
-        },
-        "fiedler": {"v1": t1.get("fiedler", 0), "v2": t2.get("fiedler", 0), "max_range": 1.0},
-        "tangle_ratio": {
-            "v1": t1.get("tangle_ratio", 0),
-            "v2": t2.get("tangle_ratio", 0),
-            "max_range": 1.0,
-        },
-        "hub_bridge_ratio": {
-            "v1": fp1.get("hub_bridge_ratio", 0),
-            "v2": fp2.get("hub_bridge_ratio", 0),
-            "max_range": 1.0,
-        },
-        "pagerank_gini": {
-            "v1": fp1.get("pagerank_gini", 0),
-            "v2": fp2.get("pagerank_gini", 0),
-            "max_range": 1.0,
-        },
-        "god_objects": {
-            "v1": fp1.get("antipatterns", {}).get("god_objects", 0),
-            "v2": fp2.get("antipatterns", {}).get("god_objects", 0),
-            "max_range": 50,
-        },
-        "cyclic_clusters": {
-            "v1": fp1.get("antipatterns", {}).get("cyclic_clusters", 0),
-            "v2": fp2.get("antipatterns", {}).get("cyclic_clusters", 0),
-            "max_range": 20,
-        },
-    }
+    left, right = fingerprint_metrics(fp1), fingerprint_metrics(fp2)
 
     per_metric = {}
-    squared_diffs = []
-    for name, m in metrics.items():
-        v1 = float(m["v1"])
-        v2 = float(m["v2"])
+    squared_diffs = {}
+    for name, scale in _METRIC_SCALES.items():
+        v1, v2 = left[name], right[name]
         delta = round(v1 - v2, 6)
-        max_range = float(m["max_range"])
-        normalized_diff = abs(delta) / max_range if max_range > 0 else 0.0
-        squared_diffs.append(normalized_diff**2)
+        squared_diffs[name] = (abs(delta) / scale) ** 2
         direction = "higher" if delta > 0 else ("lower" if delta < 0 else "same")
         per_metric[name] = {
             "this": v1,
@@ -282,14 +316,19 @@ def compare_fingerprints(fp1: dict, fp2: dict) -> dict:
             "direction": direction,
         }
 
-    # Euclidean distance in normalized space
-    euclidean = round(math.sqrt(sum(squared_diffs) / len(squared_diffs)), 4) if squared_diffs else 0.0
+    total = sum(squared_diffs.values())
+    for name, squared_diff in squared_diffs.items():
+        per_metric[name]["squared_distance_share"] = round(squared_diff / total, 6) if total else 0.0
+    euclidean = round(math.sqrt(total / len(squared_diffs)), 4)
 
     # Similarity score: 1 - distance, clamped to [0, 1]
     similarity = round(max(0.0, min(1.0, 1.0 - euclidean)), 4)
 
     return {
         "similarity": similarity,
+        "similarity_clipped": euclidean > 1.0,
+        "largest_contributor": max(squared_diffs, key=squared_diffs.get) if total else None,
+        "score_definition": "One minus scaled RMS distance over eight topology metrics, clipped at zero. Equal scores do not establish equal behavior.",
         "euclidean_distance": euclidean,
         "per_metric": per_metric,
         "direction_match": fp1.get("dependency_direction") == fp2.get("dependency_direction"),

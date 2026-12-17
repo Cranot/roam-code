@@ -239,6 +239,146 @@ def _mock_import(node, mock_receivers):
     )
 
 
+def _substitute_imports(content, grammar, spans):
+    substitute = bytearray(content)
+    for start, end in spans:
+        substitute[start:end] = b"$" + bytes(ch if ch in (10, 13) else 32 for ch in content[start + 1 : end])
+    return get_parser(grammar).parse(bytes(substitute))
+
+
+# Start with a literal prefix for fast scanning. AST token bounds below
+# exclude identifiers ending in "import" and property accesses.
+_INLINE_IMPORT = re.compile(rb"""import\s*\(\s*(['"])([^'"\r\n\\]+)\1\s*\)(?=\s*\.)""")
+_LOADER_IMPORT = re.compile(rb"""import\s*\(\s*(['"])([^'"\r\n\\]+)\1\s*\)(?=\s*>\s*\(\s*\))""")
+
+
+def _inline_calls(source, root):
+    """Find literal import operands, excluding comments, strings and obj.import()."""
+    for match in _INLINE_IMPORT.finditer(source):
+        start = match.start()
+        token = root.descendant_for_byte_range(start, start + 1)
+        if token is not None and token.start_byte == start and token.type == "import":
+            yield match, token
+
+
+def _type_query_operand(member):
+    """typeof import("m").f<T> queries f's value, while T is still a type."""
+    parent = member.parent
+    if (
+        parent is not None
+        and parent.type == "instantiation_expression"
+        and parent.child_by_field_name("function") == member
+    ):
+        parent = parent.parent
+    return parent is not None and parent.type == "type_query"
+
+
+def _type_qualifier(root, start):
+    token = root.descendant_for_byte_range(start, start + 1)
+    if token is None or token.start_byte != start or token.type != "identifier" or token.text != b"$":
+        return None
+    member = token.parent
+    if member is not None and (
+        member.type == "nested_type_identifier" or (member.type == "member_expression" and _type_query_operand(member))
+    ):
+        # This grammar accepts a < $.x && b > (c) as two intersection
+        # operators. Keep the original value comparison in that case.
+        context = member.parent
+        while context is not None:
+            if context.type == "type_arguments":
+                if b"&&" in context.text or b"||" in context.text:
+                    return None
+                break
+            context = context.parent
+        return member
+    return None
+
+
+def _loader_type_query(root, start):
+    """Confirm the substituted operand is the type of a zero-argument generic call."""
+    operand = root.descendant_for_byte_range(start, start + 1)
+    if operand is None or operand.text != b"$" or operand.start_byte != start:
+        return False
+    query = operand.parent
+    if query is None or query.type != "type_query":
+        return False
+    types = query.parent
+    if types is None or types.type != "type_arguments" or types.named_child_count != 1:
+        return False
+    call = types.parent
+    return call is not None and call.type == "call_expression" and call.child_by_field_name("type_arguments") == types
+
+
+def recover_import_type_tree(source, grammar, tree):
+    """Repair TS postfix import types and ambiguous comparison trees for indexing.
+
+    The module-use scan can temporarily substitute runtime imports too. The
+    index needs their actual calls. Commit only confirmed type qualifiers and
+    require a clean final parse. Callers keep the original bytes for evidence.
+    """
+    if grammar not in {"typescript", "tsx"} or b"import" not in source:
+        return tree
+    spans = set()
+    for match, token in _inline_calls(source, tree.root_node):
+        if not tree.root_node.has_error:
+            while token is not None and token.type != "binary_expression":
+                token = token.parent
+            if token is None:
+                continue
+        spans.add(match.span())
+    # Some grammars read loader<typeof import("m")>() as comparisons.
+    # The empty argument list rules out a parenthesized comparison operand.
+    loaders = set()
+    if tree.root_node.has_error:
+        for match in _LOADER_IMPORT.finditer(source):
+            start = match.start()
+            token = tree.root_node.descendant_for_byte_range(start, start + 1)
+            if token is not None and token.type == "import" and token.start_byte == start:
+                loaders.add(match.span())
+        spans.update(loaders)
+    if not spans:
+        return tree
+    trial = _substitute_imports(source, grammar, spans)
+
+    def confirmed(span):
+        if span in loaders:
+            return _loader_type_query(trial.root_node, span[0])
+        return _type_qualifier(trial.root_node, span[0]) is not None
+
+    typed = {span for span in spans if confirmed(span)}
+    if not typed:
+        return tree
+    if typed != spans:
+        trial = _substitute_imports(source, grammar, typed)
+    if trial.root_node.has_error or not all(confirmed(span) for span in typed):
+        return tree
+    return trial
+
+
+def inline_type_imports(source, root):
+    """Yield the original path and exactly one exported member, even after recovery."""
+    for match in _INLINE_IMPORT.finditer(source):
+        start = match.start()
+        member = _type_qualifier(root, start)
+        if member is None:
+            token = root.descendant_for_byte_range(start, start + 1)
+            if token is None or token.start_byte != start or token.type != "import":
+                continue
+            while token is not None and token.type == "import":
+                token = token.parent
+            if token is None or token.type != "call_expression" or token.end_byte != match.end():
+                continue
+            member = token.parent
+            if member.type != "member_expression" or not _type_context(member):
+                continue
+            if member.parent.type == "member_expression":
+                continue  # module.Namespace.Member needs namespace resolution
+        name = member.child_by_field_name("name") or member.child_by_field_name("property")
+        if name is not None and not name.is_missing:
+            namespace = "value" if _type_query_operand(member) else "type"
+            yield match[2].decode("utf-8", errors="replace"), name, namespace
+
+
 def module_use_tree(content, grammar, tree, *, sites=None):
     """Disambiguate TypeScript import types in generics, preserving source offsets."""
     if grammar not in {"typescript", "tsx"} or b"import" not in content:
@@ -274,10 +414,7 @@ def module_use_tree(content, grammar, tree, *, sites=None):
         return tree
     # get<typeof import("m")>("m") can be a comparison even in an error-free
     # grammar tree. Substitute only literal operands, then parse their context.
-    substitute = bytearray(content)
-    for start, end in spans:
-        substitute[start:end] = b"$" + bytes(ch if ch in (10, 13) else 32 for ch in content[start + 1 : end])
-    return get_parser(grammar).parse(bytes(substitute))
+    return _substitute_imports(content, grammar, spans)
 
 
 def region_module_uses(content, grammar, sfc, root, sites):

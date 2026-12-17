@@ -178,7 +178,8 @@ def _token_overlap(a: str, b: str) -> float:
     tb = set(_RE_ALNUM_TOKEN.findall(b))
     if not ta or not tb:
         return 0.0
-    return len(ta & tb) / max(len(ta | tb), 1)
+    shared = len(ta & tb)
+    return shared / (len(ta) + len(tb) - shared)
 
 
 def score(candidates: list[dict], task: str) -> dict[int, float]:

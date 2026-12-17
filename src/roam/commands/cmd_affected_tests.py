@@ -35,7 +35,7 @@ from collections import deque
 from dataclasses import dataclass
 from functools import cache
 from itertools import chain
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import click
 
@@ -47,7 +47,7 @@ from roam.commands.changed_files import (
     is_test_file,
     resolve_exact_changed_files,
 )
-from roam.commands.resolve import ensure_index, find_symbol, resolve_file_symbols
+from roam.commands.resolve import ensure_index, find_symbol_with_alternatives, resolve_file_symbols
 from roam.db.connection import batched_in, find_project_root, open_db
 from roam.index import file_roles, test_conventions
 from roam.index.test_conventions import find_test_candidates
@@ -59,7 +59,7 @@ from roam.output.formatter import (
     resolution_disclosure,
     to_json,
 )
-from roam.output.test_commands import affected_test_commands, test_run_lines, unknown_runner_message
+from roam.output.test_commands import affected_test_commands, node_file_inputs, test_run_lines, unknown_runner_message
 
 _MAX_HOPS = 10
 
@@ -2894,11 +2894,293 @@ def _gather_affected_tests(conn, target_sym_ids, target_file_paths, root=None, *
     return results
 
 
+_REVIEW_LIMIT = 8
+_REVIEW_SITE_LIMIT = 4
+_REVIEW_DEFINITION = (
+    "Review only. Inspect the indexed call or module import. The runtime path is unverified. "
+    "These files are excluded from the selection and run commands."
+)
+
+
+def _selftest_reviews(conn, target_ids, target_paths, selected):
+    """Keep local checks and custom Python drivers out of pytest selection."""
+    modules = {m for path in target_paths if path.endswith(".py") and (m := _python_module_name(path))}
+    if not modules or not target_ids:
+        return []
+    reviews = {}
+    calls = batched_in(
+        conn,
+        "SELECT f.path AS caller_file, e.line AS caller_line, s.name AS caller_symbol, "
+        "dst.path AS target_file, t.name AS target_symbol "
+        "FROM edges e JOIN symbols s ON s.id=e.source_id JOIN files f ON f.id=s.file_id "
+        "JOIN symbols t ON t.id=e.target_id JOIN files dst ON dst.id=t.file_id "
+        "WHERE e.target_id IN ({ph}) AND e.kind='call' AND e.line>0 AND f.language='python' "
+        "AND s.kind IN ('function','method') AND s.name IN ('selftest','self_test')",
+        sorted(target_ids),
+    )
+    for row in sorted(calls, key=lambda r: (r["caller_file"], r["caller_line"], r["target_symbol"])):
+        path = row["caller_file"]
+        if path not in selected and not is_test_file(path):
+            reviews.setdefault(path, {"file": path, "reason": "selftest_call", **dict(row)})
+
+    # Driver filenames alone are weak evidence. Require an actual import
+    # outside TYPE_CHECKING, even when it lives inside the driver function.
+    root = find_project_root()
+    for row in conn.execute("SELECT path FROM files WHERE language='python' AND path LIKE '%selftest%' ORDER BY path"):
+        path = row["path"]
+        if path in reviews or path in selected or path in target_paths or is_test_file(path):
+            continue
+        if "selftest" not in PurePosixPath(path).stem.lower().split("_"):
+            continue
+        tree = _parse_python(root, path)
+        if tree and (matched := modules & _runtime_imports(tree)):
+            reviews[path] = {"file": path, "reason": "selftest_import", "module": min(matched)}
+    return list(reviews.values())
+
+
+def _print_review_suggestions(reviews, *, total=None):
+    click.echo(f"\n{_REVIEW_DEFINITION}")
+    for item in reviews[:_REVIEW_LIMIT]:
+        click.echo(f"  {item['file']}")
+        if item.get("reason") == "selftest_import":
+            click.echo(f"    Imports {item['module']} (symbol use unconfirmed)")
+            continue
+        for site in (item, *item.get("additional_call_sites", [])):
+            click.echo(
+                f"    {site['caller_file']}:{site['caller_line']} {site['caller_symbol']} -> {site['target_symbol']}"
+            )
+        if omitted := item.get("call_sites_omitted"):
+            click.echo(f"    {omitted} more call site{'s' if omitted != 1 else ''}")
+    total = len(reviews) if total is None else total
+    if total > _REVIEW_LIMIT:
+        click.echo(f"  Showing {_REVIEW_LIMIT} of {total} review suggestions.")
+
+
+def _django_feature_reviews(conn, target_ids, target_paths, selected):
+    """Suggest API tests for inspection without adding a relation to the selection graph."""
+    # Require a feature name like custom_fields. Framework modules like views,
+    # models and api_views recur independently across apps.
+    generic = {"api", "base", "common", "core", "helpers", "models", "serializers", "utils", "views"}
+    features = {
+        path
+        for path in target_paths
+        if re.fullmatch(r"[a-z][a-z0-9]*(?:_[a-z][a-z0-9]*)+\.py", PurePosixPath(path).name)
+        and set(PurePosixPath(path).stem.split("_")) - generic
+    }
+    if not features or not target_ids:
+        return []
+
+    # Check the app declaration rather than treating every Python package as
+    # a Django app. Only look at tests directly inside its tests/ directory.
+    apps = set()
+    root = find_project_root()
+    for row in conn.execute(
+        "SELECT f.path FROM files f WHERE f.path GLOB '*/apps.py' AND f.file_role = 'source' "
+        "AND EXISTS (SELECT 1 FROM symbols s WHERE s.file_id = f.id AND s.kind = 'class' "
+        "AND s.signature GLOB 'class *(AppConfig)')"
+    ):
+        tree = _parse_python(root, row["path"])
+        if tree and "django.apps.AppConfig" in _runtime_imports(tree):
+            apps.add(PurePosixPath(row["path"]).parent)
+    if not apps:
+        return []
+
+    # Prefer views to other consumers and preserve separate operations such
+    # as a create and an update in the same source file.
+    calls = batched_in(
+        conn,
+        "SELECT src.path AS caller_file, e.line AS caller_line, COALESCE(s.qualified_name, s.name) AS caller_symbol, "
+        "dst.path AS target_file, t.name AS target_symbol "
+        "FROM edges e JOIN symbols s ON s.id = e.source_id JOIN files src ON src.id = s.file_id "
+        "JOIN symbols t ON t.id = e.target_id JOIN files dst ON dst.id = t.file_id "
+        "WHERE e.target_id IN ({ph}) AND e.kind = 'call' AND e.line > 0 "
+        "AND src.file_role = 'source' AND src.language = 'python' AND dst.file_role = 'source'",
+        sorted(target_ids),
+    )
+    candidates = {}
+    for row in calls:
+        if row["target_file"] not in features:
+            continue
+        caller = PurePosixPath(row["caller_file"])
+        target = PurePosixPath(row["target_file"])
+        app = next((p for p in caller.parents if p in apps), None)
+        if not app or app == target.parent or app.parent != target.parent.parent:
+            continue
+        path = str(app / "tests" / f"test_{target.name}")
+        if path in selected or path in target_paths:
+            continue
+        is_view = "views" in caller.parts or caller.name == "views.py" or caller.name.endswith("_views.py")
+        rank = (not is_view, row["caller_file"], row["caller_line"], row["target_file"], row["target_symbol"])
+        candidates.setdefault(path, {})[rank] = dict(row)
+
+    matches = batched_in(
+        conn,
+        "SELECT f.path FROM files f WHERE f.path IN ({ph}) AND f.file_role = 'test' "
+        "AND EXISTS (SELECT 1 FROM symbols s WHERE s.file_id = f.id AND s.kind IN ('function', 'method') "
+        "AND s.name GLOB 'test_*')",
+        sorted(candidates),
+    )
+    reviews = []
+    for path in sorted(r["path"] for r in matches):
+        sites = candidates[path]
+        ranks = sorted(sites)[:_REVIEW_SITE_LIMIT]
+        item = {"file": path, **sites[ranks[0]]}
+        if len(ranks) > 1:
+            item["additional_call_sites"] = [sites[key] for key in ranks[1:]]
+        if len(sites) > len(ranks):
+            item["call_sites_omitted"] = len(sites) - len(ranks)
+        reviews.append(item)
+    return reviews
+
+
 # ---------------------------------------------------------------------------
+# File input candidates for explicit and staged file changes
+# ---------------------------------------------------------------------------
+
+
+def _python_file_inputs(source, test_path, targets):
+    """Recognize simple pathlib reads and possible input arguments, without running test code."""
+    tree = ast.parse(source)
+    root_helper, path_type, subprocess_module = object(), object(), object()
+
+    def literal(node):
+        return node.value if isinstance(node, ast.Constant) and isinstance(node.value, str) else None
+
+    def path_of(node, names):
+        if isinstance(node, ast.Name):
+            path = names.get(node.id)
+            return path if isinstance(path, PurePosixPath) else None
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and names.get(node.func.id) is root_helper
+            and not node.args
+            and not node.keywords
+        ):
+            return PurePosixPath(".")
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
+            base = path_of(node.left, names)
+            part = literal(node.right)
+            if base is not None and part:
+                return base / part
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and names.get(node.func.id) is path_type:
+            if len(node.args) == 1 and not node.keywords:
+                arg = node.args[0]
+                if isinstance(arg, ast.Name) and arg.id == "__file__":
+                    return PurePosixPath(test_path)
+                if value := literal(arg):
+                    return PurePosixPath(value)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "resolve":
+            return path_of(node.func.value, names)
+        if isinstance(node, ast.Attribute) and node.attr == "parent":
+            base = path_of(node.value, names)
+            if base is not None and base.parts:
+                return base.parent
+        if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Attribute) and node.value.attr == "parents":
+            base = path_of(node.value.value, names)
+            idx = node.slice
+            if (
+                base is not None
+                and isinstance(idx, ast.Constant)
+                and type(idx.value) is int
+                and 0 <= idx.value < len(base.parents)
+            ):
+                return base.parents[idx.value]
+        return None
+
+    def scan(body, bindings):
+        for stmt in body:
+            if isinstance(stmt, (ast.Import, ast.ImportFrom)):
+                for alias in stmt.names:
+                    name = alias.asname or alias.name
+                    bindings.pop(name, None)
+                    if isinstance(stmt, ast.Import):
+                        if alias.name == "subprocess":
+                            bindings[name] = subprocess_module
+                    elif stmt.module == "pathlib" and not stmt.level and alias.name == "Path":
+                        bindings[name] = path_type
+                    elif alias.name in {"repo_root", "project_root", "find_project_root"}:
+                        # Conventional helper names are hints only. Never invoke them.
+                        bindings[name] = root_helper
+                continue
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                bindings.pop(stmt.name, None)
+                local = bindings.copy()
+                if not isinstance(stmt, ast.ClassDef):
+                    for arg in ast.walk(stmt.args):
+                        if isinstance(arg, ast.arg):
+                            local.pop(arg.arg, None)
+                yield from scan(stmt.body, local)
+                continue
+            if isinstance(stmt, ast.Assign):
+                for dest in stmt.targets:
+                    if isinstance(dest, ast.Name):
+                        bindings[dest.id] = path_of(stmt.value, bindings)
+            for call in ast.walk(stmt):
+                if not isinstance(call, ast.Call) or not isinstance(call.func, ast.Attribute):
+                    continue
+                method = call.func
+                if method.attr in {"read_text", "read_bytes"}:
+                    path = path_of(method.value, bindings)
+                    if path is not None and path.as_posix() in targets:
+                        yield path.as_posix()
+                elif (
+                    method.attr == "run"
+                    and isinstance(method.value, ast.Name)
+                    and bindings.get(method.value.id) is subprocess_module
+                    and call.args
+                    and isinstance(call.args[0], (ast.List, ast.Tuple))
+                    and all(k.arg not in (None, "cwd", "shell") for k in call.keywords)
+                ):
+                    for arg in call.args[0].elts[1:]:
+                        value = literal(arg)
+                        if value in targets and "/" in value:
+                            yield value
+
+    return set(scan(tree.body, {}))
+
+
+def _test_file_inputs(conn, root, targets, selected):
+    """Find additional candidates. An input path alone cannot establish coverage."""
+    hits, unreadable = {}, []
+    root = root.resolve()
+    leaves = {p.rsplit("/", 1)[-1] for p in targets}
+    for row in conn.execute("SELECT path FROM files WHERE language IN ('python', 'javascript') ORDER BY path"):
+        path = row["path"]
+        if path in selected or path in targets or not is_test_file(path):
+            continue
+        try:
+            file = root / path
+            if not file.resolve().is_relative_to(root) or not file.is_file():
+                unreadable.append(path)
+                continue
+            source = file.read_text(encoding="utf-8-sig")
+            if path.endswith(".py") and not any(token in source for token in ("read_text", "read_bytes", "subprocess")):
+                continue
+            if len(leaves) < 32 and not any(leaf in source for leaf in leaves):
+                continue
+            if path.endswith(".py"):
+                matches = _python_file_inputs(source, path, targets)
+            else:
+                matches = node_file_inputs(source, path) & targets
+            if matches:
+                hits[path] = min(matches)
+        except (OSError, SyntaxError, UnicodeError, ValueError, RecursionError):
+            unreadable.append(path)
+    return hits, unreadable
+
+
+def _include_file_inputs(conn, root, targets, entries):
+    """Add file readers once for both file-level selection and Verify."""
+    if not targets:
+        return []
+    hits, unreadable = _test_file_inputs(conn, root, set(targets), {row["file"] for row in entries})
+    for path, via in hits.items():
+        entries.append(dict(file=path, symbol=None, symbol_kind=None, kind="FILE_INPUT", hops=None, via=via))
+    return unreadable
+
+
 # Resolve targets -> (symbol_ids, file_paths)
-# ---------------------------------------------------------------------------
-
-
 def _resolve_file_symbols(conn, path):
     """Return ``(sym_ids, fpaths, tier)`` for a file-path-like target.
 
@@ -2935,6 +3217,17 @@ def _looks_like_file(target):
     return "/" in target or "\\" in target or target.endswith(".py")
 
 
+def _exact_symbol_in_file(conn, path, name):
+    """Keep a path-qualified test request within that file, even on a miss."""
+    from roam.db.queries import SYMBOL_BY_NAME, SYMBOL_BY_QUALIFIED
+
+    for sql in (SYMBOL_BY_QUALIFIED, SYMBOL_BY_NAME):
+        rows = conn.execute(sql + " AND f.path = ? ORDER BY s.id", (name, path.removeprefix("./"))).fetchall()
+        if rows:
+            return dict(rows[0]), [dict(row) for row in rows[1:]]
+    return None, []
+
+
 def _emit_target_not_found(target, verdict, json_mode):
     if json_mode:
         disclosure = resolution_disclosure("unresolved", target=target)
@@ -2963,7 +3256,7 @@ def _emit_target_not_found(target, verdict, json_mode):
     summary="Trace from a changed symbol or file to test files that exercise it",
     maturity="stable",
     mcp_expose=True,
-    mcp_preset=("core",),
+    mcp_preset=("review", "refactor", "debug", "architecture", "compile-curated", "full"),
     side_effect=False,
     task_required=False,
     destructive=False,
@@ -2985,7 +3278,9 @@ def affected_tests_cmd(ctx, target, staged, show_command):
     """Trace from a changed symbol or file to test files that exercise it.
 
     Unlike ``test-map`` (which maps test topology for a specific symbol),
-    this command finds all tests affected by staged or specified changes.
+    this command suggests test candidates for staged or specified changes.
+    Runtime file reads and configuration discovery can affect other tests.
+    An empty selection does not establish that tests can be skipped.
 
     TARGET is a symbol name or file path.  Use --staged to automatically
     find tests for all staged changes.
@@ -3005,8 +3300,14 @@ def affected_tests_cmd(ctx, target, staged, show_command):
                      target: a computed or read-only key, the key after
                      the command, an unresolved argv or program
       COLOCATED      a test file matches by directory or naming convention
-    CLI_INVOKE, MODULE_IMPORT, CLI_POSSIBLE and COLOCATED are file-level:
+      FILE_INPUT     a test may read a changed file or pass it to a process
+    CLI_INVOKE, MODULE_IMPORT, CLI_POSSIBLE, COLOCATED and FILE_INPUT are file-level:
     they list only test files that no stronger entry already selects.
+
+    Review suggestions list up to eight additional Django test files named
+    for a feature used by their app, with up to four indexed call sites
+    per file. Inspect their runtime path manually.
+    These files stay outside the test selection and generated commands.
 
     \b
     Code a test loads is read too: the conftests that apply, modules in
@@ -3024,6 +3325,7 @@ def affected_tests_cmd(ctx, target, staged, show_command):
     \b
     Examples:
       roam affected-tests handle_login
+      roam affected-tests src/auth.py:handle_login
       roam affected-tests src/auth.py
       roam affected-tests --staged --command
 
@@ -3062,16 +3364,13 @@ def affected_tests_cmd(ctx, target, staged, show_command):
         all_sym_ids = set()
         all_file_paths = set()
         target_label = target or "staged changes"
-        # W1245 Pattern-2 variant-D resolution-state tracking. The symbol-
-        # target branch below walks ``find_symbol``'s 3-tier resolver chain
-        # (qualified -> simple -> LIKE-fallback); the disclosure flips to
-        # ``fuzzy`` whenever the input string didn't exact-match a single
-        # symbol. The --staged and file-target branches don't go through
-        # ``find_symbol`` so they stay implicit ``symbol`` (multi-target
-        # set-builds aren't degraded; ``staged`` mode is a Pattern-2c
-        # legitimate aggregate rather than a fallback).
+        # A ranked exact-name match can still have multiple definitions.
+        # File-qualified requests require both parts to match exactly.
         resolution_tier: str = "symbol"
         resolved_target_label: str | None = None
+        ambiguity = ""
+        choices = []
+        search_hint = ""
 
         staged_status = {}
         unindexed_paths = []
@@ -3106,12 +3405,25 @@ def affected_tests_cmd(ctx, target, staged, show_command):
                 staged_message = f"{len(unindexed_paths)} of {len(changed)} staged paths absent from the index."
             if not changed and not target:
                 staged_status["tests"] = []  # Existing empty-stage summary field.
-            target_label = f"staged changes ({len(changed)} files)"
+            target_label = f"staged changes ({len(changed)} file{'s' if len(changed) != 1 else ''})"
 
+        input_paths = set(all_file_paths)
         # Explicit target (may combine with --staged)
         if target:
             target_norm = target.replace("\\", "/")
-            if _looks_like_file(target_norm):
+            path, _, name = target_norm.rpartition(":")
+            qualified = bool(
+                path and "." in path.rsplit("/", 1)[-1] and name and "/" not in name and "::" not in target
+            )
+            # A qualified symbol like Response.json also looks like config.
+            # Only promote a bare config name when the exact file exists.
+            if not qualified and (
+                _looks_like_file(target_norm)
+                or (
+                    file_roles.classify_file(target_norm) == file_roles.ROLE_CONFIG
+                    and resolve_exact_changed_files(conn, [target_norm])
+                )
+            ):
                 sym_ids, fpaths, file_tier = _resolve_file_symbols(conn, target_norm)
                 # Pattern-1 Variant D Wave B: ``file_tier`` distinguishes
                 # an exact-path resolution (``"file"``) from a degraded
@@ -3126,6 +3438,8 @@ def affected_tests_cmd(ctx, target, staged, show_command):
                 resolution_tier = file_tier
                 all_sym_ids.update(sym_ids)
                 all_file_paths.update(fpaths)
+                if file_tier == "file":
+                    input_paths.update(fpaths)
                 # ``resolved_target_label`` echoes the canonical path that
                 # was actually resolved (post-substring-match). Surfaces
                 # the substring drift in the disclosure.target field so
@@ -3133,25 +3447,58 @@ def affected_tests_cmd(ctx, target, staged, show_command):
                 if fpaths:
                     resolved_target_label = next(iter(fpaths))
             else:
-                sym = find_symbol(conn, target)
+                if qualified:
+                    sym, alternatives = _exact_symbol_in_file(conn, path, name)
+                else:
+                    sym, alternatives = find_symbol_with_alternatives(conn, target)
                 if sym is None:
                     _emit_target_not_found(target, f"Symbol not found: {target}", json_mode)
-                # W1245 \ W1249 Pattern-2 variant-D: ``find_symbol`` stamps
-                # ``_resolution_tier`` on the returned row so the envelope
-                # can distinguish a fully-resolved success from a degraded
-                # fuzzy-match success that may have landed on a different
-                # target.
+                # Only the unqualified resolver can return a fuzzy match.
                 resolution_tier = sym.get("_resolution_tier", "symbol")
                 resolved_target_label = sym["qualified_name"] or sym["name"]
+                if qualified or (alternatives and resolution_tier == "symbol"):
+                    resolved_target_label = f"{sym['file_path']}:{resolved_target_label}"
                 all_sym_ids.add(sym["id"])
                 all_file_paths.add(sym["file_path"])
                 target_label = f"{sym['name']} ({abbrev_kind(sym['kind'])}, {loc(sym['file_path'], sym['line_start'])})"
+                if alternatives and resolution_tier == "symbol":
+                    choices = [
+                        f"{row['file_path']}:{row['qualified_name'] or row['name']}" for row in [sym, *alternatives]
+                    ]
+                    ambiguity = (
+                        f"Ambiguous target ({len(choices)} matches). Showing one candidate. "
+                        "Check the definition and use file:qualified_name."
+                    )
+                elif (
+                    not staged
+                    and resolution_tier == "symbol"
+                    and sym["file_path"].endswith(".py")
+                    and re.fullmatch(r"[a-zA-Z_]\w{0,79}", sym["name"], re.ASCII)
+                ):
+                    # Keep the literal executable after agent-contract truncation.
+                    search_hint = f"roam grep --test-only -F {sym['name']}"
 
+        # A resolver can find a config file exactly without knowing who
+        # reads it at runtime. Keep known results on mixed code/config edits.
+        config_paths = sorted(
+            p
+            for p in all_file_paths
+            if file_roles.classify_file(p) == file_roles.ROLE_CONFIG
+            or (p.startswith(".github/workflows/") and p.endswith((".yml", ".yaml")))
+        )
+        config_message = (
+            "Runtime configuration dependencies are unverified. Run the broader project checks." if config_paths else ""
+        )
         # Gather affected tests
         dispatch_cache = {}
         results = []
         if all_sym_ids or all_file_paths:
             results = _gather_affected_tests(conn, all_sym_ids, all_file_paths, dispatch_cache=dispatch_cache)
+        unreadable = _include_file_inputs(conn, find_project_root(), input_paths, results)
+        if unreadable:
+            config_message = (
+                config_message + f" Input scan incomplete for {len(unreadable)} test file(s). Run broader checks."
+            ).strip()
         if not json_mode or sarif_mode:
             _report_dispatch_cache_errors(dispatch_cache)
 
@@ -3163,12 +3510,17 @@ def affected_tests_cmd(ctx, target, staged, show_command):
         if show_command and not json_mode and not sarif_mode:
             if staged_message:
                 click.echo(f"# {staged_message}")
+            if config_message:
+                click.echo(f"# {config_message}")
+            if ambiguity:
+                click.echo(f"# {ambiguity}")
+                return
             for command in test_run_lines({"test_commands": commands}, command_only=True):
                 click.echo(command)
             if unknown_message:
                 click.echo(f"# {unknown_message}")
-            if not seen_order and not staged_message:
-                click.echo("# No affected tests found.")
+            if not seen_order and not staged_message and not config_message:
+                click.echo("# No test candidates found. Check runtime inputs before skipping tests.")
             return
 
         staged_incomplete = staged_status.get("state") in {"git_error", "staged_paths_unindexed"}
@@ -3177,8 +3529,37 @@ def affected_tests_cmd(ctx, target, staged, show_command):
 
             sarif = affected_tests_to_sarif({"summary": {"target": target_label}, "tests": results})
             notices = [staged_message] if staged_incomplete else []
+            if ambiguity:
+                notices.append(ambiguity)
+            if config_message:
+                notices.append(config_message)
             click.echo(write_sarif(with_sarif_disclosures(sarif, notices)))
             return
+
+        if results:
+            verdict = (
+                f"{len(results)} test candidate{'s' if len(results) != 1 else ''} in "
+                f"{len(seen_order)} file{'s' if len(seen_order) != 1 else ''} for {target_label}"
+            )
+        else:
+            verdict = f"No test candidates found for {target_label}"
+            if not config_message:
+                verdict += ". Check runtime inputs before skipping tests."
+
+        reviews = []
+        if ambiguity:
+            verdict = f"{ambiguity} {verdict}"
+        elif resolution_tier not in {"fuzzy", "file_substring"}:
+            reviews = _django_feature_reviews(conn, all_sym_ids, all_file_paths, set(seen_order))
+            reviews.extend(_selftest_reviews(conn, all_sym_ids, all_file_paths, set(seen_order)))
+        review_counts = {}
+        if reviews:
+            review_counts["review_suggestions"] = len(reviews)
+            if len(reviews) > _REVIEW_LIMIT:
+                review_counts["review_suggestions_omitted"] = len(reviews) - _REVIEW_LIMIT
+            verdict = f"{verdict.rstrip('.')}. Review {len(reviews)} additional file{'s' if len(reviews) != 1 else ''}."
+        if results or reviews:
+            search_hint = ""
 
         # JSON output
         if json_mode:
@@ -3186,10 +3567,6 @@ def affected_tests_cmd(ctx, target, staged, show_command):
 
             if staged_message and not (all_sym_ids or all_file_paths):
                 verdict = staged_message
-            elif results:
-                verdict = f"{len(results)} tests affected ({len(seen_order)} files) for {target_label}"
-            else:
-                verdict = f"no tests affected for {target_label}"
 
             # W1245 Pattern-2 variant-D: suffix the verdict when the symbol
             # target resolved through a degraded tier so LAW-6 single-line
@@ -3209,11 +3586,17 @@ def affected_tests_cmd(ctx, target, staged, show_command):
                 resolution_tier,
                 target=resolved_target_label if resolved_target_label is not None else target_label,
             )
+            if ambiguity:
+                disclosure["partial_success"] = True
+                disclosure["target_matches"] = len(choices)
 
             if staged_incomplete:
                 disclosure["partial_success"] = True
                 if staged_message != verdict:
-                    verdict = f"{verdict}. {staged_message}"
+                    verdict = f"{verdict.rstrip('.')}. {staged_message}"
+            if config_message:
+                disclosure["partial_success"] = True
+                verdict = f"{verdict.rstrip('.')}. {config_message}"
             click.echo(
                 to_json(
                     json_envelope(
@@ -3222,14 +3605,18 @@ def affected_tests_cmd(ctx, target, staged, show_command):
                             "verdict": verdict,
                             **staged_status,
                             "target": target_label,
+                            "selection_scope": "static_candidates",
                             "total_tests": len(results),
                             "direct": kind_counts["direct"],
                             "transitive": kind_counts["transitive"],
                             "colocated": kind_counts["colocated"],
                             "cli_invoke": kind_counts["cli_invoke"],
                             "module_import": kind_counts["module_import"],
+                            "file_input": kind_counts.get("file_input", 0),
                             "cli_possible": kind_counts["cli_possible"],
                             "test_files": len(seen_order),
+                            **({"next_commands": [search_hint]} if search_hint else {}),
+                            **review_counts,
                             **disclosure,
                         },
                         budget=token_budget,
@@ -3243,10 +3630,21 @@ def affected_tests_cmd(ctx, target, staged, show_command):
                             }
                             for r in results
                         ],
-                        pytest_command=pytest_cmd,
-                        test_commands=commands,
+                        pytest_command="" if ambiguity else pytest_cmd,
+                        test_commands=[] if ambiguity else commands,
+                        **({"target_choices": choices[:8]} if choices else {}),
                         unknown_runner_files=unknown_runners,
+                        **(
+                            {
+                                "review_suggestions": reviews[:_REVIEW_LIMIT],
+                                "review_suggestions_definition": _REVIEW_DEFINITION,
+                            }
+                            if reviews
+                            else {}
+                        ),
                         **({"unindexed_staged_paths": unindexed_paths} if unindexed_paths else {}),
+                        **({"unverified_config_paths": config_paths} if config_paths else {}),
+                        **({"uninspected_test_paths": unreadable} if unreadable else {}),
                         test_files=seen_order,
                         dispatch_cache=dispatch_cache,
                         dispatch_cache_definition=DISPATCH_CACHE_DEFINITION,
@@ -3261,13 +3659,17 @@ def affected_tests_cmd(ctx, target, staged, show_command):
             click.echo(staged_message)
             if not (all_sym_ids or all_file_paths):
                 return
-        if not results:
-            click.echo(f"VERDICT: no tests affected for {target_label}.")
-            return
-
-        verdict = f"{len(results)} tests affected ({len(seen_order)} files) for {target_label}"
-        click.echo(f"VERDICT: {verdict}\n")
-        click.echo(f"Affected tests for {target_label}:\n")
+        if config_message:
+            verdict += f". {config_message}"
+        click.echo(f"VERDICT: {verdict}")
+        if search_hint:
+            click.echo(f"Inspect name mentions in tests with {search_hint}")
+        if ambiguity:
+            for choice in choices[:8]:
+                click.echo(f"  {choice}")
+            commands = []
+        if results:
+            click.echo(f"\nAffected tests for {target_label}:\n")
 
         for r in results:
             kind_tag = f"{r['kind']:<13s}"
@@ -3286,6 +3688,8 @@ def affected_tests_cmd(ctx, target, staged, show_command):
                 detail = f"(invokes '{r['via']}')"
             elif r["kind"] == "MODULE_IMPORT":
                 detail = f"(imports {r['via']})"
+            elif r["kind"] == "FILE_INPUT":
+                detail = f"(possible file input: {r['via']})"
             elif r["kind"] == "CLI_POSSIBLE":
                 detail = f"(may invoke '{r['via']}')"
             else:
@@ -3293,6 +3697,10 @@ def affected_tests_cmd(ctx, target, staged, show_command):
 
             click.echo(f"  {kind_tag} {label:<55s} {detail}")
 
+        if reviews:
+            _print_review_suggestions(reviews)
+        if not results:
+            return
         click.echo()
         for command in test_run_lines({"test_commands": commands}):
             click.echo(f"Run: {command}")

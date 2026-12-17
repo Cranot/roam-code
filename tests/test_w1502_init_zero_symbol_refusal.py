@@ -103,6 +103,46 @@ def test_init_docs_only_repo_succeeds_but_discloses_no_content(tmp_path):
     assert "indexing failed" not in out.lower(), f"legitimate zero reported as failure:\n{out}"
 
 
+@pytest.mark.parametrize("body,expected", [("# Nothing declared\n", 0), ("run_task() { echo ok; }\n", 1)])
+def test_generic_only_index_excludes_shell_from_primary_coverage(tmp_path, body, expected):
+    """Best-effort language routing can yield symbols outside the coverage denominator."""
+    _write(tmp_path, "work.sh", body)
+    git_init(tmp_path)
+    out, code = roam("--json", "index", cwd=tmp_path)
+    assert code == 0, out
+    data = json.loads(out[out.index("{") : out.rindex("}") + 1])
+    assert data["corpus"]["parseable_files"] == 0
+    assert data["parse_coverage_excluded_languages"] == {"bash": 1}
+    assert data["parse_coverage_scope"] == "primary_languages_only"
+    assert data["symbols"] == expected
+    if expected:
+        assert data["summary"]["state"] == "indexed"
+        result, code = roam("--json", "file", "work.sh", cwd=tmp_path)
+        assert code == 0 and "run_task" in result
+    else:
+        assert data["summary"]["state"] == "no_indexable_content"
+        assert data["summary"]["reason"] == "no_source_files"
+        assert data["summary"]["partial_success"]
+
+
+def test_census_matches_primary_coverage_even_with_extra_grammars(tmp_path, monkeypatch):
+    from roam.index import parser
+    from roam.index.corpus_state import _census_disk
+    from roam.languages import registry
+
+    monkeypatch.setattr(parser, "_plugin_language_extensions", lambda: {".mini": "mini"})
+    monkeypatch.setattr(registry, "_plugin_language_extractors", lambda: {"mini": object()})
+    _write(tmp_path, "README.md", "Project notes.\n")
+    _write(tmp_path, "empty.mini", "# plugin\n")
+    _write(tmp_path, "empty.sh", "# shell\n")
+    _write(tmp_path, "main.py", "def run(): pass\n")
+    git_init(tmp_path)
+    assert registry.get_language_for_file("empty.mini") == "mini"
+    census = _census_disk(tmp_path)
+    assert not census.failed
+    assert census.candidates == census.expected_source == 1
+
+
 def test_init_empty_tree_succeeds_and_names_the_empty_tree(tmp_path):
     git_init(tmp_path)
 

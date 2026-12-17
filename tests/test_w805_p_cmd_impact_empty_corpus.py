@@ -210,7 +210,7 @@ class TestEmptyCorpusUnresolved:
         )
 
     def test_empty_corpus_law6_verdict_standalone(self, cli_runner, empty_corpus, monkeypatch):
-        """LAW 6: verdict line works standalone -- names the target + canonical level."""
+        """A missing definition has no measured risk, even with a compatibility floor."""
         monkeypatch.chdir(empty_corpus)
         result = invoke_cli(
             cli_runner,
@@ -220,10 +220,11 @@ class TestEmptyCorpusUnresolved:
         )
         data = parse_json_output(result, "impact")
         verdict = data["summary"]["verdict"]
-        # Verdict mentions the (unfindable) target AND the canonical risk_level.
+        # Keep the canonical field below without presenting it as an assessment.
         assert "anything" in verdict, f"LAW 6 / LAW 4: verdict must name the target; got {verdict!r}"
         assert "not found" in verdict.lower(), f"verdict must disclose the unresolved state; got {verdict!r}"
-        assert "risk_level low" in verdict, f"W641-A: verdict must terminate with canonical risk_level; got {verdict!r}"
+        assert "not measured" in verdict and "risk_level low" not in verdict
+        assert data["summary"]["risk_classification"] == "unknown"
 
     def test_unresolved_target_explicit_resolution(self, cli_runner, empty_corpus, monkeypatch):
         """Pattern-1 Variant D: resolution disclosure stamped on the envelope."""

@@ -120,6 +120,55 @@ This non-gating path can still exit zero. Consumers must inspect the state and
 scan count, not only process success. A populated replay retains its separate
 detector and evidence limitations; this guard does not establish their completeness.
 
+### Turn an observation into a review check
+
+`roam --json rules-suggest --range HEAD~12..HEAD` groups the reported
+detector summaries by commits. The range must exist locally. Multiple hits
+in one commit count once for recurrence. Check the example commits and the
+scan state. Roam checks each historical diff against today's index and
+uses that commit's own subject for the intent check. The per-commit
+detector list is a short summary. A partial critique retains observed
+findings and discloses skipped checks. An incomplete scan withholds
+recommendations.
+
+A repeated detector can suggest a patch review. Save the intended unified
+diff as `review.patch` and run `roam critique --input review.patch`.
+Inspect the check status as well as the exit code. High severity produces
+exit 5. When clone evidence is missing, review the index and run
+`roam clones --persist` to prepare that check.
+
+If the team wants to review added imports of a specific module, try the
+following example with a module name and an existing range in your project.
+
+```bash
+roam --json rules-suggest --review-import legacy.prices --range HEAD~12..HEAD
+```
+
+This mode tests the same line matcher used by `pr-analyze`. It counts
+added lines matching the chosen `import_from` target across all paths and
+returns example commits. The matcher supports simple Python and JavaScript
+or TypeScript imports. It cannot infer runtime resolution or whether an
+import is desirable. A preview requires at least two matching commits
+and a complete window within 100 commits. An empty diff, including a merge
+without a displayed patch, can leave the review incomplete.
+
+Inspect the preview before using `--write`. This writes a WARN rule to
+`.roam/rules.yml` and preserves an existing file unless `--force` is set.
+With existing rules, merge any desired change manually. Test the saved
+configuration with `roam rules-validate --against review.patch` on both
+a matching change and one that should stay quiet. For an MCP preview use
+`roam_rules_suggest` with `commit_range` and `review_import`.
+
+Run `roam --json pr-analyze --input review.patch --rules .roam/rules.yml --rules-strict`
+to check the reviewer's verdict. If the index is stale or its freshness
+check was interrupted, an otherwise `SAFE` verdict becomes `REVIEW` even
+on a cache hit. Inspect `summary.reasons` and `summary.partial_success`.
+Run `roam index` and repeat the review. An external patch can still have
+limited coverage because it has no local Git range for `pr-risk`.
+The cache keeps local and supplied patches separate, even when the diff
+text is identical. Supplying an empty or whitespace-only patch reports
+`no_changes` for that patch. Unrelated working tree edits stay out of scope.
+
 ### Security-review compound scope
 
 The MCP security-review recipe combines different scopes: repository taint
@@ -407,6 +456,27 @@ starting beside each test file, and runs pytest from that environment's project
 directory. With no project environment, it uses the interpreter running Roam
 and the repository root. It does not install pytest or dependencies for you.
 
+For a trusted checkout, try `roam --json verify --checks tests billing/current.py`.
+Verify starts from the file and keeps its broader set of candidates. A
+file-level request can include tests that read a literal path through
+supported file operations, even when they never import the changed code.
+Some input paths are computed at runtime and remain invisible.
+
+When more than 25 pytest files qualify, changed test files keep first
+priority. Verify then promotes direct calls or references to functions
+and methods overlapping a changed line. It uses `--changed-lines` when
+supplied, otherwise the new side of the Git diff against HEAD. Pure
+deletions supply no new lines. Without a usable overlap the ordinary
+ordering remains. This changes which tests run first. The cap still
+leaves verification incomplete.
+
+Inspect `categories.tests.test_selection.targeted` for paths, selection
+kinds and supporting names or paths when available. `deferred_count` and
+`uninspected_count` give the respective totals. `deferred_sample` and
+`uninspected` each list up to 25 paths. In text mode, use `--verbose` to
+see these details. A targeted file can contain skipped or uncollected
+cases. Check the execution report separately.
+
 Every impacted file must select the same environment, including files beyond
 the execution cap. A batch spanning different environments stops before any
 tests run; run each project separately. An outside-repository path, nested Git
@@ -454,9 +524,11 @@ list has entries. In a mixed selection, the pytest outcome remains available.
 `tests_total_impacted` counts all identified test files and `tests_targeted`
 counts the files selected for pytest.
 
-Static discovery may report `no_impacted_tests` when it finds no mapped tests;
-that does not mean a test ran. In proof mode, missing executable evidence is
-an incomplete check.
+When static discovery reports `no_impacted_tests`, no test ran. Explicit
+`--checks tests` requests, including check lists that select tests, and
+proof mode treat this as incomplete. Automatic selection can finish with
+no mapped tests. Inspect `test_execution` before claiming a pass. An incomplete
+input scan preserves available test outcomes and leaves verification incomplete.
 
 The test result records `test_environment` (interpreter, working directory, and
 selection source), alongside execution and completeness fields. `test_execution`
@@ -467,6 +539,117 @@ plugin or project that deliberately forges its own results. Project tests,
 pytest plugins, and configuration execute with your user account's authority;
 choosing a virtual environment is not sandboxing. Use a trusted checkout and
 retain the project's normal full-suite and CI checks.
+
+## Recheck a correction against the reviewed build
+
+Two reports can both show passing tests while one covers an earlier
+build. Use the CLI's `evidence-doctor --recheck` mode to reconcile saved
+pytest results with a separately chosen build, configuration, review
+scope and test sources. It reads local files, runs no commands and
+needs no Roam index. The ordinary ChangeEvidence packet mode is separate.
+
+### Prepare a dedicated review
+
+Choose the required tests independently of the result. For example, a
+maintainer reviewing a change to an export might require both field
+selection and retention checks. Freeze the exact pytest JUnit
+`classname` and `name` pairs in a UTF-8 scope file such as `scope.json`.
+Include parameter suffixes where applicable. Use a fresh review ID when
+a new run is required even if all other inputs are unchanged.
+
+```json
+{
+  "schema": "roam-recheck-v1",
+  "review_id": "review-01",
+  "required": [
+    {"classname":"test_release","name":"test_minimal"},
+    {"classname":"test_release","name":"test_storage"}
+  ]
+}
+```
+
+Have the trusted test job record SHA-256 digests of the exact file bytes.
+The artifact must be the one that job actually exercises. The configuration
+snapshot should represent the relevant settings and contain no credentials.
+Include the assertion code and its fixtures in a fixed order. Here is an
+example session fixture for `conftest.py` in a dedicated local test directory.
+
+```python
+from pathlib import Path
+import hashlib
+import pytest
+
+
+@pytest.fixture(scope="session", autouse=True)
+def bind_review(record_testsuite_property):
+    for field, file in [
+        ("artifact", "reviewed.py"),
+        ("configuration", "settings.json"),
+        ("scope", "scope.json"),
+        ("test_source_0", "test_release.py"),
+        ("test_source_1", "conftest.py"),
+    ]:
+        digest = hashlib.sha256(Path(file).read_bytes()).hexdigest()
+        record_testsuite_property(f"roam.{field}_sha256", digest)
+```
+
+Use a trusted environment and a serial pytest job. The
+[pytest fixture reference](https://docs.pytest.org/en/stable/reference/reference.html#record-testsuite-property)
+describes the limitation with pytest-xdist. The example uses an existing
+`test_release.py` with the two checks above. Run from the directory
+containing these files and preserve the original runner outcome separately.
+
+```bash
+python -m pytest --junitxml=result.xml test_release.py
+roam --json evidence-doctor --recheck scope.json --artifact reviewed.py --configuration settings.json --test-source test_release.py --test-source conftest.py --junit result.xml
+```
+
+Use a fresh report destination for each job. A previously saved XML file
+cannot establish that today's job completed. Do not copy new digests into
+old reports. The ephemeral report created inside `roam verify` is removed
+after use. This workflow uses a separately saved report.
+
+### Interpret the evidence
+
+Read the process exit code and require `summary.mode=remediation_recheck`.
+The aggregate counts each required test once. `passed + failed + unresolved`
+equals `required` for a valid scope with available inputs.
+
+| Status | Exit | Meaning |
+| --- | ---: | --- |
+| `matched` | 0 | All required cases passed exactly once in reports bound to the supplied inputs, with no remaining evidence gaps. |
+| `failed` | 1 | At least one applicable required case recorded an assertion failure. Check `partial_success` for simultaneous gaps. |
+| `incomplete` | 1 | No applicable failure was established and more evidence is needed. Inspect `counts`. |
+| `invalid_input` | 2 | Review the local inputs and invocation. No coverage decision was produced. |
+
+Each suite must supply the complete set of `roam.*` properties shown above,
+with one numbered test-source property per file, starting at zero. Each
+digest is 64 lowercase hex characters. Suite identity counts can overlap.
+For example, one suite can have both `artifact_mismatch` and
+`configuration_mismatch`. Results from that suite contribute no passes or
+failures. `absent` counts required identities with no applicable record.
+An error or skip leaves that test unresolved. A duplicate cannot add a
+pass, and an applicable failure survives a conflicting pass. Use only
+the dedicated checks. Extra cases, empty suites and inconsistent reports
+also keep the review incomplete.
+
+Limits are 1–256 unique required cases in a 64 KiB scope, one artifact
+up to 512 MiB, one configuration up to 16 MiB, 1–16 distinct ordered
+test-source files up to 16 MiB each and 1–8 pytest XML files up to
+16 MiB each. Repeat `--junit` for disjoint parts of the same review.
+Use ordinary nonempty files. Keep the inputs stable throughout the review.
+
+Only aggregate evidence is returned. The mode skips automatic response
+collection, marks JSON non-cacheable and keeps all counts under compact
+and agent output. Use it without packet input, `--stdin`, `--select` or
+`--sarif`. Protect the local XML, paths, command line and job logs
+[separately](../network-boundary.md#before-sharing-evidence).
+
+**A match concerns the supplied records.** A reported digest is a claim
+by the producer. This check cannot authenticate the runner, prove that
+it exercised those files, establish test quality, detect omitted
+dependencies, verify installation or authorize release. Require separate
+trusted job completion, provenance and rollout evidence for those decisions.
 
 ## Proof bundles and verdicts
 

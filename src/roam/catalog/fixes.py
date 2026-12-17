@@ -23,7 +23,7 @@ _TASK_GENERIC_FIX = {
     "manual-power": "Use pow/exponentiation operator instead of repeated multiplication.",
     "manual-gcd": "Use math/library gcd implementation.",
     "fibonacci": "Use iterative DP or memoization to avoid exponential recursion.",
-    "nested-lookup": "Build a hash map for one side, then join in one pass.",
+    "nested-lookup": "Try one left key and two matching right rows. Compare multiplicity, order and unmatched keys.",
     "groupby": "Use grouping helpers (defaultdict/groupingBy/collectors).",
     "string-reverse": "Use built-in reverse/slice helpers.",
     "matrix-mult": "Use vectorized/BLAS-backed matrix multiplication APIs.",
@@ -31,11 +31,11 @@ _TASK_GENERIC_FIX = {
     "regex-in-loop": "Compile regex once before the loop and reuse it.",
     "io-in-loop": "Batch I/O outside the loop and map results by key.",
     "list-prepend": "Use deque or append-then-reverse instead of front insert/remove.",
-    "sort-to-select": "Use min/max or top-k heap selection without full sort.",
+    "sort-to-select": "Compare the selected value, tie order, empty input and the original collection after the call.",
     "loop-lookup": "Prebuild lookup set/dict outside loop.",
-    "branching-recursion": "Add memoization cache or convert to iterative DP.",
+    "branching-recursion": "Compare cold and repeated calls, then change an input and check the result again.",
     "quadratic-string": "Use builder/list accumulation + final join.",
-    "loop-invariant-call": "Move loop-invariant call outside the loop and reuse result.",
+    "loop-invariant-call": "Try zero iterations, all skipped and two different inputs. Check effects and error timing.",
 }
 
 
@@ -64,12 +64,9 @@ _TEMPLATES = {
         "    .collect(Collectors.toMap(User::getId, u -> u));"
     ),
     ("loop-lookup", "python"): ("lookup = set(blacklist)\nfor item in items:\n    if item in lookup:\n        ..."),
-    ("sort-to-select", "python"): ("best = min(items)\ntop_k = heapq.nsmallest(k, items)"),
     ("list-prepend", "python"): ("from collections import deque\nout = deque()\nfor v in vals:\n    out.appendleft(v)"),
     ("regex-in-loop", "python"): ("pat = re.compile(pattern)\nfor line in lines:\n    m = pat.search(line)"),
-    ("branching-recursion", "python"): ("@functools.lru_cache(maxsize=None)\ndef solve(n):\n    ..."),
     ("quadratic-string", "python"): ("parts = []\nfor x in values:\n    parts.append(render(x))\nout = ''.join(parts)"),
-    ("loop-invariant-call", "python"): ("cfg = get_config()\nfor item in items:\n    use(item, cfg)"),
 }
 
 

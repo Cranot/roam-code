@@ -36,7 +36,7 @@ now (4 call-sites, behavior-change risk if we silently swallow
 unrelated ``python_idioms._enclosing_symbol`` has a different
 signature (``line_no, sym_index``) — NOT a clone, NOT hoisted.
 
-The module exports its 5 public helpers via an explicit ``__all__`` —
+The module exports its helpers via an explicit ``__all__`` —
 matches the ``index_embeddings.py`` discipline so static-analysis tools
 and ``from roam.catalog._shared import *`` consumers see exactly the
 intended public surface (W1033, mirroring the W886 / W923 narrative).
@@ -79,7 +79,16 @@ __all__ = [
     "is_test_path",
     "enclosing_symbol",
     "make_smell_finding",
+    "jaccard",
 ]
+
+
+def jaccard(a: set[str], b: set[str]) -> float:
+    """Set similarity for detectors where two empty inputs give no evidence of a match."""
+    if not a or not b:
+        return 0.0
+    shared = len(a & b)
+    return shared / (len(a) + len(b) - shared)
 
 
 def loc(path: str, line: int | None) -> str:

@@ -622,7 +622,7 @@ def test_w978_len_calls_live_inside_closures_not_at_kwarg_bind_site():
 # ---------------------------------------------------------------------------
 
 
-def test_clean_envelope_carries_run_state(cli_runner, postmortem_repo):
+def test_clean_envelope_carries_run_state(cli_runner, postmortem_repo, monkeypatch):
     """W607-CV surfaces run_state on the envelope.
 
     The score_classify closure returns a state label (EMPTY /
@@ -631,6 +631,15 @@ def test_clean_envelope_carries_run_state(cli_runner, postmortem_repo):
     raw counts. On a clean populated-range run with no critique findings:
       - summary.run_state == "NO_FINDINGS"
     """
+    from roam.cli import cli
+
+    monkeypatch.chdir(postmortem_repo)
+    # Give all three checks a changed symbol and a current clone scan.
+    (postmortem_repo / "a.py").write_text("def example():\n    return 3\n", encoding="utf-8")
+    subprocess.run(["git", "commit", "-qam", "define example"], check=True)
+    for args in (["index"], ["clones", "--persist"]):
+        setup = cli_runner.invoke(cli, args)
+        assert setup.exit_code == 0, setup.output
     result = _invoke_postmortem(cli_runner, postmortem_repo, "HEAD~1..HEAD")
     assert result.exit_code == 0, result.output
     data = _extract_json(result.output)

@@ -10,11 +10,249 @@ from __future__ import annotations
 
 __all__ = [
     "CATALOG",
+    "REVIEW_EXAMPLES",
+    "CASE_PROBES",
+    "REVIEW_TASKS",
     "get_task",
     "get_way",
     "best_way",
     "get_tip",
 ]
+
+# The indexed pattern alone cannot justify replacing the implementation.
+REVIEW_TASKS = frozenset(
+    {
+        "serial-await-loop",
+        "branching-recursion",
+        "sort-to-select",
+        "loop-invariant-call",
+        "nested-lookup",
+        "py-prefix-recount",
+        "py-pop0-queue",
+        "py-first-result",
+        "js-json-deepclone",
+        "repeated-lookup",
+        "avoid-materialization",
+    }
+)
+_JOIN_REVIEW = (
+    "Check whether you need existence, the first match or every match. "
+    "For all matches, keep ordered buckets per key. z counts emitted pairs."
+)
+_SORT_REVIEW = (
+    "Confirm which ranks are needed. Check ties, empty inputs and whether callers need the sorted collection."
+)
+_HOIST_REVIEW = (
+    "Reuse a result only when inputs and observed state stay fixed, the call has no required effects "
+    "and sharing the result preserves behavior."
+)
+_MEMO_REVIEW = (
+    "Check for repeated inputs and skipped effects. Reuse only shareable results while all inputs remain valid."
+)
+
+# Explicit hypotheses. The caller chooses a valid domain and observable.
+CASE_PROBES = {
+    "reorder": "Move linked fields together. Check whether order carries priority, tie breaking or visible effects.",
+    "padding": "Compare plain and space-padded inputs. Verify that surrounding ASCII spaces are insignificant.",
+    "transfer": "Move one integer unit between two terms. Check group, scale, limits and per-term rounding.",
+    "round_trip": "Append a reversible sequence. Compare the same visible state after pending work has settled.",
+    "continuation": "Give two histories the same next steps. Check interim outputs even if the final values agree.",
+}
+
+# Small distinguishing examples for a person or agent choosing a method.
+# These are inputs to try, never measured results for a scanned project.
+REVIEW_EXAMPLES = {
+    "accumulation": {
+        "name": "Accumulate before or after rounding",
+        "question": "Can regrouping or reordering terms change the final amount?",
+        "example": "Use a cancelling pair and a half-unit boundary. Permute the terms and move one input by one unit.",
+        "observe": "Compare integer minor units, sign, rounding stage and any intermediate amount visible to the caller.",
+    },
+    "membership": {
+        "name": "Choose a membership rule",
+        "question": "Is the accepted set defined by exact values or by prefixes?",
+        "example": "Try a listed code, a longer code sharing its prefix, an unrelated code and a blank.",
+        "observe": "Record the chosen branch and visible effects. A set lookup can change prefix semantics.",
+    },
+    "groupby": {
+        "name": "Group records before filtering",
+        "question": "Which fields keep groups separate, and when are zero totals or missing keys handled?",
+        "example": "Repeat a key with equal and opposite amounts, then move one row to another group.",
+        "observe": "Compare the rows emitted, refusal reasons and surviving totals for each key.",
+    },
+    "avoid-materialization": {
+        "name": "Count a set union or read the first field",
+        "cost": "Compare peak allocation and time for short, long, missing and repeated inputs.",
+        "question": "Can the caller get the same answer without building a whole set or a list of fields?",
+        "example": "Try overlapping and empty sets. Split X::::Y on :: and also try no separator.",
+        "observe": (
+            "Reuse the intersection size for ordinary sets. Preserve the caller's empty-input policy. "
+            "Python split(sep, 1) keeps the remainder. JS split(sep, 1) returns one field. "
+            "PHP explode($sep, $s, 2) keeps the remainder. A PHP limit of 1 returns the entire input."
+        ),
+        "cases": [
+            {"kind": "union_size", "a": [], "b": [], "size": 0},
+            {"kind": "union_size", "a": [1, 2], "b": [2, 3], "size": 3},
+            {"kind": "first_field", "text": "X::::Y", "sep": "::", "first": "X"},
+            {"kind": "first_field", "text": "X", "sep": "::", "first": "X"},
+            {"kind": "first_field", "text": "aaa", "sep": "aa", "first": ""},
+        ],
+    },
+    "js-json-deepclone": {
+        "name": "Copy a value or preserve its JSON representation",
+        "cost": "Measure bytes serialized, peak memory and copy count with realistic payloads.",
+        "question": "Does the caller need a JSON snapshot or a copy that preserves types and shared references?",
+        "example": (
+            "Start with {code: 1}. Try a Proxy around it and a proxy inside {row: proxy}. "
+            "Also try {d: new Date(0)}, {optional: undefined} and [row, row] using the same object twice."
+        ),
+        "observe": (
+            "Compare JSON.parse(JSON.stringify(x)) with structuredClone(x). Check the error name, "
+            "Date type, property presence and whether both elements still refer to the same object. "
+            "Vue reactive values can be proxies. Test the actual input, including nested values."
+        ),
+        "cases": [
+            {"input": "plain", "json": {"code": 1}, "structured": {"code": 1}},
+            {"input": "date", "json": "1970-01-01T00:00:00.000Z", "structured": "Date"},
+            {"input": "undefined", "json": "absent", "structured": "present"},
+            {"input": "shared", "json": "distinct", "structured": "shared"},
+            {"input": "proxy", "json": {"code": 1}, "structured": "DataCloneError"},
+            {"input": "nested-proxy", "json": {"row": {"code": 1}}, "structured": "DataCloneError"},
+        ],
+    },
+    "repeated-lookup": {
+        "name": "Repeated key search",
+        "cost": "Compare up to n*m probes with index construction, n lookups and all emitted rows. Measure memory.",
+        "question": "Does each key require the earliest match or every matching row in input order?",
+        "example": "Query a duplicate key twice, a missing key and a numeric key with a text lookalike.",
+        "observe": (
+            "Compare source positions, missing behavior and the actual equality rule. These examples use typed keys. "
+            "Check coercion, mutation and skipped callbacks separately. Run with --task repeated-lookup."
+        ),
+        "cases": [
+            {"keys": ["A", "B", "A"], "queries": ["A", "Z", "A"], "first": [0, None, 0], "all": [[0, 2], [], [0, 2]]},
+            {"keys": ["1", 1, "1"], "queries": [1, "1"], "first": [1, 0], "all": [[1], [0, 2]]},
+        ],
+    },
+    "py-first-result": {
+        "name": "First result of a shared ranking",
+        "cost": "Check actual rows, key evaluations and effects. A short result can still require every input.",
+        "question": "Can this caller request one result while other callers keep the complete ranking?",
+        "example": "Sort A and B by ascending score. Test ties, empty input and a failing score on a later record.",
+        "observe": (
+            "Compare first record identity and empty behavior. Keep the same key calls and later errors. "
+            "Run this review explicitly with --task py-first-result and include callers and producers in scope."
+        ),
+        "cases": [
+            {"scores": [], "order": [], "visits": []},
+            {"scores": [2, 1, 1], "order": [1, 2, 0], "visits": [0, 1, 2]},
+            {"scores": [0, None], "error_at": 1, "visits": [0, 1]},
+        ],
+    },
+    "py-prefix-recount": {
+        "name": "Line numbers in regex passes",
+        "cost": "Counting from zero can read O(matches * text length). A cursor counts at most one pass per pattern.",
+        "question": "Can line numbers advance with the matches instead of rescanning every prefix?",
+        "example": "Start on line 10. Match a two-line span, then one on line 12. Start a second pattern on line 10.",
+        "observe": (
+            "Expect 10, 12, 10. Count from the previous start, including newlines inside the match. "
+            "Reset per pass. Compare sparse and dense inputs."
+        ),
+        "cases": [
+            {
+                "text": "a\r\nb\nc",
+                "start_line": 10,
+                "passes": [[[0, 4], [5, 6]], [[0, 1]]],
+                "expected_lines": [10, 12, 10],
+            },
+            {"text": "a\nx", "start_line": 3, "passes": [[], [[0, 0], [0, 1], [2, 3]]], "expected_lines": [3, 3, 4]},
+        ],
+    },
+    "py-pop0-queue": {
+        "name": "Ordered queue removal",
+        "cost": "Draining n items from the front of a list shifts n(n-1)/2 entries. Measure actual queue widths.",
+        "question": "Does the queue grow while it drains, and must the caller see the mutations?",
+        "example": "Start with A and B. After taking A, add C. Repeat with two distinct records of equal priority.",
+        "observe": (
+            "Expect A, B, C and stable ties. For a growing private FIFO compare deque.popleft(). "
+            "For a private fixed batch compare reversing the ordered list once and popping from its end."
+        ),
+        "cases": [
+            {"initial": ["A", "B"], "append_after_first": ["C"], "expected": ["A", "B", "C"]},
+            {"initial": ["A", "B"], "append_after_first": [], "expected": ["A", "B"]},
+            {"initial": [], "append_after_first": [], "expected": []},
+        ],
+    },
+    "sort-to-select": {
+        "cost": "Compare sorting with one pass. Count key calls and any copying required to preserve the input.",
+        "question": "Which record must win when keys tie?",
+        "example": "Take the last record of a stable ascending sort. Try scores [1, 0, 1, 0], [0, 1] and no records.",
+        "observe": (
+            "Compare zero-based source positions. The tied winner is 2. Python max takes 0. "
+            "Check empty indexing, late key errors and input mutation separately."
+        ),
+        "cases": [
+            {"scores": [], "error": "IndexError"},
+            {"scores": [0, 1], "winner": 1},
+            {"scores": [1, 0, 1, 0], "winner": 2},
+        ],
+    },
+    "loop-invariant-call": {
+        "cost": "Count calls on paths that reach the expression. Moving it before the loop can introduce new work.",
+        "question": "Should the call happen once, on every iteration or only after a guard?",
+        "example": "Consume one stream item per true guard. Repeat with no rows and with every row skipped.",
+        "observe": "Compare zero-based read positions and values. Check error timing and shared mutable results.",
+        "cases": [
+            {"guards": [], "stream": [1], "read_at": [], "values": []},
+            {"guards": [False], "stream": [1], "read_at": [], "values": []},
+            {"guards": [False, True, True], "stream": [1, 2], "read_at": [1, 2], "values": [1, 2]},
+        ],
+    },
+    "nested-lookup": {
+        "cost": "Compare n*m comparisons with building buckets and emitting z pairs. Include bucket storage.",
+        "question": "Do you need existence, the first match or every matching row?",
+        "example": "For each left key emit every matching right row in source order. Try duplicates on both sides.",
+        "observe": "Compare zero-based [left, right] positions. Preserve duplicate rows and omit unmatched keys.",
+        "cases": [
+            {"left": ["A", "B", "A"], "right": ["A", "A"], "pairs": [[0, 0], [0, 1], [2, 0], [2, 1]]},
+            {"left": ["B"], "right": ["A"], "pairs": []},
+        ],
+    },
+    "io-in-loop": {
+        "cost": "Measure actual round trips, transferred bytes and peak batch size at the receiver.",
+        "question": "Does each iteration open a file, call a service or execute a query?",
+        "example": "Replay [path, content] events in order. A null content means a failed read that stops the loop.",
+        "observe": "Compare attempted reads and returned values. Reusing an earlier read can miss a change.",
+        "cases": [
+            {"events": [["A", "x"], ["B", "y"], ["A", "z"]], "reads": ["A", "B", "A"], "values": ["x", "y", "z"]},
+            {"events": [["A", "x"], ["B", None], ["C", "z"]], "reads": ["A", "B"], "values": ["x"]},
+        ],
+    },
+    "branching-recursion": {
+        "cost": "Compare visits with distinct states. Include cache probes, retained values and invalidation.",
+        "question": "Do branches revisit the same state and can they share its result?",
+        "example": "Replay [node, version] visits. Read versions[version][node] on each cache miss.",
+        "observe": "Compare values and evaluations with an empty cache keyed by both fields. Check effects separately.",
+        "cases": [
+            {
+                "versions": [{"A": 1, "B": 2}, {"A": 3}],
+                "visits": [["A", 0], ["B", 0], ["A", 0], ["A", 1]],
+                "values": [1, 2, 1, 3],
+                "evaluations": 3,
+            },
+        ],
+    },
+    "serial-await-loop": {
+        "cost": "Measure elapsed time, peak concurrency and work started after a failure becomes inevitable.",
+        "question": "Does the next operation depend on completion of the previous one?",
+        "example": "Run [duration, succeeds] jobs one at a time. Commit each success and stop on the first failure.",
+        "observe": "Compare zero-based starts and commits. Launching all jobs can reorder effects or start extra work.",
+        "cases": [
+            {"jobs": [[3, True], [1, False], [1, True]], "starts": [0, 1], "commits": [0]},
+            {"jobs": [[3, True], [1, True]], "starts": [0, 1], "commits": [0, 1]},
+        ],
+    },
+}
 
 CATALOG: dict[str, dict] = {
     "sorting": {
@@ -185,11 +423,11 @@ CATALOG: dict[str, dict] = {
         "ways": [
             {
                 "id": "iterative-fib",
-                "name": "Iterative / memoized",
-                "time": "O(n)",
-                "space": "O(1)",
+                "name": "Iteration or memoization",
+                "time": "O(n) additions",
+                "space": "O(1) rolling values or O(n) cached values",
                 "rank": 1,
-                "tip": "Use iterative loop or @lru_cache / @cache",
+                "tip": "Keep two rolling values for one result. Measure retained state when caching repeated requests.",
             },
             {
                 "id": "naive-recursive",
@@ -270,6 +508,52 @@ CATALOG: dict[str, dict] = {
             },
         ],
     },
+    "avoid-materialization": {
+        "name": "Count a set union or read the first field",
+        "category": "collections",
+        "kind": "algorithm",
+        "ways": [
+            {
+                "id": "use-partial-result",
+                "name": "Reuse a count or bound the split",
+                "time": "O(1) from known counts or O(n) string scan",
+                "space": "O(1) for the count, up to O(n) for string copies",
+                "rank": 1,
+                "tip": "Check the receiver, separator and empty cases. Measure the actual input distribution.",
+            },
+            {
+                "id": "full-intermediate",
+                "name": "Build the union or split all fields",
+                "time": "Expected O(n) for ordinary sets or a fixed separator",
+                "space": "O(n) temporary storage",
+                "rank": 2,
+                "tip": "Keep the complete value when another consumer needs it.",
+            },
+        ],
+    },
+    "repeated-lookup": {
+        "name": "Repeated key search",
+        "category": "collections",
+        "kind": "algorithm",
+        "ways": [
+            {
+                "id": "key-index",
+                "name": "First match or ordered buckets per key",
+                "time": "Expected O(m + n + z)",
+                "space": "O(m) index",
+                "rank": 1,
+                "tip": "Check stable data and compatible key equality. Preserve missing keys and duplicate order.",
+            },
+            {
+                "id": "repeated-scan",
+                "name": "Scan per requested key",
+                "time": "Worst case O(n*m)",
+                "space": "O(1) beyond returned rows",
+                "rank": 2,
+                "tip": "Compare the original scan on small inputs, early hits and changing collections.",
+            },
+        ],
+    },
     "nested-lookup": {
         "name": "Nested loop lookup",
         "category": "collections",
@@ -278,10 +562,10 @@ CATALOG: dict[str, dict] = {
             {
                 "id": "hash-join",
                 "name": "Hash-map join",
-                "time": "O(n+m)",
-                "space": "O(n)",
+                "time": "Expected O(n + m + z)",
+                "space": "O(m) index",
                 "rank": 1,
-                "tip": "Build a dict/set from one collection, iterate the other",
+                "tip": _JOIN_REVIEW,
             },
             {
                 "id": "nested-iteration",
@@ -327,7 +611,7 @@ CATALOG: dict[str, dict] = {
                 "time": "O(n^3)",
                 "space": "O(n^2)",
                 "rank": 1,
-                "tip": "Use numpy.dot() / np.matmul() / @ operator (100-1000x faster via SIMD+cache)",
+                "tip": "Benchmark matrix multiplication with representative shapes, dtypes and conversion costs.",
             },
             {
                 "id": "naive-triple",
@@ -386,22 +670,22 @@ CATALOG: dict[str, dict] = {
         ],
     },
     "io-in-loop": {
-        "name": "I/O call in loop (N+1 query)",
+        "name": "I/O candidate in a loop",
         "category": "concurrency",
         "kind": "algorithm",
         "ways": [
             {
                 "id": "batch-query",
                 "name": "Batch query / bulk I/O",
-                "time": "O(1) round trips",
+                "time": "Depends on batch size and service limits",
                 "space": "O(n)",
                 "rank": 1,
                 "tip": "Use WHERE IN (...) / bulk API / batch fetch instead of per-item queries",
             },
             {
                 "id": "loop-query",
-                "name": "Per-item query in loop",
-                "time": "O(n) round trips",
+                "name": "Per-item I/O candidate",
+                "time": "Count operations at the receiver",
                 "space": "O(1)",
                 "rank": 10,
                 "tip": "",
@@ -639,22 +923,26 @@ CATALOG: dict[str, dict] = {
         ],
     },
     "serial-await-loop": {
-        "name": "Serial `await` inside loop (Promise.all opportunity)",
+        "name": "Review serial await in a for-of loop",
         "category": "concurrency",
         "kind": "algorithm",
         "ways": [
             {
                 "id": "promise-all",
-                "name": "Promise.all of map",
-                "time": "O(1) wall (parallel)",
+                "name": "Promise.all for independent work",
+                "time": "O(n) setup, elapsed time depends on concurrency limits",
                 "space": "O(n)",
                 "rank": 1,
-                "tip": "Replace `for (x of items) { await fn(x); }` with `await Promise.all(items.map(fn));`",
+                "tip": (
+                    "Keep the loop if effect order matters or failure must stop later work. "
+                    "For independent calls, limit concurrency and preserve callback arguments. "
+                    "Promise.all does not cancel started work."
+                ),
             },
             {
                 "id": "for-of-await",
                 "name": "Serial await in for-of",
-                "time": "O(n) wall (serial)",
+                "time": "sum of iteration times",
                 "space": "O(1)",
                 "rank": 10,
                 "tip": "",
@@ -695,7 +983,7 @@ CATALOG: dict[str, dict] = {
                 "time": "O(n) or O(n log k)",
                 "space": "O(1) or O(k)",
                 "rank": 1,
-                "tip": "Use min()/max() for extremes, heapq.nsmallest/nlargest for top-k",
+                "tip": _SORT_REVIEW,
             },
             {
                 "id": "full-sort",
@@ -731,23 +1019,23 @@ CATALOG: dict[str, dict] = {
         ],
     },
     "branching-recursion": {
-        "name": "Branching recursion without memoization",
+        "name": "Review repeated work in recursive calls",
         "category": "math",
         "kind": "algorithm",
         "ways": [
             {
                 "id": "memoized",
-                "name": "Memoized / iterative DP",
-                "time": "O(n)",
-                "space": "O(n)",
+                "name": "Memoization for overlapping subproblems",
+                "time": "depends on distinct states and work per state",
+                "space": "retained keys and results",
                 "rank": 1,
-                "tip": "Add @cache / @lru_cache, or convert to iterative with a table",
+                "tip": _MEMO_REVIEW,
             },
             {
                 "id": "naive-branching",
-                "name": "Naive branching recursion",
-                "time": "O(2^n)",
-                "space": "O(n)",
+                "name": "Multiple recursive call sites",
+                "time": "depends on the calls actually executed",
+                "space": "depends on recursion depth and live data",
                 "rank": 10,
                 "tip": "",
             },
@@ -777,7 +1065,7 @@ CATALOG: dict[str, dict] = {
         ],
     },
     "loop-invariant-call": {
-        "name": "Loop-invariant call inside loop",
+        "name": "Potentially repeated work in a loop",
         "category": "collections",
         "kind": "algorithm",
         "ways": [
@@ -787,7 +1075,7 @@ CATALOG: dict[str, dict] = {
                 "time": "O(1) per iter",
                 "space": "O(1)",
                 "rank": 1,
-                "tip": "Move the call before the loop and store the result in a variable",
+                "tip": _HOIST_REVIEW,
             },
             {
                 "id": "repeated-call",
@@ -1126,6 +1414,81 @@ def best_way(task_id: str) -> dict | None:
 #   python, javascript, typescript, go, java, rust, ruby, c, cpp, php
 # ---------------------------------------------------------------------------
 
+_MEMO_TIPS = {
+    "default": _MEMO_REVIEW,
+    **{
+        lang: f"{_MEMO_REVIEW} If appropriate, bound the lifetime of {tool}."
+        for lang, tool in {
+            "python": "functools.lru_cache",
+            "javascript": "a Map",
+            "typescript": "a Map",
+            "go": "a map[K]V",
+            "java": "a HashMap",
+            "rust": "a HashMap",
+            "ruby": "a Hash",
+            "c": "a lookup table",
+            "cpp": "a std::unordered_map",
+            "php": "a memo table",
+        }.items()
+    },
+}
+
+_JOIN_TIPS = {
+    "default": _JOIN_REVIEW,
+    "python": "Use a set for existence, setdefault for first match, or ordered lists per key for all z pairs.",
+    **{
+        lang: f"{_JOIN_REVIEW} Check key equality and memory before indexing with {tool}."
+        for lang, tool in {
+            "javascript": "a Map",
+            "typescript": "a Map",
+            "go": "a map",
+            "java": "a HashMap",
+            "rust": "a HashMap",
+            "ruby": "a Hash",
+            "c": "a hash table",
+            "cpp": "std::unordered_map",
+            "php": "an associative array",
+        }.items()
+    },
+}
+_SORT_TIPS = {
+    "default": _SORT_REVIEW,
+    **{
+        lang: f"{_SORT_REVIEW} Compare {tool} for the requested ranks."
+        for lang, tool in {
+            "python": "min/max or heapq",
+            "javascript": "a single pass using the same comparator",
+            "typescript": "a single pass using the same comparator",
+            "go": "a single pass or container/heap",
+            "java": "Collections.min/max or PriorityQueue",
+            "rust": "Iterator::min_by/max_by or BinaryHeap",
+            "ruby": "min_by/max_by",
+            "c": "a single pass with the original comparator",
+            "cpp": "std::min_element or std::partial_sort",
+            "php": "a single pass using the same comparator",
+        }.items()
+    },
+}
+_HOIST_TIPS = {
+    "default": _HOIST_REVIEW,
+    **{
+        lang: f"{_HOIST_REVIEW} Check zero iterations, skipped branches and {risk}."
+        for lang, risk in {
+            "python": "stream reads or mutable results",
+            "javascript": "shared objects or promises",
+            "typescript": "shared objects or promises",
+            "go": "shared slices or channel reads",
+            "java": "object identity or mutable state",
+            "rust": "borrow lifetimes and drop order",
+            "ruby": "shared mutable objects",
+            "c": "pointer aliases and resource lifetime",
+            "cpp": "reference lifetimes and destructor order",
+            "php": "references and shared objects",
+        }.items()
+    },
+}
+
+
 _LANGUAGE_TIPS: dict[tuple[str, str], dict[str, str]] = {
     # -- sorting --
     ("sorting", "builtin-sort"): {
@@ -1282,19 +1645,7 @@ _LANGUAGE_TIPS: dict[tuple[str, str], dict[str, str]] = {
         "php": "Use array grouping with foreach or array_reduce()",
     },
     # -- nested-lookup --
-    ("nested-lookup", "hash-join"): {
-        "default": "Build a hash map from one collection, iterate the other",
-        "python": "Build a dict/set from one collection, iterate the other",
-        "javascript": "Build a Map/Set from one collection, iterate the other",
-        "typescript": "Build a Map/Set from one collection, iterate the other",
-        "go": "Build a map from one collection, iterate the other",
-        "java": "Build a HashMap/HashSet from one collection, iterate the other",
-        "rust": "Build a HashMap/HashSet from one collection, iterate the other",
-        "ruby": "Build a Hash/Set from one collection, iterate the other",
-        "c": "Build a hash table from one collection, iterate the other",
-        "cpp": "Build an unordered_map/unordered_set from one collection",
-        "php": "Build an associative array from one collection",
-    },
+    ("nested-lookup", "hash-join"): _JOIN_TIPS,
     # -- string-reverse --
     ("string-reverse", "builtin-reverse"): {
         "default": "Use the language's built-in reverse",
@@ -1311,7 +1662,7 @@ _LANGUAGE_TIPS: dict[tuple[str, str], dict[str, str]] = {
     },
     # -- matrix-mult --
     ("matrix-mult", "blas-mult"): {
-        "default": "Use an optimized matrix library (100-1000x faster)",
+        "default": "Compare a matrix library on representative shapes including conversion costs.",
         "python": "Use numpy.dot() / np.matmul() / @ operator",
         "javascript": "Use a library like mathjs or gpu.js",
         "typescript": "Use a library like mathjs or gpu.js",
@@ -1380,19 +1731,7 @@ _LANGUAGE_TIPS: dict[tuple[str, str], dict[str, str]] = {
         "php": "Use SplDoublyLinkedList for O(1) front operations",
     },
     # -- sort-to-select --
-    ("sort-to-select", "direct-select"): {
-        "default": "Use min/max for extremes, heap for top-k",
-        "python": "Use min()/max() for extremes, heapq.nsmallest/nlargest for top-k",
-        "javascript": "Use Math.min/max for extremes, maintain a small sorted array for top-k",
-        "typescript": "Use Math.min/max for extremes, maintain a small sorted array for top-k",
-        "go": "Use a single pass for min/max, container/heap for top-k",
-        "java": "Use Collections.min/max or PriorityQueue for top-k",
-        "rust": "Use .iter().min/max() or BinaryHeap for top-k",
-        "ruby": "Use Enumerable#min/max or min_by/max_by",
-        "c": "Use a single-pass loop for min/max",
-        "cpp": "Use std::min_element/max_element or std::partial_sort",
-        "php": "Use min()/max() for extremes",
-    },
+    ("sort-to-select", "direct-select"): _SORT_TIPS,
     # -- loop-lookup --
     ("loop-lookup", "set-prebuilt"): {
         "default": "Build a set/dict from the lookup collection once, then use O(1) membership",
@@ -1408,19 +1747,7 @@ _LANGUAGE_TIPS: dict[tuple[str, str], dict[str, str]] = {
         "php": "Use array_flip() + isset() for O(1) membership",
     },
     # -- branching-recursion --
-    ("branching-recursion", "memoized"): {
-        "default": "Add memoization or convert to iterative DP",
-        "python": "Add @functools.lru_cache / @functools.cache, or convert to iterative DP",
-        "javascript": "Add a Map-based memo wrapper, or convert to iterative DP",
-        "typescript": "Add a Map-based memo wrapper, or convert to iterative DP",
-        "go": "Add a map[K]V memo table, or convert to iterative DP",
-        "java": "Add a HashMap memo, or convert to iterative DP",
-        "rust": "Add a HashMap memo, or convert to iterative DP",
-        "ruby": "Add a Hash-based memo, or convert to iterative DP",
-        "c": "Add a memo array/hash table, or convert to iterative DP",
-        "cpp": "Add std::unordered_map memo, or convert to iterative DP",
-        "php": "Add a static array memo, or convert to iterative DP",
-    },
+    ("branching-recursion", "memoized"): _MEMO_TIPS,
     # -- quadratic-string --
     ("quadratic-string", "join-parts"): {
         "default": "Collect parts in a list, then join at the end",
@@ -1436,19 +1763,7 @@ _LANGUAGE_TIPS: dict[tuple[str, str], dict[str, str]] = {
         "php": "Collect parts in an array, then implode()",
     },
     # -- loop-invariant-call --
-    ("loop-invariant-call", "hoisted"): {
-        "default": "Move the call before the loop and store the result in a variable",
-        "python": "Hoist the call above the for/while loop and assign to a local variable",
-        "javascript": "Move the call before the loop and store in a const",
-        "typescript": "Move the call before the loop and store in a const",
-        "go": "Move the call before the for loop and assign to a local variable",
-        "java": "Move the call before the loop and store in a final local variable",
-        "rust": "Move the call before the loop and bind with let",
-        "ruby": "Move the call before the loop and assign to a local variable",
-        "c": "Move the call before the loop and store in a local variable",
-        "cpp": "Move the call before the loop and store in a const local",
-        "php": "Move the call before the loop and assign to a variable",
-    },
+    ("loop-invariant-call", "hoisted"): _HOIST_TIPS,
     # -- sorting (anti-pattern) --
     ("sorting", "manual-sort"): {
         "default": "Replace manual sort with the language's built-in sort",
@@ -1604,19 +1919,7 @@ _LANGUAGE_TIPS: dict[tuple[str, str], dict[str, str]] = {
         "php": "Use $groups[$key][] = $value pattern",
     },
     # -- nested-lookup (anti-pattern) --
-    ("nested-lookup", "nested-iteration"): {
-        "default": "Build a hash map from one collection instead of nested iteration",
-        "python": "Build a dict/set from one collection instead of nested for loops",
-        "javascript": "Build a Map/Set from one collection instead of nested loops",
-        "typescript": "Build a Map/Set from one collection instead of nested loops",
-        "go": "Build a map from one collection instead of nested range loops",
-        "java": "Build a HashMap/HashSet from one collection instead of nested loops",
-        "rust": "Build a HashMap/HashSet from one collection instead of nested loops",
-        "ruby": "Build a Hash/Set from one collection instead of nested each loops",
-        "c": "Build a hash table from one collection instead of nested loops",
-        "cpp": "Build an unordered_map/unordered_set instead of nested loops",
-        "php": "Build an associative array from one collection instead of nested foreach",
-    },
+    ("nested-lookup", "nested-iteration"): _JOIN_TIPS,
     # -- string-reverse (anti-pattern) --
     ("string-reverse", "manual-reverse"): {
         "default": "Use the language's built-in reverse instead of a manual char loop",
@@ -1702,19 +2005,7 @@ _LANGUAGE_TIPS: dict[tuple[str, str], dict[str, str]] = {
         "php": "Use SplDoublyLinkedList instead of array_unshift() in a loop",
     },
     # -- sort-to-select (anti-pattern) --
-    ("sort-to-select", "full-sort"): {
-        "default": "Use min/max or a heap instead of sorting the entire collection",
-        "python": "Use min()/max() or heapq.nsmallest/nlargest instead of sorted()[0]",
-        "javascript": "Use Math.min/max or a partial sort instead of sort()[0]",
-        "typescript": "Use Math.min/max or a partial sort instead of sort()[0]",
-        "go": "Use a single pass or container/heap instead of sort.Slice()[0]",
-        "java": "Use Collections.min/max or PriorityQueue instead of sort + get(0)",
-        "rust": "Use .iter().min/max() or BinaryHeap instead of sort + first",
-        "ruby": "Use Enumerable#min/max instead of sort.first",
-        "c": "Use a single-pass loop instead of qsort + subscript",
-        "cpp": "Use std::min_element/max_element or std::partial_sort",
-        "php": "Use min()/max() instead of sort() + $arr[0]",
-    },
+    ("sort-to-select", "full-sort"): _SORT_TIPS,
     # -- loop-lookup (anti-pattern) --
     ("loop-lookup", "method-scan"): {
         "default": "Pre-build a set/dict for O(1) lookup instead of scanning per iteration",
@@ -1730,19 +2021,7 @@ _LANGUAGE_TIPS: dict[tuple[str, str], dict[str, str]] = {
         "php": "Use array_flip()+isset() instead of in_array() in a loop",
     },
     # -- branching-recursion (anti-pattern) --
-    ("branching-recursion", "naive-branching"): {
-        "default": "Add memoization or convert to iterative DP",
-        "python": "Add @functools.lru_cache / @functools.cache or convert to iterative DP",
-        "javascript": "Add a Map-based memo wrapper or convert to iterative DP",
-        "typescript": "Add a Map-based memo wrapper or convert to iterative DP",
-        "go": "Add a map[K]V memo table or convert to iterative DP",
-        "java": "Add a HashMap memo or convert to iterative DP",
-        "rust": "Add a HashMap memo or convert to iterative DP",
-        "ruby": "Add a Hash-based memo or convert to iterative DP",
-        "c": "Add a memo array/hash table or convert to iterative DP",
-        "cpp": "Add std::unordered_map memo or convert to iterative DP",
-        "php": "Add a static array memo or convert to iterative DP",
-    },
+    ("branching-recursion", "naive-branching"): _MEMO_TIPS,
     # -- quadratic-string (anti-pattern) --
     ("quadratic-string", "augment-concat"): {
         "default": "Collect parts in a list and join instead of str += in a loop",
@@ -1758,19 +2037,7 @@ _LANGUAGE_TIPS: dict[tuple[str, str], dict[str, str]] = {
         "php": "Collect parts in an array and implode() instead of .= in a loop",
     },
     # -- loop-invariant-call (anti-pattern) --
-    ("loop-invariant-call", "repeated-call"): {
-        "default": "Hoist the invariant call before the loop",
-        "python": "Move the invariant call above the for/while loop and cache the result",
-        "javascript": "Move the invariant call before the loop and store in a const",
-        "typescript": "Move the invariant call before the loop and store in a const",
-        "go": "Move the invariant call before the for loop and assign to a local",
-        "java": "Move the invariant call before the loop and store in a final local",
-        "rust": "Move the invariant call before the loop and bind with let",
-        "ruby": "Move the invariant call before the loop and assign to a local",
-        "c": "Move the invariant call before the loop and store in a local variable",
-        "cpp": "Move the invariant call before the loop and store in a const local",
-        "php": "Move the invariant call before the loop and assign to a variable",
-    },
+    ("loop-invariant-call", "repeated-call"): _HOIST_TIPS,
 }
 
 

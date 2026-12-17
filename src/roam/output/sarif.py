@@ -2314,6 +2314,8 @@ def algo_to_sarif(
     detector_metadata: dict[str, dict] | None = None,
 ) -> dict:
     """Convert ``roam algo`` findings to SARIF."""
+    from roam.catalog.tasks import REVIEW_TASKS
+
     detector_metadata = detector_metadata or {}
     seen_rules: dict[str, dict] = {}
     results: list[dict] = []
@@ -2329,7 +2331,9 @@ def algo_to_sarif(
 
         if rule_id not in seen_rules:
             short_desc = f"Algorithm improvement opportunity: {task_id}"
-            if f.get("suggested_way"):
+            if task_id in REVIEW_TASKS or task_id == "io-in-loop":
+                short_desc = f"Review algorithm candidate {task_id}"
+            elif f.get("suggested_way"):
                 short_desc = f"Prefer {f.get('suggested_way')} over {f.get('detected_way')}"
             # Rule descriptor: id / shortDescription / helpUri /
             # defaultLevel via _rule_entry; per-rule ``properties``
@@ -2370,6 +2374,12 @@ def algo_to_sarif(
         matched_patterns = (f.get("evidence") or {}).get("matched_patterns") or []
         if matched_patterns:
             properties["matched_patterns"] = matched_patterns
+        if f.get("review_only") or task_id in REVIEW_TASKS:
+            properties["review_only"] = True
+        for key in ("selection", "prefix_scan", "queue", "result_use", "lookup", "operation"):
+            detail = (f.get("evidence") or {}).get(key)
+            if detail:
+                properties[key] = detail
         # algo pre-resolves the level via :func:`_algo_level` (confidence-band
         # mapping); pass an identity ``level_mapper`` so the helper doesn't
         # double-translate. ``partialFingerprints`` / ``properties`` flow as
@@ -2404,7 +2414,7 @@ def algo_to_sarif(
             ]
 
         fix = f.get("fix", "")
-        if fix and fpath:
+        if fix and fpath and not f.get("review_only") and task_id not in REVIEW_TASKS:
             start_line = line if isinstance(line, int) and line > 0 else 1
             result["fixes"] = [
                 {
@@ -2752,6 +2762,11 @@ _AFFECTED_TESTS_RULES = (
         "note",
     ),
     _ParameterizedRule(
+        "affected-tests/file-input",
+        "Test may consume the changed file as input",
+        "note",
+    ),
+    _ParameterizedRule(
         "affected-tests/colocated",
         "Test file is colocated with a changed source file",
         "note",
@@ -2764,6 +2779,7 @@ _AFFECTED_TESTS_KIND_TO_RULE_LEVEL = {
     "TRANSITIVE": ("affected-tests/transitive", "warning"),
     "MODULE_IMPORT": ("affected-tests/module-import", "note"),
     "CLI_POSSIBLE": ("affected-tests/cli-possible", "note"),
+    "FILE_INPUT": ("affected-tests/file-input", "note"),
     "COLOCATED": ("affected-tests/colocated", "note"),
 }
 
@@ -2796,6 +2812,8 @@ def _affected_tests_message(entry: dict, target: Any) -> str:
         return f"Module-import test (imports {via}) for '{target}': {file_path}"
     if kind == "CLI_POSSIBLE":
         return f"Possible CLI test (may invoke '{via}') for '{target}': {file_path}"
+    if kind == "FILE_INPUT":
+        return f"Possible file input '{via}' for '{target}': {file_path}"
     return f"Colocated test (same directory) for '{target}': {file_path}"
 
 
@@ -2804,7 +2822,7 @@ def affected_tests_to_sarif(data: dict) -> dict:
 
     *data* is the JSON envelope built by
     :mod:`roam.commands.cmd_affected_tests`. Each ``tests[]`` entry is
-    projected onto one of six closed-enum rule ids, with severity
+    projected onto one of seven closed-enum rule ids, with severity
     determined by the entry's ``kind`` field:
 
     - ``affected-tests/direct`` (defaultLevel ``error``): test directly
@@ -2825,6 +2843,7 @@ def affected_tests_to_sarif(data: dict) -> dict:
       analysis cannot rule out that the test runs the changed command
       (``kind == "CLI_POSSIBLE"``; ``via`` carries the key, or
       ``"<registry>[*]"`` when any key may run).
+    - ``affected-tests/file-input`` (defaultLevel ``note``): possible path input.
     - ``affected-tests/colocated`` (defaultLevel ``note``): test file
       lives in the same directory as a changed source file (filename
       convention; no graph edge). Weakest signal — included so a
@@ -4251,10 +4270,61 @@ def _algo_level(confidence: str) -> str:
 
 
 def _algo_message(finding: dict) -> str:
+    from roam.catalog.tasks import REVIEW_TASKS
+
     msg = finding.get("reason", "Algorithmic improvement opportunity")
+    if finding.get("review_only") or finding.get("task_id") in REVIEW_TASKS:
+        return " ".join(filter(None, (msg, finding.get("tip"), finding.get("fix"))))
     if finding.get("suggested_way"):
         msg += f" Suggestion: use '{finding.get('suggested_way')}' instead of '{finding.get('detected_way')}'."
     return msg
+
+
+def algo_review_digest(finding: dict) -> str | None:
+    """Share operation identity across algo --since and both SARIF fingerprints.
+
+    None reopens an incomplete review. Other tasks keep their existing identity.
+    Include only observed operation fields, never ranking or explanatory text.
+    """
+    task = finding.get("task_id")
+    evidence = finding.get("evidence") or {}
+    keys: tuple[str, ...]
+    if task == "repeated-lookup":
+        detail = evidence.get("lookup")
+        keys = ("column", "receiver", "field", "demand", "missing", "equality")
+    elif task == "avoid-materialization":
+        detail = evidence.get("operation")
+        kind = detail.get("kind") if isinstance(detail, dict) else None
+        if kind == "first_field":
+            keys = ("column", "kind", "receiver", "basis", "limit", "separator_digest")
+        elif kind == "union_size":
+            keys = ("column", "kind", "operands", "basis", "intersection")
+        else:
+            return None
+    else:
+        return ""
+    if not isinstance(detail, dict) or not all(k in detail for k in keys):
+        return None
+    values = [task, *(detail[k] for k in keys)]
+    return _hashlib.sha256(_json.dumps(values, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def _selection_suffix(finding: dict) -> str:
+    evidence = finding.get("evidence") or {}
+    if digest := algo_review_digest(finding):
+        return f"|review-{digest}"
+    operation = evidence.get("operation")
+    if operation:
+        return f"|operation-{operation.get('column')}|{operation.get('kind')}"
+    lookup = evidence.get("lookup")
+    if lookup:
+        return f"|lookup-{lookup.get('column')}|{lookup.get('demand')}"
+    use = evidence.get("result_use")
+    if use:
+        return f"|first-{use.get('column')}|{use.get('producer')}|{use.get('name')}"
+    selection = evidence.get("selection") or {}
+    occurrence = selection.get("occurrence", 1)
+    return "" if occurrence == 1 else f"|selection-{occurrence}"
 
 
 def _finding_fingerprint(finding: dict) -> str:
@@ -4267,6 +4337,7 @@ def _finding_fingerprint(finding: dict) -> str:
             str(finding.get("location", "")),
         ]
     )
+    payload += _selection_suffix(finding)
     return _hashlib.sha1(payload.encode("utf-8")).hexdigest()
 
 
@@ -4277,6 +4348,7 @@ def _primary_location_line_hash(finding: dict) -> str:
             str(finding.get("location", "")),
         ]
     )
+    payload += _selection_suffix(finding)
     return _hashlib.sha1(payload.encode("utf-8")).hexdigest()
 
 

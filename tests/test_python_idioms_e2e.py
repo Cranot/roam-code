@@ -13,6 +13,7 @@ schema/extractor/detector chain is tested as a unit.
 
 from __future__ import annotations
 
+import json
 import sqlite3
 import subprocess
 import sys
@@ -100,7 +101,21 @@ _REGEX_NAMES = ["alpha", "beta", "gamma"]
 _NAMES_RE = re.compile("|".join(re.escape(n) for n in _REGEX_NAMES))  # BAD: py-regex-alt-join
 
 
+def consume(nodes):
+    queue = list(nodes)
+    while queue:
+        node = queue.pop(0)  # BAD: py-pop0-queue
+        queue.extend(node.children)
+
+
 # OK cases — these should NOT trigger any detector.
+
+def ok_dict_pop(rows):
+    pending = {0: "first"}
+    for row in rows:
+        if 0 in pending:
+            row.use(pending.pop(0))
+
 
 def ok_immutable_default(x=None):
     return x
@@ -126,6 +141,15 @@ def ok_logger_lazy(x):
 
 async def ok_async():
     await asyncio.sleep(1)
+
+
+async def ok_client(url):
+    async with httpx.AsyncClient() as client:
+        return await client.get(url)
+
+
+def ok_sync(url):
+    return requests.get(url)
 
 
 def ok_with_open():
@@ -232,6 +256,56 @@ def test_detector_finds_known_bad_line(fixture_project: Path, detector_name: str
     assert any(abs(line - expected_line) <= 2 for line in matching_lines), (
         f"{pattern_id} did not find line near {expected_line} (±2); got {matching_lines}"
     )
+
+
+def test_queue_review_reaches_cli(fixture_project: Path):
+    result = subprocess.run(
+        [sys.executable, "-m", "roam", "--json", "algo", "--only", "detect_pop0_in_loop"],
+        cwd=fixture_project,
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    report = json.loads(result.stdout)
+    assert not report["summary"]["partial_success"]
+    (finding,) = report["findings"]
+    assert finding["location"] == f"app.py:{_bad_line(_FIXTURE_FILES['app.py'], 'py-pop0-queue')}"
+    assert finding["review_only"] is True
+    assert finding["evidence"]["queue"] == {"receiver": "queue", "origin": "local_list", "growth_observed": True}
+    assert "popleft" in finding["tip"]
+    assert "caller-visible" in finding["fix"]
+
+
+def test_http_migration_guidance_reaches_cli(fixture_project: Path):
+    def scan(*flags):
+        return subprocess.run(
+            [sys.executable, "-m", "roam", *flags, "algo", "--only", "detect_sync_in_async"],
+            cwd=fixture_project,
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        ).stdout
+
+    report = json.loads(scan("--json"))
+    assert not report["summary"]["partial_success"]
+    (finding,) = report["findings"]
+    assert finding["location"] == f"app.py:{_bad_line(_FIXTURE_FILES['app.py'], 'py-sync-in-async')}"
+    fix = finding["fix"]
+    assert fix in scan()
+    assert "httpx.AsyncClient" in fix and "redirect" in fix and "raise_for_status" in fix
+    assert fix in finding["evidence_path"][-1]
+    assert not any("replace `blocking-call` with `blocking-call`" in line for line in finding["evidence_path"])
+
+
+def test_recommendation_requires_a_concrete_alternative():
+    from roam.catalog.detectors import _build_evidence_path
+
+    item = {"reason": "example", "detected_way": "linear", "suggested_way": "linear"}
+    assert _build_evidence_path(item, {}) == ["Observed pattern: example"]
+    item["suggested_way"] = "binary"
+    assert "replace `linear` with `binary`" in _build_evidence_path(item, {})[-1]
 
 
 def test_async_not_awaited_finds_bare_call(fixture_project: Path):

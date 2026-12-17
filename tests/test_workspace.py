@@ -391,6 +391,159 @@ class TestWsStatus:
 class TestApiScanner:
     """Test API call/route scanning."""
 
+    @pytest.mark.parametrize("ext", ["ts", "tsx", "vue"])
+    def test_generic_client_url_uses_only_literal_first_argument(self, tmp_path, ext):
+        from roam.workspace.api_scanner import _scan_file_for_api_calls
+
+        src = tmp_path / f"client.{ext}"
+        body = """// api.get<Row>('/comment')
+const msg = "api.get<Row>('/example')"
+async function load() {
+  const valid = api.get<Record<string, Row[]>>(
+    '/orders/list',
+  )
+  const other = axios.post<Row>('/reports/list', { key: '/second' })
+  api.post<Row>(dynamic, { key: '/decoy' })
+  api.get<Row>('/base' + suffix)
+  api.get<Row>(`/people/${id}`)
+  router.get<Row>('/server', handler)
+  fakeapi.get<Row>('/name')
+  cache.api.get<Row>('/member')
+  api.get('/plain?limit=5#page'); api.get('//external.example/items')
+  return api.post('/plain')
+}
+"""
+        if ext == "vue":
+            body = (
+                """<template>api.get&lt;U&gt;('/template')</template>
+<script setup lang="ts">"""
+                + body
+                + "</script>"
+            )
+        src.write_text(body, encoding="utf-8")
+        calls = _scan_file_for_api_calls(src, src.name)
+        offset = int(ext == "vue")
+        assert [(c["line"], c["http_method"], c["url_pattern"]) for c in calls] == [
+            (4 + offset, "GET", "/orders/list"),
+            (7 + offset, "POST", "/reports/list"),
+            (14 + offset, "GET", "/plain"),
+            (15 + offset, "POST", "/plain"),
+        ]
+
+    def test_laravel_route_groups_preserve_nested_prefix_scope(self, tmp_path):
+        from roam.workspace.api_scanner import _scan_file_for_routes
+
+        src = tmp_path / "api.php"
+        src.write_text(
+            """<?php
+Route::prefix('orders/')->group(function () {
+    Route::get('/list', [OrderController::class, 'index']);
+    Route::middleware('web')->prefix('/archive')->group(function () {
+        Route::get('list', [ArchiveController::class, 'index']);
+    });
+    Route::post('/list', [OrderController::class, 'store']);
+});
+Route::prefix('reports')->group(function () {
+    Route::get('/list', [ReportController::class, 'index']);
+});
+Route::prefix($module)->group(function () {
+    Route::get('/dynamic', [UnknownController::class, 'index']);
+});
+Route::get('/unprefixed', [RootController::class, 'index']);
+Route::get('/base' . $suffix, [RootController::class, 'index']);
+// Route::get('/ignored', [RootController::class, 'index']);
+""",
+            encoding="utf-8",
+        )
+        routes = _scan_file_for_routes(src, src.name)
+        assert [(r["line"], r["http_method"], r["url_pattern"]) for r in routes] == [
+            (3, "GET", "/orders/list"),
+            (5, "GET", "/orders/archive/list"),
+            (7, "POST", "/orders/list"),
+            (10, "GET", "/reports/list"),
+            (15, "GET", "/unprefixed"),
+        ]
+
+    def test_ws_resolve_generic_client_to_grouped_laravel(self, tmp_path):
+        """The serialized workspace must retain the right method and prefix."""
+        fe, be = tmp_path / "web", tmp_path / "server"
+        fe.mkdir()
+        be.mkdir()
+        (fe / "client.ts").write_text(
+            "export interface Page { items: string[] }\n"
+            "export function load() {\n  return api.get<Page>('/orders/list')\n}\n"
+            "export function save() {\n  return api.post<Page>('/reports/list')\n}\n"
+            "export function detail(id: string) { return api.get<Page>('/orders/' + id) }\n",
+            encoding="utf-8",
+        )
+        (be / "api.php").write_text(
+            """<?php
+class Controller { public function index() { return []; } }
+Route::prefix('orders')->group(function () {
+    Route::get('/list', [Controller::class, 'index']);
+});
+Route::prefix('reports')->group(function () {
+    Route::get('/list', [Controller::class, 'index']);
+});
+Route::prefix($module)->group(function () {
+    Route::get('/list', [Controller::class, 'index']);
+});
+""",
+            encoding="utf-8",
+        )
+        report = self._resolve_pair(tmp_path)
+        assert report["summary"]["frontend_calls"] == report["summary"]["backend_routes"] == 2
+        assert report["summary"]["matched_count"] == 1
+        assert report["summary"]["scan_omissions"] == {"excluded_client_urls": 1, "excluded_laravel_routes": 1}
+        assert report["summary"]["partial_success"]
+        assert [(m["url"], m["frontend_symbol"]) for m in report["matches"]] == [("/orders/list", "load")]
+        assert [(u["url"], u["reason"]) for u in report["unmatched"]] == [("/reports/list", "method_mismatch")]
+        assert report["matches"][0]["frontend_line"] == 3
+        assert report["matches"][0]["backend_line"] == 4
+
+    def test_ws_resolve_ambiguous_routes_count_call_once(self, tmp_path):
+        fe, be = tmp_path / "web", tmp_path / "server"
+        fe.mkdir()
+        be.mkdir()
+        (fe / "client.ts").write_text("export function load() { return api.get('/orders/list') }\n")
+        (be / "routes.ts").write_text(
+            "export function list() {}\n"
+            "router.get('/orders/list', list)\n"
+            "router.get('/orders/list', list)\n"
+            "router.get('/orders/:id', list)\n"
+        )
+        report = self._resolve_pair(tmp_path)
+        summary = report["summary"]
+        assert summary["matched_count"] == 1
+        assert summary["match_pct"] == 100
+        assert summary["ambiguous_calls"] == 1 and summary["partial_success"]
+        assert summary["stored_edges"] == 0
+        assert "ambiguous" in summary["verdict"]
+        assert [m["backend_line"] for m in report["matches"]] == [2, 3]
+        assert all(m["candidate_count"] == 2 for m in report["matches"])
+
+    @staticmethod
+    def _resolve_pair(tmp_path):
+        from roam.workspace.config import save_workspace_config
+
+        for repo in (tmp_path / "web", tmp_path / "server"):
+            index = _run_roam(["--json", "index", "--force"], repo)
+            assert index.returncode == 0, (index.stdout, index.stderr)
+        save_workspace_config(
+            tmp_path,
+            {
+                "workspace": "api",
+                "repos": [
+                    {"path": "web", "name": "web", "role": "frontend"},
+                    {"path": "server", "name": "server", "role": "backend"},
+                ],
+                "connections": [{"type": "rest-api", "frontend": "web", "backend": "server"}],
+            },
+        )
+        result = _run_roam(["--json", "ws", "resolve"], tmp_path)
+        assert result.returncode == 0, (result.stdout, result.stderr)
+        return json.loads(result.stdout)
+
     def test_scan_file_for_api_calls(self, tmp_path):
         from roam.workspace.api_scanner import _scan_file_for_api_calls
 

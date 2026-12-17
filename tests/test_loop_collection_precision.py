@@ -12,6 +12,75 @@ from roam.commands.changed_files import parse_source_with_grammar
 from roam.index.complexity import _extract_math_signals
 
 
+@pytest.mark.parametrize(
+    ("language", "text", "receiver", "field"),
+    [
+        ("javascript", "for (const key of ids) rows.find(row => row.code === key)", "rows", "code"),
+        ("typescript", "ids.map((key: Key) => rows.find((row: Row) => key.id === row.id))", "rows", "id"),
+        ("tsx", "items.forEach(item => render(rows.find(r => r.code === item.code)))", "rows", "code"),
+        (
+            "vue",
+            '<script setup lang="ts">\nids.map(id => all.value.find(a => a.id === id))\n</script>',
+            "all.value",
+            "id",
+        ),
+        ("svelte", "<script>/* α */ ids.map(id => props.rows.find(r => r.code === id))</script>", "props.rows", "code"),
+    ],
+)
+def test_first_match_outer_key_and_original_byte_location(language, text, receiver, field):
+    from roam.catalog.js_idioms import first_match_lookups
+
+    before = text[: text.index(receiver + ".find")]
+    line = before.count("\n") + 1
+    column = len(before.rsplit("\n", 1)[-1].encode("utf-8")) + 1
+    assert list(first_match_lookups(text, language)) == [(line, column, receiver, field, "undefined")]
+
+
+@pytest.mark.parametrize(
+    "expression",
+    [
+        "rows.find(r => r.id === id)",
+        "ids.map(id => rows.find(r => r.id == id))",
+        "ids.map(id => rows.find(r => r.id === active))",
+        "ids.map(id => rows.find(id => id.key === id))",
+        "ids.map(id => id.rows.find(r => r.id === id.key))",
+        "ids.map(id => pool(id).find(r => r.id === id))",
+        "ids.map(id => rows.find(r => r.id === id && r.ready))",
+        "ids.map(id => rows.find(r => r.code === parse(id)))",
+        "ids.map(id => { const rows = load(id); return rows.find(r => r.id === id) })",
+        "ids.map(id => { rows.push(id); return rows.find(r => r.id === id) })",
+        "ids.map(id => { rows.value = load(id); return rows.value.find(r => r.id === id) })",
+        "for (const id of ids) { rows.find(r => r.id === id); rows[0].id = id }",
+        "for (const id of ids) { const later = () => rows.find(r => r.id === id) }",
+        "for (const id in ids) rows.find(r => r.id === id)",
+        "for (const id of rows.find(r => r.id === id)) emit(id)",
+        "const code = 'ids.map(id => rows.find(row => row.id === id))'",
+    ],
+)
+def test_first_match_requires_stable_collection_and_strict_outer_key(expression):
+    from roam.catalog.js_idioms import first_match_lookups
+
+    assert not list(first_match_lookups(expression, "typescript"))
+
+
+def test_first_match_checks_only_component_scripts():
+    from roam.catalog.js_idioms import first_match_lookups
+
+    sample = "ids.map(id => rows.find(row => row.id === id))"
+    text = f"<template>{{{{ {sample} }}}}</template>\n<!-- <script>{sample}</script> -->\n<script>{sample}</script>"
+    assert list(first_match_lookups(text, "vue")) == [(3, 23, "rows", "id", "undefined")]
+    inline = text.replace("\n", "")
+    assert list(first_match_lookups(inline, "vue")) == [(1, inline.rindex("rows") + 1, "rows", "id", "undefined")]
+
+
+def test_first_match_incomplete_parse_is_not_a_clean_negative():
+    from roam.catalog.js_idioms import first_match_lookups
+
+    with pytest.raises(ValueError, match="syntax"):
+        list(first_match_lookups("ids.map(id => rows.find(r => r.id === id)", "typescript"))
+    assert not list(first_match_lookups("/* findings */ const x = (", "typescript"))
+
+
 def _signals(body, language="javascript"):
     source = f"function sample(items, allowed, positions) {{ for (const item of items) {{ {body} }} }}".encode()
     tree, parsed, _ = parse_source_with_grammar(source, language)
@@ -25,6 +94,34 @@ def _signals(body, language="javascript"):
 )
 def test_stable_boolean_membership_is_still_detected(language, expression):
     assert _signals(f"if ({expression}) emit(item);", language)["loop_lookup_calls"]
+
+
+@pytest.mark.parametrize("ext", ["ts", "mts", "cts"])
+def test_js_membership_requires_an_identifiable_collection(project_factory, cli_runner, ext):
+    from tests.conftest import invoke_cli, parse_json_output
+
+    project = project_factory(
+        {
+            f"lookups.{ext}": """export function children(nodes: Node[], root: Node) {
+    for (const n of nodes) if (root.contains(n)) emit(n);
+}
+export function scan(chars: string[]) {
+    for (const c of chars) if ('+=()'.includes(c)) emit(c);
+}
+export function split(input: string, separators: string[]) {
+    const text = input.trim();
+    for (const sep of separators) if (text.includes(sep)) emit(text.split(sep));
+}
+export function membership(rows: string[], allowed: string[]) {
+    for (const r of rows) if (allowed.includes(r)) emit(r);
+}
+"""
+        }
+    )
+    result = invoke_cli(cli_runner, ["algo", "--task", "loop-lookup"], cwd=project, json_mode=True)
+    data = parse_json_output(result, "algo")
+    assert not data["summary"]["partial_success"]
+    assert [f["symbol_name"] for f in data["findings"]] == ["membership"]
 
 
 @pytest.mark.parametrize(
@@ -126,7 +223,7 @@ def test_modern_positive_signal_still_yields_finding():
     with _detector_db(detailed=json.dumps(["allowed.indexOf"])) as conn:
         findings = detect_loop_lookup(conn)
         assert len(findings) == 1
-        assert findings[0]["detector_version"] == "1.0.1"
+        assert findings[0]["detector_version"] == "1.1.1"
 
 
 @pytest.mark.parametrize(
@@ -165,7 +262,7 @@ def test_unknown_callee_requires_purity_review(project_factory, monkeypatch):
         findings = detect_loop_invariant_call(conn)
         assert len(findings) == 1
         assert "purity" in findings[0]["reason"]
-        assert findings[0]["detector_version"] == "2.0.1"
+        assert findings[0]["detector_version"] == "3.0.0"
 
 
 def test_builtin_detector_metadata_uses_the_canonical_finding_versions():

@@ -1,7 +1,7 @@
 """JavaScript/TypeScript-specific anti-pattern detectors.
 
 The sibling of ``src/roam/catalog/python_idioms.py`` for the JS/TS family
-(javascript / jsx / typescript / tsx). The universal catalog in
+(javascript / jsx / typescript / tsx / vue / svelte). The universal catalog in
 ``detectors.py`` covers language-agnostic algorithm patterns; this module
 adds JS-canonical performance footguns that would muddy the registry there.
 
@@ -17,8 +17,8 @@ Initial detectors (loop-body performance idioms + one global):
    pass (quadratic). ``acc.push(...items)`` mutates in place.
 3. **``arr.push(...)`` then ``arr.sort(...)`` in the same loop body** —
    re-sorts the accumulator every pass (O(n^2 log n)).
-4. **``JSON.parse(JSON.stringify(x))`` deep clone** — anywhere, not just
-   loops. ``structuredClone(x)`` is the modern equivalent.
+4. **``JSON.parse(JSON.stringify(x))``** can be an intentional JSON
+   snapshot. Check the caller's data contract before changing it.
 5. **``delete obj.key`` / ``delete obj[key]`` in a loop** — V8/JSC
    hidden-class deoptimization in hot paths.
 
@@ -53,13 +53,17 @@ from roam.catalog.python_idioms import (
     _file_text,
     _idiom_finding,
     _line_to_symbol,
+    _separator_digest,
     _set_idiom_scope_value,
 )
+from roam.languages import JS_FAMILY_LANGUAGES
 
 __all__ = [
     "JS_IDIOM_DETECTORS",
     "JS_IDIOM_TRIGGERS",
     "applicable_js_idiom_detectors",
+    "first_field_sites",
+    "first_match_lookups",
     "set_js_idiom_scope",
     "detect_js_shift_in_loop",
     "detect_js_concat_reassign_in_loop",
@@ -72,18 +76,6 @@ __all__ = [
 # File selection + call-scoped filter (mirrors python_idioms)
 # ---------------------------------------------------------------------------
 
-# Language strings as stored in the ``files.language`` column / produced by
-# ``roam.languages.registry`` for the JS family. ``vue``/``svelte`` SFCs are
-# INCLUDED — excluding them blinds the sweep on SFC-heavy codebases (most
-# Vue apps keep nearly all logic in SFCs). Their template halves cannot trip these
-# patterns — every detector needs a JS-specific call shape (``.shift()``,
-# ``.concat(``, ``JSON.parse(JSON.stringify(``, ``delete x[``) that template
-# directive syntax does not produce, so scanning the whole SFC is safe.
-# 6 entries — 4 core JS-family labels + 2 SFC labels (vue/svelte). The SFC
-# inclusion is load-bearing: a Vue3 production app indexed 370 vue vs 6 js
-# files, so excluding SFCs blinded the sweep to ~98% of its JS surface.
-_JS_LANGUAGES = ("javascript", "jsx", "typescript", "tsx", "vue", "svelte")
-
 # Call-scoped file filter — the JS pack keeps its OWN module global (it cannot
 # share python_idioms' since that pack's scope is applied independently), but
 # the mechanism is identical: ``run_detectors`` applies/resets both setters.
@@ -95,15 +87,287 @@ set_js_idiom_scope = partial(_set_idiom_scope_value, globals())
 def _js_files(conn: sqlite3.Connection) -> list[tuple[int, str]]:
     """Return ``(file_id, path)`` for every JS/TS-family file in the index
     (or only the files in the active ``_SCOPE_FILE_IDS`` when a scope is set)."""
-    placeholders = ",".join("?" for _ in _JS_LANGUAGES)
+    placeholders = ",".join("?" for _ in JS_FAMILY_LANGUAGES)
     rows = conn.execute(
         f"SELECT id, path FROM files WHERE language IN ({placeholders})",
-        _JS_LANGUAGES,
+        JS_FAMILY_LANGUAGES,
     ).fetchall()
     out = [(int(r[0]), r[1]) for r in rows]
     if _SCOPE_FILE_IDS is not None:
         out = [(fid, p) for fid, p in out if fid in _SCOPE_FILE_IDS]
     return out
+
+
+def _lookup_path(node) -> tuple[str, ...]:
+    """Only plain identifiers and fixed property reads, never calls or dynamic subscripts."""
+    parts = []
+    while node is not None and node.type == "member_expression":
+        prop = node.child_by_field_name("property")
+        if prop is None or prop.type != "property_identifier" or node.child_by_field_name("optional_chain"):
+            return ()
+        parts.append(prop.text.decode())
+        node = node.child_by_field_name("object")
+    if node is None or node.type != "identifier":
+        return ()
+    return (node.text.decode(), *reversed(parts))
+
+
+def _arrow_binding(arrow) -> str | None:
+    if arrow.type != "arrow_function" or arrow.has_error or arrow.children[0].type == "async":
+        return None
+    param = arrow.child_by_field_name("parameter")
+    if param is None:
+        params = arrow.child_by_field_name("parameters")
+        if params is None or len(params.named_children) != 1:
+            return None
+        param = params.named_children[0]
+        if param.type == "required_parameter" and param.child_by_field_name("value") is None:
+            param = param.child_by_field_name("pattern")
+    return param.text.decode() if param is not None and param.type == "identifier" else None
+
+
+def _iteration_binding(call):
+    """Return the immediate repeating owner and its bound value, stopping at callback boundaries."""
+    from roam.index.complexity import _FUNCTION_NODES, _LOOP_NODES
+
+    node = call
+    while node.parent is not None:
+        owner = node.parent
+        if owner.type in _LOOP_NODES:
+            if owner.type == "for_in_statement" and node == owner.child_by_field_name("body"):
+                op = owner.child_by_field_name("operator")
+                binding = owner.child_by_field_name("left")
+                if op is not None and op.type == "of" and binding is not None and binding.type == "identifier":
+                    return owner, binding.text.decode()
+            break
+        if owner.type in _FUNCTION_NODES:
+            args = owner.parent
+            if args is None or args.type != "arguments" or args.named_children != [owner]:
+                break
+            method = args.parent.child_by_field_name("function")
+            prop = method.child_by_field_name("property") if method is not None else None
+            if prop is not None and prop.text in {b"map", b"flatMap", b"forEach", b"filter"}:
+                return owner, _arrow_binding(owner)
+            break
+        node = owner
+    return None, None
+
+
+def _match_field(call, key: str) -> str | None:
+    args = call.child_by_field_name("arguments")
+    if args is None or len(args.named_children) != 1:
+        return None
+    predicate = args.named_children[0]
+    row = _arrow_binding(predicate)
+    if not row or row == key:
+        return None
+    body = predicate.child_by_field_name("body")
+    op = body.child_by_field_name("operator") if body is not None else None
+    if body is None or body.type != "binary_expression" or op is None or op.type != "===":
+        return None
+    left = _lookup_path(body.child_by_field_name("left"))
+    right = _lookup_path(body.child_by_field_name("right"))
+    for field, needle in ((left, right), (right, left)):
+        if len(field) == 2 and field[0] == row and needle and needle[0] == key:
+            return field[1]
+    return None
+
+
+def _scripts_with_method(text, language, method, label):
+    from roam.languages.js_imports import script_regions_with_offsets
+    from roam.parser_pack import get_parser
+
+    if language not in JS_FAMILY_LANGUAGES or method not in text:
+        return
+    source = text.encode("utf-8")
+    pattern = re.compile(rb"\b" + method.encode() + rb"\b")
+    for script, grammar, row_offset, start, _ in script_regions_with_offsets(source, language):
+        if grammar == "external":
+            continue
+        if grammar == "unsupported":
+            raise ValueError("Unsupported component script language")
+        if not pattern.search(script):
+            continue
+        root = get_parser(grammar).parse(script).root_node
+        if root.has_error:
+            raise ValueError(f"Incomplete {label} script syntax")
+        first_column = start - source.rfind(b"\n", 0, start) - 1
+        yield script, root, row_offset, first_column, pattern.finditer(script)
+
+
+def first_match_lookups(text: str, language: str):
+    """Yield strict first-match sites per outer key, retaining raw source line and byte column.
+
+    These are source hints. A stable spelling cannot prove an Array receiver,
+    rule out aliases or establish that a callback runs more than once.
+    """
+    from roam.index.complexity import _loop_written_names
+
+    for script, root, row_offset, first_column, tokens in _scripts_with_method(text, language, "find", "first-match"):
+        written = {}
+        for token in tokens:
+            prop = root.descendant_for_byte_range(token.start(), token.end())
+            if prop is None or prop.type != "property_identifier" or prop.text != b"find":
+                continue
+            member = prop.parent
+            call = member.parent
+            if call is None or call.type != "call_expression" or member != call.child_by_field_name("function"):
+                continue
+            receiver = _lookup_path(member)
+            if len(receiver) < 2:
+                continue
+            owner, key = _iteration_binding(call)
+            if owner is None or not key or receiver[0] == key:
+                continue
+            field = _match_field(call, key)
+            if not field:
+                continue
+            if owner not in written:
+                written[owner] = _loop_written_names(owner, script)
+            if receiver[0] in written[owner] or key in written[owner]:
+                continue
+            row, col = call.start_point
+            if row == 0:
+                col += first_column
+            yield row + row_offset + 1, col + 1, ".".join(receiver[:-1]), field, "undefined"
+
+
+def _stable_bindings(script):
+    """Cache per-binding write checks, including destructuring."""
+    from roam.languages.javascript_lang import JavaScriptExtractor
+
+    extractor = JavaScriptExtractor()
+    extractor._binding_cache = {}
+    checked = {}
+
+    def binding(node):
+        name = node.text.decode()
+        bound = extractor._lexical_binding(node, name, script)
+        if bound is None:
+            return None
+        decl = bound.declaration
+        key = (decl, name)
+        if key not in checked:
+            owner = decl if decl.type == "for_in_statement" else decl.parent
+            while owner is not None and owner.type not in extractor._BINDING_SCOPES:
+                owner = owner.parent
+            checked[key] = owner is not None and not extractor._writes_to_parameter(owner, decl, name, script)
+        return decl if checked[key] else None
+
+    return binding
+
+
+def _string_basis(receiver, binding, script):
+    """Require a literal or explicit TS evidence in the nearest lexical binding."""
+    node = receiver.parent
+    while node is not None:
+        if node.type == "with_statement":
+            return None
+        node = node.parent
+    decl = binding(receiver)
+    if decl is None:
+        return None
+    if _const_decl(decl) and decl.end_byte <= receiver.start_byte:
+        value = decl.child_by_field_name("value")
+        if decl.child_by_field_name("name").type == "identifier" and value is not None and value.type == "string":
+            return "const_string_literal"
+    if decl.type == "required_parameter" and decl.child_by_field_name("value") is None:
+        annotation = decl.child_by_field_name("type")
+        if (
+            decl.child_by_field_name("pattern").type == "identifier"
+            and annotation is not None
+            and re.fullmatch(rb":\s*string", annotation.text)
+        ):
+            return "string_parameter"
+    if (
+        decl.type != "for_in_statement"
+        or decl.child_by_field_name("kind") is None
+        or decl.child_by_field_name("kind").type != "const"
+    ):
+        return None
+    # One hop only: const rows = localFn(); for (const token of rows) ...
+    # Skip intervening uses, including aliases and mutation of the returned array.
+    rows = decl.child_by_field_name("right")
+    if rows.type != "identifier" or decl.child_by_field_name("operator").type != "of":
+        return None
+    if decl.child_by_field_name("left").type != "identifier" or rows.text == receiver.text:
+        return None
+    init = binding(rows)
+    if not _const_decl(init) or init.end_byte > decl.start_byte:
+        return None
+    if init.child_by_field_name("name").type != "identifier":
+        return None
+    uses = re.compile(rb"(?<![\w$])" + re.escape(rows.text) + rb"(?![\w$])")
+    if uses.search(script, init.end_byte, decl.start_byte) or uses.search(decl.child_by_field_name("body").text):
+        return None
+    call = init.child_by_field_name("value")
+    fn = call.child_by_field_name("function") if call is not None and call.type == "call_expression" else None
+    if fn is None or fn.type != "identifier" or len(call.children) != 2 or call.children[-1].type != "arguments":
+        return None
+    factory = binding(fn)
+    if factory is None or factory.type != "function_declaration":
+        return None
+    annotation = factory.child_by_field_name("return_type")
+    if (
+        factory.children[0].type == "function"
+        and annotation is not None
+        and re.fullmatch(rb":\s*string\s*\[\s*\]", annotation.text)
+    ):
+        return "string_array_return"
+    return None
+
+
+def first_field_sites(text: str, language: str):
+    """Yield direct string.split(literal)[0] candidates with 1-based line and byte column.
+
+    The final field identifies the literal's exact spelling, including quotes and escapes.
+    Type annotations are review evidence. Runtime values and prototype changes remain unchecked.
+    """
+    for script, root, offset, first_column, tokens in _scripts_with_method(text, language, "split", "first-field"):
+        binding = _stable_bindings(script)
+        for token in tokens:
+            prop = root.descendant_for_byte_range(token.start(), token.end())
+            if prop is None or prop.type != "property_identifier" or prop.text != b"split":
+                continue
+            member = prop.parent
+            call = member.parent
+            if len(_lookup_path(member)) != 2 or call is None or call.type != "call_expression":
+                continue
+            if call.child_by_field_name("function") != member or len(call.children) != 2:
+                continue
+            access = call.parent
+            if access.type != "subscript_expression" or access.child_by_field_name("optional_chain"):
+                continue
+            index = access.child_by_field_name("index")
+            if index is None or index.type != "number" or index.text != b"0":
+                continue
+            target = access
+            while target.parent.type == "parenthesized_expression":
+                target = target.parent
+            parent = target.parent
+            if (
+                parent.type in ("update_expression", "array_pattern", "pair_pattern")
+                or (parent.type == "unary_expression" and parent.children[0].type == "delete")
+                or (
+                    parent.type in ("assignment_expression", "augmented_assignment_expression", "for_in_statement")
+                    and parent.child_by_field_name("left") == target
+                )
+            ):
+                continue
+            sep = _sole_arg(call)
+            if sep is None or sep.type != "string" or len(sep.text) <= 2 or len(sep.text.decode().splitlines()) != 1:
+                continue
+            receiver = member.child_by_field_name("object")
+            basis = _string_basis(receiver, binding, script)
+            if basis:
+                row, col = call.start_point
+                yield (
+                    row + offset + 1,
+                    col + (first_column if row == 0 else 0) + 1,
+                    receiver.text.decode(),
+                    basis,
+                    _separator_digest(sep.text),
+                )
 
 
 # ---------------------------------------------------------------------------
@@ -182,8 +446,8 @@ _DELETE_IN_LOOP_RE = re.compile(
 # ---------------------------------------------------------------------------
 
 
-def _read_js_source(conn: sqlite3.Connection, file_id: int, path: str) -> str | None:
-    """Read + string/comment-strip one indexed JS/TS file, or ``None`` when
+def _read_js_source(conn: sqlite3.Connection, file_id: int, path: str, task_id: str) -> tuple[str, str | None] | None:
+    """Read one indexed JS/TS file and its script grammar, or ``None`` when
     there is nothing to scan (empty file, or read failure).
 
     LOUD on read failure (loud-fallback ratchet, mirrors
@@ -203,9 +467,30 @@ def _read_js_source(conn: sqlite3.Connection, file_id: int, path: str) -> str | 
             stacklevel=2,
         )
         return None
-    if not text:
+    # Stripping only replaces text with whitespace. It cannot introduce
+    # any of the required contiguous literals in JS_IDIOM_TRIGGERS.
+    if not text or not _has_js_trigger(task_id, text):
         return None
-    return _strip_js_strings_and_comments(text) or None
+    if path.lower().endswith((".vue", ".svelte")):
+        from roam.languages.js_imports import component_script_source
+
+        # A first-line component symbol can own a match in an HTML comment
+        # or template. Restrict the regex to the same code as the index.
+        try:
+            body, grammar = component_script_source(text.encode("utf-8"))
+        except ValueError as exc:
+            warnings.warn(f"js idiom sweep: skipping {path!r}: {exc}", RuntimeWarning, stacklevel=2)
+            return None
+        if text.lower().count("<script") != 1:
+            grammar = None  # Do not infer shared bindings across component blocks.
+        text = body.decode("utf-8")
+        if not _has_js_trigger(task_id, text):
+            return None
+    else:
+        from roam.languages import get_language_for_file
+
+        grammar = get_language_for_file(path)
+    return text, grammar
 
 
 def _detect_js_loop_idiom(
@@ -229,11 +514,11 @@ def _detect_js_loop_idiom(
     conventionally formatted JS."""
     findings: list[dict] = []
     for file_id, path in _js_files(conn):
-        text = _read_js_source(conn, file_id, path)
-        if not text:
+        script = _read_js_source(conn, file_id, path, task_id)
+        if not script:
             continue
-        sym_index = _line_to_symbol(conn, file_id)
-        for line_no, sym, name in _guarded_window_hits(text, regex, sym_index):
+        text = _strip_js_strings_and_comments(script[0])
+        for line_no, sym, name in _guarded_window_hits(text, regex, conn, file_id):
             findings.append(
                 _idiom_finding(
                     task_id=task_id,
@@ -250,9 +535,10 @@ def _detect_js_loop_idiom(
     return findings
 
 
-def _guarded_window_hits(text: str, regex: re.Pattern[str], sym_index):
+def _guarded_window_hits(text: str, regex: re.Pattern[str], conn: sqlite3.Connection, file_id: int):
     """Yield ``(line_no, enclosing_symbol, name)`` for each regex hit that
     passes the indent guard and resolves to an enclosing symbol."""
+    sym_index = None
     for match in regex.finditer(text):
         header_indent = len(match.group("ind") or "")
         line_start = text.rfind("\n", 0, match.end() - 1) + 1
@@ -260,6 +546,8 @@ def _guarded_window_hits(text: str, regex: re.Pattern[str], sym_index):
         trigger_indent = len(trigger_line) - len(trigger_line.lstrip(" \t"))
         if trigger_indent <= header_indent:
             continue
+        if sym_index is None:
+            sym_index = _line_to_symbol(conn, file_id)
         line_no = text.count("\n", 0, match.end()) + 1
         sym = _enclosing_symbol(line_no, sym_index)
         if sym is None:
@@ -320,37 +608,223 @@ def detect_js_push_then_sort_in_loop(conn: sqlite3.Connection) -> list[dict]:
     )
 
 
+def _const_decl(node):
+    return node is not None and node.type == "variable_declarator" and node.parent.children[0].type == "const"
+
+
+def _sole_arg(call, path=None):
+    if call is None or call.type != "call_expression":
+        return None
+    if path and _lookup_path(call.child_by_field_name("function")) != path:
+        return None
+    args = call.child_by_field_name("arguments")
+    return args.named_children[0] if args is not None and len(args.named_children) == 1 else None
+
+
+def _factory_field(decl, field, binding):
+    """Follow const holder = create(); const {field} = holder to one shorthand return."""
+    pattern = decl.child_by_field_name("name")
+    value = decl.child_by_field_name("value")
+    if len(decl.parent.named_children) != 1 or any(
+        n.type != "shorthand_property_identifier_pattern" for n in pattern.named_children
+    ):
+        return None
+    if value is None or value.type != "identifier":
+        return None
+    holder = binding(value, value.text)
+    if not _const_decl(holder) or holder.parent.next_named_sibling != decl.parent:
+        return None
+    if holder.child_by_field_name("name").type != "identifier" or len(holder.parent.named_children) != 1:
+        return None
+    call = holder.child_by_field_name("value")
+    if call is None or call.type != "call_expression":
+        return None
+    name = call.child_by_field_name("function")
+    if name is None or name.type != "identifier":
+        return None
+    factory = binding(name, name.text)
+    if factory is None or factory.type != "function_declaration" or factory.children[0].type == "async":
+        return None
+    body = factory.child_by_field_name("body")
+    if not body.named_children:
+        return None
+    result = body.named_children[-1]
+    if result.type != "return_statement" or len(result.named_children) != 1:
+        return None
+    # Alternative returns inside the factory matter. Returns inside callbacks do not.
+    stack = body.named_children[:-1]
+    while stack:
+        node = stack.pop()
+        if node.type == "return_statement":
+            return None
+        if node.type not in {"function_declaration", "function_expression", "arrow_function", "method_definition"}:
+            stack.extend(node.named_children)
+    obj = result.named_children[0]
+    if obj.type != "object":
+        return None
+    for item in obj.named_children:
+        if item.type == "shorthand_property_identifier":
+            continue
+        key = item.child_by_field_name("key")
+        if key is None or key.type != "property_identifier" or key.text == field:
+            return None
+    if any(item.type == "shorthand_property_identifier" and item.text == field for item in obj.named_children):
+        return binding(obj, field), factory
+    return None
+
+
+def _vue_copy_inputs(text, grammar):
+    """Return one observed caller per direct, single-parameter JSON copy wrapper.
+
+    No inferred runtime types. Track only a named Vue import, immutable
+    declarations and at most one explicit same-file factory result.
+    """
+    from roam.languages.javascript_lang import JavaScriptExtractor
+    from roam.languages.js_module_use import _has_type_modifier, _import_bindings, _named
+    from roam.parser_pack import DownloadError, LanguageNotFoundError, get_parser
+
+    if grammar not in {"javascript", "typescript", "tsx"} or "vue" not in text:
+        return {}
+    source = text.encode("utf-8")
+    try:
+        root = get_parser(grammar).parse(source).root_node
+    except (DownloadError, LanguageNotFoundError, LookupError, RuntimeError, ValueError) as exc:
+        warnings.warn(f"Vue copy input inspection unavailable: {exc}", RuntimeWarning, stacklevel=2)
+        return {}
+    if root.has_error:
+        return {}
+    extractor = JavaScriptExtractor()
+    extractor._binding_cache = {}
+    imports = extractor._module_import_bindings(root, source)
+    if "JSON" in imports:
+        return {}
+    names = {}
+    for stmt in root.named_children:
+        if stmt.type != "import_statement" or _has_type_modifier(stmt):
+            continue
+        clause = _named(stmt, "import_clause")
+        for local in _import_bindings(clause) if clause is not None else ():
+            module, exported = imports.get(local.decode(), (None, None))
+            if module == "vue" and exported in {"ref", "reactive"}:
+                names[local] = exported
+    if not names:
+        return {}
+
+    def binding(node, name):
+        found = extractor._lexical_binding(node, name.decode(), source)
+        return found.declaration if found else None
+
+    hits = {}
+    stack = [root]
+    while stack:
+        call = stack.pop()
+        stack.extend(reversed(call.named_children))
+        if call.type != "call_expression":
+            continue
+        arg = _lookup_path(_sole_arg(call))
+        if not arg or (len(arg) != 1 and arg[1:] != ("value",)):
+            continue
+        fn = call.child_by_field_name("function")
+        if fn is None or fn.type != "identifier":
+            continue
+        wrapper = binding(fn, fn.text)
+        if not _const_decl(wrapper) or wrapper.child_by_field_name("name").type != "identifier":
+            continue
+        arrow = wrapper.child_by_field_name("value")
+        param = _arrow_binding(arrow) if arrow is not None else None
+        if not param:
+            continue
+        body = arrow.child_by_field_name("body")
+        if body.type == "as_expression":
+            body = body.named_children[0]
+        copied = _sole_arg(_sole_arg(body, ("JSON", "parse")), ("JSON", "stringify"))
+        if _lookup_path(copied) != (param,) or binding(body, b"JSON") or body.start_byte in hits:
+            continue
+        field = arg[0].encode()
+        decl = binding(call, field)
+        if not _const_decl(decl):
+            continue
+        factory = None
+        if decl.child_by_field_name("name").type == "object_pattern":
+            resolved = _factory_field(decl, field, binding)
+            if resolved is None:
+                continue
+            decl, producer = resolved
+            factory = producer.child_by_field_name("name").text.decode()
+            if extractor._writes_to_parameter(root, producer, factory, source):
+                continue
+        if not _const_decl(decl) or decl.child_by_field_name("name").type != "identifier":
+            continue
+        init = decl.child_by_field_name("value")
+        if init is not None and init.type == "as_expression":
+            init = init.named_children[0]
+        if init is None or init.type != "call_expression":
+            continue
+        callee = init.child_by_field_name("function")
+        if callee is None or callee.type != "identifier" or callee.text not in names or binding(callee, callee.text):
+            continue
+        api = names[callee.text]
+        if (api == "ref") != (len(arg) == 2):
+            continue
+        hits[body.start_byte] = {
+            "wrapper": fn.text.decode(),
+            "call_line": call.start_point[0] + 1,
+            "argument": ".".join(arg),
+            "api": api,
+            "origin_line": callee.start_point[0] + 1,
+            **({"factory": factory} if factory else {}),
+        }
+    return hits
+
+
 def detect_js_json_deepclone(conn: sqlite3.Connection) -> list[dict]:
-    """``JSON.parse(JSON.stringify(x))`` deep clone — matches ANYWHERE, not
-    just loops. Serializes + reparses the whole object graph; silently drops
-    functions, ``undefined``, and mangles ``Date``/``Map``/``Set``."""
+    """Review JSON round trips. Syntax cannot distinguish serialization from a copy."""
+    from roam.catalog.versions import detector_version
+
     findings: list[dict] = []
     for file_id, path in _js_files(conn):
-        text = _read_js_source(conn, file_id, path)
-        if not text:
+        script = _read_js_source(conn, file_id, path, "js-json-deepclone")
+        if not script:
             continue
-        sym_index = _line_to_symbol(conn, file_id)
+        raw, grammar = script
+        text = _strip_js_strings_and_comments(raw)
+        sym_index = None
         for match in _JSON_DEEPCLONE_RE.finditer(text):
+            if sym_index is None:
+                sym_index = _line_to_symbol(conn, file_id)
+                # Only a direct expression-bodied arrow can supply a wrapper.
+                # Avoid parsing large components for ordinary inline copies.
+                inputs = _vue_copy_inputs(raw, grammar) if re.search(r"=>\s*JSON\.parse\(", text) else {}
             line_no = text.count("\n", 0, match.start()) + 1
             sym = _enclosing_symbol(line_no, sym_index)
             if sym is None:
                 continue
-            findings.append(
-                _idiom_finding(
-                    task_id="js-json-deepclone",
-                    detected_way="json-roundtrip-clone",
-                    symbol_id=sym[0],
-                    symbol_name=sym[1],
-                    file_path=path,
-                    line_no=line_no,
-                    reason=(
-                        "``JSON.parse(JSON.stringify(x))`` clone serializes the whole graph; "
-                        "drops functions/undefined and mangles Dates — and in a loop the cost is quadratic-ish"
-                    ),
-                    confidence="medium",
-                    fix="structuredClone(x)  // the modern equivalent; handles Dates/Maps/Sets, no stringify cost",
-                )
+            finding = _idiom_finding(
+                task_id="js-json-deepclone",
+                detected_way="json-roundtrip-clone",
+                symbol_id=sym[0],
+                symbol_name=sym[1],
+                file_path=path,
+                line_no=line_no,
+                reason="JSON.parse(JSON.stringify(x)) serializes and reparses data. The JSON shape may be intentional.",
+                confidence="medium",
+                fix="Compare Dates, missing keys and shared references. Measure the total bytes copied.",
             )
+            finding.update(
+                review_only=True,
+                detector_version=detector_version("js-json-deepclone"),
+                tip=(
+                    "Keep JSON semantics when required. Test structuredClone on real inputs first. "
+                    "Proxies, including nested Vue reactive values, can raise DataCloneError."
+                ),
+            )
+            if inputs and (site := inputs.get(len(raw[: match.start()].encode("utf-8")))):
+                finding["evidence"] = {"vue_copy_input": site}
+                finding["tip"] += (
+                    f" Inspect {site['wrapper']}({site['argument']}) at line {site['call_line']}."
+                    f" Check the value from Vue {site['api']} at line {site['origin_line']} for a proxy."
+                )
+            findings.append(finding)
     return findings
 
 
@@ -396,12 +870,16 @@ JS_IDIOM_TRIGGERS: dict[str, tuple[str, ...]] = {
 }
 
 
+def _has_js_trigger(task_id: str, text: str) -> bool:
+    triggers = JS_IDIOM_TRIGGERS.get(task_id)
+    return not triggers or any(token in text for token in triggers)
+
+
 def applicable_js_idiom_detectors(scanned_text: str):
     """Yield ``(task_id, way, fn)`` for the JS detectors that COULD fire on
     ``scanned_text`` — i.e. those whose trigger token is present, plus every
     detector that declares no trigger. Lets a caller skip detectors that
     can't possibly apply to the change."""
     for task_id, way, fn in JS_IDIOM_DETECTORS:
-        trig = JS_IDIOM_TRIGGERS.get(task_id)
-        if trig is None or any(t in scanned_text for t in trig):
+        if _has_js_trigger(task_id, scanned_text):
             yield task_id, way, fn

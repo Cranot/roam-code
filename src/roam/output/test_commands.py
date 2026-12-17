@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import json
 import os
+import posixpath
 import re
 import shlex
 import tomllib
@@ -503,6 +504,73 @@ def pytest_file_eligible(root: Path, path: str) -> bool:
         return True  # Preserve existing runner evidence when a file or config cannot be read.
 
 
+def _node_tree(source):
+    try:
+        tree = get_parser("javascript").parse(source.encode("utf-8"))
+    except (DownloadError, LanguageNotFoundError, LookupError) as exc:
+        raise ValueError("JavaScript parser unavailable") from exc
+    if tree is None or tree.root_node.has_error:
+        raise ValueError("Invalid JavaScript")
+    return tree.root_node
+
+
+def _node_imports(tree, module):
+    for stmt in tree.named_children:
+        if stmt.type != "import_statement":
+            continue
+        name = stmt.child_by_field_name("source")
+        if name is not None and name.text[1:-1] == module:
+            yield stmt
+
+
+def node_file_inputs(source, path):
+    """Literal filesystem reads relative to the importing Node module."""
+    if "readFileSync" not in source or "import.meta.url" not in source:
+        return set()
+    tree = _node_tree(source)
+    if not any(
+        re.match(rb"import\s+fs\s+from\b", s.text) for mod in (b"node:fs", b"fs") for s in _node_imports(tree, mod)
+    ):
+        return set()
+    inputs = set()
+    pending = [tree]
+    while pending:
+        node = pending.pop()
+        pending.extend(node.named_children)
+        if node.type != "call_expression":
+            continue
+        fn = node.child_by_field_name("function")
+        args = node.child_by_field_name("arguments")
+        if not fn or fn.text != b"fs.readFileSync" or not args or not args.named_children:
+            continue
+        url = args.named_children[0]
+        if url.type != "new_expression":
+            continue
+        constructor = url.child_by_field_name("constructor")
+        parts = url.child_by_field_name("arguments")
+        if not constructor or constructor.text != b"URL" or not parts or len(parts.named_children) != 2:
+            continue
+        name, base = parts.named_children
+        if name.type != "string" or base.text != b"import.meta.url":
+            continue
+        relative = name.text[1:-1].decode("utf-8")
+        if relative.startswith(("./", "../")) and not any(c in relative for c in "\\%?#"):
+            inputs.add(posixpath.normpath(posixpath.join(posixpath.dirname(path), relative)))
+    return inputs
+
+
+def _uses_node_test(path):
+    """Use explicit Node imports only for plain JS with no competing runner evidence."""
+    try:
+        source = path.read_text(encoding="utf-8-sig")
+        return "node:test" in source and any(
+            any(child.type == "import_clause" for child in stmt.named_children)
+            for stmt in _node_imports(_node_tree(source), b"node:test")
+        )
+    except (ValueError, OSError):
+        return False
+
+
 def affected_test_commands(root: Path, test_files: list[str]) -> tuple[list[dict], list[str]]:
     """Return commands with their test files, plus paths with unknown runners."""
     cache = {}
@@ -547,7 +615,9 @@ def affected_test_commands(root: Path, test_files: list[str]) -> tuple[list[dict
             if runner:
                 groups.setdefault((directory, runner), []).append(path)
                 break
-        if runner is None and conftest:
+        if runner is None and language == "js" and file.suffix in {".js", ".mjs"} and _uses_node_test(root / file):
+            groups.setdefault((PurePosixPath("."), "node:test"), []).append(path)
+        elif runner is None and conftest:
             groups.setdefault((PurePosixPath("."), "pytest"), []).append(path)
         elif not runner:
             unknown.append(path)
@@ -556,7 +626,9 @@ def affected_test_commands(root: Path, test_files: list[str]) -> tuple[list[dict
     for (directory, runner), paths in groups.items():
         relative = [PurePosixPath(path).relative_to(directory).as_posix() for path in paths]
         args = [shlex.quote(f"./{path}" if path.startswith("-") else path) for path in relative]
-        if runner == "go":
+        if runner == "node:test":
+            command = " ".join(["node", "--test", *args])
+        elif runner == "go":
             parents = (PurePosixPath(path).parent.as_posix() for path in relative)
             packages = dict.fromkeys("." if parent == "." else f"./{parent}" for parent in parents)
             command = "go test " + " ".join(map(shlex.quote, packages))

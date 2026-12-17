@@ -55,7 +55,13 @@ from roam.quality.health_score import (
 # would misreport a definition change as a code-quality improvement/regression.
 # Version 4: lexical Python method calls and local class inheritance add edges
 # on unchanged source. Existing snapshots retain their original definition.
-SNAPSHOT_METRICS_VERSION = 4
+# Version 5: Python calls through renamed imports can add or retarget edges.
+# Version 6: scoped imports in nested Django projects change call resolution.
+# Version 7: JS/TS type imports, PHP receivers, nested Python calls and
+# Java/C# type owners can change graph-derived metrics on unchanged source.
+# Version 8: plain Python from-imports bind calls and callbacks to their
+# module instead of a different definition with the same spelling.
+SNAPSHOT_METRICS_VERSION = 8
 
 # Rows written before the column existed carry NULL. Every consumer resolves
 # NULL to this value rather than guessing, so "no stamp" is a definite old

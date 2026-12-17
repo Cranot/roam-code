@@ -25,17 +25,22 @@ Initial detectors (most-cited Python footguns):
    the format string even if the log level is below INFO. Use
    ``logger.info("x=%s", x)`` for lazy evaluation.
 
-Detectors are line-anchored regex over the source text rather than
-AST queries because Python's tree-sitter grammar exposes default
-argument values as a deeply-nested chain that's brittle to query.
-The regex approach is "good enough" for these specific patterns and
-ports trivially to YAML/Jupyter notebooks if we extend later.
+Many checks use line-anchored regexes. Checks that need the enclosing
+loop, receiver or match binding also parse Python source with ast.
 """
 
 from __future__ import annotations
 
+import ast
+import hashlib
 import re
 import sqlite3
+from collections import Counter, defaultdict
+from collections import OrderedDict as _OrderedDict
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from pathlib import PurePosixPath
 
 from roam.catalog._shared import is_test_path
 from roam.db.edge_kinds import CALL_EDGE_KINDS
@@ -46,6 +51,7 @@ __all__ = [
     "EXPERIMENTAL_PYTHON_IDIOM_DETECTOR_NAMES",
     "PYTHON_IDIOM_DETECTORS",
     # Helpers used by external command modules (e.g. cmd_context).
+    "first_match_lookups",
     "has_decorator",
     "fixture_kind",
     "is_model_class",
@@ -56,6 +62,7 @@ __all__ = [
     "detect_dict_keys_iter",
     "detect_django_n1",
     "detect_fastapi_depends",
+    "detect_first_result",
     "detect_flask_debug_true",
     "detect_flask_secret_key_literal",
     "detect_lambda_in_loop",
@@ -65,6 +72,7 @@ __all__ = [
     "detect_none_eq",
     "detect_open_without_with",
     "detect_pandas_iterrows",
+    "detect_prefix_recount",
     "detect_sqlalchemy_lazy",
     "detect_star_import",
     "detect_sync_calls_async_via_graph",
@@ -104,7 +112,7 @@ _LOGGER_FSTRING_RE = re.compile(
 _SYNC_IN_ASYNC_PATTERNS: list[tuple[re.Pattern, str]] = [
     (
         re.compile(r"\brequests\.(?:get|post|put|delete|patch|head|options|request)\("),
-        "use httpx.AsyncClient or aiohttp",
+        "Use httpx.AsyncClient or aiohttp. HTTPX does not follow redirects by default and raise_for_status() rejects 3xx.",
     ),
     (re.compile(r"\btime\.sleep\("), "use ``await asyncio.sleep(...)``"),
     (re.compile(r"\burllib\.request\.urlopen\("), "use httpx.AsyncClient or aiohttp"),
@@ -264,11 +272,9 @@ def _project_root_for_conn(conn: sqlite3.Connection) -> str:
     return parent
 
 
-# Per-process cache of file-text reads. With 19 detectors each calling
-# ``_file_text`` per file, an uncached implementation does 19×N disk
-# reads. Cleared at module unload (or via ``_clear_file_text_cache()``
-# in tests). Bounded in size at 4096 entries to avoid unbounded growth
-# on huge repos; LRU-evicted.
+# Reuse the first read across detectors in one pass. A path identifies
+# a file, not its contents on the next scan (even with equal mtime).
+# Standalone callers read directly and never retain a failed read.
 #
 # KEY DISCIPLINE (2026-07 CI flake root cause): the key is the RESOLVED
 # file path — the identity of the thing actually read from disk. It must
@@ -280,32 +286,47 @@ def _project_root_for_conn(conn: sqlite3.Connection) -> str:
 # scanned a python-idiom test's cached PYTHON source). ``sqlite3.Connection``
 # is not weakref-able, so identity-checking the conn isn't possible;
 # path-keying removes conn identity from the equation entirely.
-from collections import OrderedDict as _OrderedDict
-
-_FILE_TEXT_CACHE: _OrderedDict = _OrderedDict()
+_FILE_TEXT_CACHE: ContextVar[_OrderedDict[tuple[str, str | None], str | None] | None] = ContextVar(
+    "roam_file_text", default=None
+)
 _FILE_TEXT_CACHE_MAX = 4096
+_SCAN_REPORTS: ContextVar[dict | None] = ContextVar("roam_idiom_scan_reports", default=None)
 
-# Distinct sentinel for "read attempted and failed" so a genuinely empty
-# file ("") and an unreadable file (None) stay distinguishable to callers.
-_READ_FAILED = object()
+
+@contextmanager
+def file_text_scan() -> Iterator[dict]:
+    """Share raw text across Python and JS idioms until this scan exits."""
+    token = _FILE_TEXT_CACHE.set(_OrderedDict())
+    reports = {}
+    report_token = _SCAN_REPORTS.set(reports)
+    try:
+        yield reports
+    finally:
+        _SCAN_REPORTS.reset(report_token)
+        _FILE_TEXT_CACHE.reset(token)
 
 
 def _clear_file_text_cache() -> None:
     """Clear the file-text cache. Call from tests that want clean state."""
-    _FILE_TEXT_CACHE.clear()
+    cache = _FILE_TEXT_CACHE.get()
+    if cache is not None:
+        cache.clear()
 
 
-def _file_text(conn: sqlite3.Connection, file_id: int) -> str | None:
+class SourceMismatch(ValueError):
+    """Source bytes differ from the index that supplies the candidate's owner."""
+
+
+def _file_text(conn: sqlite3.Connection, file_id: int, *, expected_hash: str | None = None) -> str | None:
     """Read the source text of a file via roam.index — but the index
     doesn't store source. Instead we read from disk via the file path
     resolved against the project root (paths in the index are
     project-relative, so a bare ``open(path)`` fails when the caller
     isn't sitting at the project root).
 
-    Caches the DISK READ per resolved path across calls within a process
-    so all 19+ detectors pay the read once per file rather than 19+
-    times. Returns ``None`` when the row is missing or the file can't be
-    read; ``""`` for a genuinely empty file.
+    Reuses disk reads within file_text_scan. A missing row or unreadable
+    file returns ``None``. An empty file returns ``""``. Pass expected_hash to
+    verify the exact bytes being parsed before joining to indexed symbols.
     """
     row = conn.execute("SELECT path FROM files WHERE id = ?", (file_id,)).fetchone()
     if row is None:
@@ -320,21 +341,29 @@ def _file_text(conn: sqlite3.Connection, file_id: int) -> str | None:
 
         if not _osp.isabs(path):
             path = _osp.join(root, path)
-    cached = _FILE_TEXT_CACHE.get(path)
-    if cached is not None:
-        # LRU bump
-        _FILE_TEXT_CACHE.move_to_end(path)
-        return None if cached is _READ_FAILED else cached
+    cache = _FILE_TEXT_CACHE.get()
+    key = (path, expected_hash)
+    if cache is not None and key in cache:
+        cache.move_to_end(key)
+        return cache[key]
+    text: str | None
     try:
-        with open(path, encoding="utf-8", errors="replace") as f:
-            text = f.read()
+        if expected_hash is None:
+            with open(path, encoding="utf-8", errors="replace") as f:
+                text = f.read()
+        else:
+            with open(path, "rb") as f:
+                source = f.read()
+            if hashlib.sha256(source).hexdigest() != expected_hash:
+                raise SourceMismatch(path)
+            # Match text-mode universal newlines after checking the original bytes.
+            text = source.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
     except OSError:
-        _FILE_TEXT_CACHE[path] = _READ_FAILED
-        return None
-    _FILE_TEXT_CACHE[path] = text
-    # LRU eviction
-    if len(_FILE_TEXT_CACHE) > _FILE_TEXT_CACHE_MAX:
-        _FILE_TEXT_CACHE.popitem(last=False)
+        text = None
+    if cache is not None:
+        cache[key] = text
+        if len(cache) > _FILE_TEXT_CACHE_MAX:
+            cache.popitem(last=False)
     return text
 
 
@@ -1647,10 +1676,8 @@ def detect_regex_alternation_join(conn: sqlite3.Connection) -> list[dict]:
 
 # ---- loop-body performance idioms (2026-06-11 wave) -----------------------
 #
-# Six classic quadratic-or-worse shapes that survive review because each
-# iteration looks innocent. All share the lambda-in-loop detection model:
-# a loop header followed by the trigger pattern within a bounded body
-# window (strings/comments already blanked by the caller pipeline).
+# The regex checks below look for a trigger within a bounded loop body.
+# The queue and prefix scans need loop and receiver evidence from the AST.
 
 _LOOP_PREFIX = r"^(?P<ind>[ \t]*)(?:for|while)\s[^\n]*:\s*\n[\s\S]{0,300}?"
 
@@ -1670,11 +1697,6 @@ _LIST_REASSIGN_CONCAT_IN_LOOP_RE = re.compile(
 _APPEND_THEN_SORT_IN_LOOP_RE = re.compile(
     _LOOP_PREFIX
     + r"(?<![\w.])(?P<name>\w+)\.append\([^\n]*\)[\s\S]{0,200}?(?:(?<![\w.])(?P=name)\.sort\(|sorted\(\s*(?P=name)\b)",
-    re.MULTILINE,
-)
-# queue.pop(0) in a loop — O(n) per dequeue → collections.deque.popleft()
-_POP0_IN_LOOP_RE = re.compile(
-    _LOOP_PREFIX + r"(?P<name>\w+)\.pop\(\s*0\s*\)",
     re.MULTILINE,
 )
 # copy.deepcopy(...) per iteration — often hoistable or shallow-copyable
@@ -1744,6 +1766,127 @@ def _detect_loop_idiom(
     return findings
 
 
+def _prefix_count_form(call: ast.Call, subject: str, match: str) -> tuple[str, str] | None:
+    """Match only the same input up to the start or end of the active match."""
+    if not isinstance(call.func, ast.Attribute) or call.func.attr != "count" or call.keywords or not call.args:
+        return None
+    sep = call.args[0]
+    if not isinstance(sep, ast.Constant) or sep.value not in ("\n", b"\n"):
+        return None
+    receiver = call.func.value
+    if len(call.args) == 1 and isinstance(receiver, ast.Subscript) and isinstance(receiver.slice, ast.Slice):
+        bounds = receiver.slice
+        if bounds.step is not None or bounds.lower is not None:
+            return None
+        source, offset, form = receiver.value, bounds.upper, "slice"
+    elif len(call.args) == 3 and isinstance(call.args[1], ast.Constant) and call.args[1].value == 0:
+        source, offset, form = receiver, call.args[2], "range"
+    else:
+        return None
+    if (
+        isinstance(source, ast.Name)
+        and source.id == subject
+        and isinstance(offset, ast.Call)
+        and not offset.args
+        and not offset.keywords
+        and isinstance(offset.func, ast.Attribute)
+        and offset.func.attr in {"start", "end"}
+        and isinstance(offset.func.value, ast.Name)
+        and offset.func.value.id == match
+    ):
+        return form, offset.func.attr
+    return None
+
+
+def _prefix_sites(tree: ast.Module):
+    """Find monotone regex passes, including a generator inside extend()."""
+    comprehensions = (ast.ListComp, ast.SetComp, ast.GeneratorExp, ast.DictComp)
+    scopes = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda, *comprehensions)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.For):
+            loop = node
+            pending = list(node.body)
+        elif isinstance(node, comprehensions) and len(node.generators) == 1:
+            loop = node.generators[0]
+            pending = [node.key, node.value] if isinstance(node, ast.DictComp) else [node.elt]
+            pending.extend(loop.ifs)
+        else:
+            continue
+        it = loop.iter
+        if not (
+            isinstance(loop.target, ast.Name)
+            and isinstance(it, ast.Call)
+            and isinstance(it.func, ast.Attribute)
+            and it.func.attr == "finditer"
+            and isinstance(it.func.value, ast.Name)
+        ):
+            continue
+        # re.finditer(pattern, text) vs compiled_pattern.finditer(text).
+        arg = 1 if it.func.value.id == "re" else 0
+        if len(it.args) <= arg or not isinstance(it.args[arg], ast.Name):
+            continue
+        subject, match = it.args[arg].id, loop.target.id
+        if subject == match:
+            continue
+        candidates = []
+        while pending:
+            part = pending.pop()
+            if isinstance(part, scopes):
+                continue
+            if isinstance(part, ast.Name) and part.id in (subject, match) and not isinstance(part.ctx, ast.Load):
+                break
+            if isinstance(part, ast.Call) and (details := _prefix_count_form(part, subject, match)):
+                candidates.append((part.lineno, subject, match, *details))
+            pending.extend(ast.iter_child_nodes(part))
+        else:
+            yield from candidates
+
+
+def detect_prefix_recount(conn: sqlite3.Connection) -> list[dict]:
+    """Review line lookups that rescan a growing prefix for every regex match."""
+    from roam.catalog.versions import detector_version
+
+    findings = []
+    for file_id, path in _python_files(conn):
+        text = _file_text(conn, file_id)
+        if not text or "finditer" not in text or "count" not in text:
+            continue
+        try:
+            tree = ast.parse(text)
+        except (SyntaxError, ValueError, RecursionError):
+            continue
+        symbols = _line_to_symbol(conn, file_id)
+        for line, subject, match, form, offset in _prefix_sites(tree):
+            sym = _enclosing_symbol(line, symbols)
+            if sym is None:
+                continue
+            finding = _idiom_finding(
+                task_id="py-prefix-recount",
+                detected_way="count-from-zero",
+                symbol_id=sym[0],
+                symbol_name=sym[1],
+                file_path=path,
+                line_no=line,
+                reason=f"Recounts newlines from the start of {subject} to {match}.{offset}() in a finditer pass.",
+                confidence="medium",
+                fix=f"Count from the previous {offset} to this {offset}. Check multiline matches, CRLF and a second pass.",
+            )
+            finding.update(
+                review_only=True,
+                detector_version=detector_version(finding["task_id"]),
+                tip=(
+                    f"For ordered matches in unchanged {subject}, reset a running line count and cursor per pass. "
+                    "Compare sparse and dense inputs before changing the implementation."
+                ),
+                evidence={
+                    "prefix_scan": {"subject": subject, "match": match, "form": form, "offset": offset},
+                    "matched_patterns": [f"{subject}.count from zero to {match}.{offset}()"],
+                },
+            )
+            findings.append(finding)
+    return findings
+
+
 def detect_manual_counter_in_loop(conn: sqlite3.Connection) -> list[dict]:
     """``counts[k] = counts.get(k, 0) + 1`` inside a loop — hand-rolled
     Counter. collections.Counter(iterable) is C-speed and clearer."""
@@ -1792,18 +1935,713 @@ def detect_append_then_sort_in_loop(conn: sqlite3.Connection) -> list[dict]:
     )
 
 
+def _loop_context(fn):
+    """Pair each node with its nearest repeating loop. Iterables and else use the outer scope."""
+    pending = [(node, None) for node in fn.body]
+    while pending:
+        node, repeated = pending.pop()
+        if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            continue
+        yield node, repeated
+        if isinstance(node, (ast.For, ast.AsyncFor, ast.While)):
+            once = [node.target, node.iter] if isinstance(node, (ast.For, ast.AsyncFor)) else []
+            pending.extend((child, repeated) for child in [*once, *node.orelse])
+            pending.extend((child, node) for child in node.body)
+            if isinstance(node, ast.While):
+                pending.append((node.test, node))
+        else:
+            pending.extend((child, repeated) for child in ast.iter_child_nodes(node))
+
+
+def _queue_sites(tree):
+    """Recognize local lists and one hop to a same-module or same-class list factory."""
+
+    def literal(expr):
+        if isinstance(expr, (ast.List, ast.ListComp)):
+            return "local_list"
+        if isinstance(expr, ast.Dict) and expr.values and all(isinstance(v, ast.List) for v in expr.values):
+            return "list_bucket"
+        return None
+
+    def functions():
+        for owner in [tree, *(n for n in ast.walk(tree) if isinstance(n, ast.ClassDef))]:
+            for fn in owner.body:
+                if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    yield owner, fn
+
+    factories = {}
+    shadowed = {
+        stmt.name for stmt in tree.body if isinstance(stmt, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+    scopes = []
+    for owner, fn in functions():
+        nodes = [node for node, _ in _loop_context(fn)]
+        writes = {}
+        changed_buckets = set()
+        for node in nodes:
+            if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+                writes[node.id] = writes.get(node.id, 0) + 1
+            if isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Store) and isinstance(node.value, ast.Name):
+                changed_buckets.add(node.value.id)
+        values = {}
+        for node in nodes:
+            if isinstance(node, (ast.Assign, ast.AnnAssign)):
+                target = node.targets[0] if isinstance(node, ast.Assign) else node.target
+                if isinstance(target, ast.Name) and writes[target.id] == 1 and node.value is not None:
+                    if target.id not in changed_buckets or literal(node.value) != "list_bucket":
+                        values[target.id] = node.value
+        returns = [n.value for n in nodes if isinstance(n, ast.Return)]
+        kinds = {literal(values.get(v.id)) if isinstance(v, ast.Name) else literal(v) for v in returns}
+        if isinstance(fn, ast.FunctionDef) and len(kinds) == 1:
+            factories[owner, fn.name] = kinds.pop()
+        if any(isinstance(n, ast.Attribute) and n.attr == "pop" for n in nodes):
+            scopes.append((owner, fn, values, writes, changed_buckets))
+
+    for owner, fn, values, writes, changed_buckets in scopes:
+        origins = {}
+        args = {a.arg: a.annotation for a in (*fn.args.posonlyargs, *fn.args.args, *fn.args.kwonlyargs)}
+        for name, ann in args.items():
+            base = ann.value if isinstance(ann, ast.Subscript) else ann
+            if isinstance(base, ast.Name) and base.id in {"list", "List"} and name not in writes:
+                origins[name] = "list_parameter"
+        for name, expr in values.items():
+            kind = literal(expr)
+            if isinstance(expr, ast.Call):
+                f = expr.func
+                if isinstance(f, ast.Name) and f.id not in writes and f.id not in args:
+                    if f.id in {"list", "sorted"} and f.id not in shadowed:
+                        kind = "local_list"
+                    elif factories.get((tree, f.id)):
+                        kind = factories[tree, f.id]
+                elif isinstance(f, ast.Attribute) and isinstance(f.value, ast.Name) and f.value.id == "self":
+                    kind = factories.get((owner, f.attr))
+                if kind == "local_list" and not (isinstance(f, ast.Name) and f.id in {"list", "sorted"}):
+                    kind = "returned_list"
+            if kind and not (kind == "list_bucket" and name in changed_buckets):
+                origins[name] = kind
+        calls = [
+            (n, loop)
+            for n, loop in _loop_context(fn)
+            if loop is not None and isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+        ]
+        growing = {(loop, ast.dump(n.func.value)) for n, loop in calls if n.func.attr in {"append", "extend", "insert"}}
+        for call, loop in calls:
+            if call.func.attr != "pop" or len(call.args) != 1 or call.keywords:
+                continue
+            arg = call.args[0]
+            if not isinstance(arg, ast.Constant) or type(arg.value) is not int or arg.value != 0:
+                continue
+            receiver = call.func.value
+            base = receiver.value if isinstance(receiver, ast.Subscript) else receiver
+            if not isinstance(base, ast.Name) or base.id not in origins:
+                continue
+            kind = origins[base.id]
+            if (kind == "list_bucket") != isinstance(receiver, ast.Subscript):
+                continue
+            if base.id in values and values[base.id].lineno > call.lineno:
+                continue
+            target = ast.dump(receiver)
+            evidence = {
+                "receiver": ast.unparse(receiver),
+                "origin": kind,
+                "growth_observed": (loop, target) in growing,
+            }
+            if isinstance(loop, ast.While) and any(
+                isinstance(n, ast.Subscript)
+                and isinstance(n.slice, ast.Constant)
+                and n.slice.value == 0
+                and ast.dump(n.value) == target
+                for n in ast.walk(loop.test)
+            ):
+                evidence["inspects_front"] = True
+            yield call.lineno, evidence
+
+
+def _bound_name(node):
+    if isinstance(node, ast.Name) and not isinstance(node.ctx, ast.Load):
+        return node.id
+    if isinstance(node, ast.arg):
+        return node.arg
+    if isinstance(node, ast.alias):
+        return node.asname or node.name.split(".")[0]
+    if isinstance(
+        node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.ExceptHandler, ast.MatchAs, ast.MatchStar)
+    ):
+        return node.name
+    if isinstance(node, ast.MatchMapping):
+        return node.rest
+    return None
+
+
+def _operation_origins(fn, nodes, shadowed, factories):
+    """Single bindings only. An annotation is review evidence, never runtime proof."""
+    writes = Counter(_bound_name(n) for n in ast.walk(fn))
+    origins = {}
+    for arg in (*fn.args.posonlyargs, *fn.args.args, *fn.args.kwonlyargs):
+        ann = arg.annotation
+        if isinstance(ann, ast.Subscript):
+            ann = ann.value
+        if isinstance(ann, ast.Name) and ann.id in {"str", "set"} and ann.id not in shadowed:
+            origins[arg.arg] = (ann.id, "parameter", 0)
+    for stmt in nodes:
+        if not isinstance(stmt, ast.Assign) or len(stmt.targets) != 1 or not isinstance(stmt.targets[0], ast.Name):
+            continue
+        name, value = stmt.targets[0].id, stmt.value
+        if isinstance(value, ast.Constant) and isinstance(value.value, str):
+            origins[name] = ("str", "literal", stmt.lineno)
+        elif isinstance(value, (ast.Set, ast.SetComp)):
+            origins[name] = ("set", "display", stmt.lineno)
+        elif isinstance(value, ast.Call) and isinstance(value.func, ast.Name) and value.func.id in factories:
+            origins[name] = ("set", "set_factory", stmt.lineno)
+        elif (
+            isinstance(value, ast.Call)
+            and isinstance(value.func, ast.Name)
+            and value.func.id == "set"
+            and "set" not in shadowed
+            and len(value.args) <= 1
+            and not value.keywords
+        ):
+            origins[name] = ("set", "constructor", stmt.lineno)
+    return {name: origin for name, origin in origins.items() if writes[name] == 1}
+
+
+def _set_size_operands(expr, operator):
+    if not (
+        isinstance(expr, ast.Call)
+        and isinstance(expr.func, ast.Name)
+        and expr.func.id == "len"
+        and len(expr.args) == 1
+        and not expr.keywords
+    ):
+        return None
+    pair = expr.args[0]
+    if (
+        isinstance(pair, ast.BinOp)
+        and isinstance(pair.op, operator)
+        and isinstance(pair.left, ast.Name)
+        and isinstance(pair.right, ast.Name)
+        and pair.left.id != pair.right.id
+    ):
+        return pair.left.id, pair.right.id
+    return None
+
+
+def _set_size_pairs(fn, nodes, shadowed):
+    """Only adjacent assignments in one block or the two sides of one ratio."""
+    for node in [fn, *nodes]:
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
+            denom = node.right
+            if (
+                isinstance(denom, ast.Call)
+                and isinstance(denom.func, ast.Name)
+                and denom.func.id == "max"
+                and "max" not in shadowed
+                and len(denom.args) == 2
+                and not denom.keywords
+                and isinstance(denom.args[1], ast.Constant)
+                and denom.args[1].value == 1
+            ):
+                denom = denom.args[0]
+            yield node.left, denom, None
+        for field in ("body", "orelse", "finalbody"):
+            block = getattr(node, field, None)
+            if not isinstance(block, list):
+                continue
+            for first, second in zip(block, block[1:]):
+                if (
+                    isinstance(first, ast.Assign)
+                    and isinstance(second, ast.Assign)
+                    and len(first.targets) == 1
+                    and isinstance(first.targets[0], ast.Name)
+                ):
+                    yield first.value, second.value, first.targets[0].id
+
+
+def _first_field_name(expr):
+    if not (
+        isinstance(expr, ast.Subscript)
+        and isinstance(expr.ctx, ast.Load)
+        and isinstance(expr.slice, ast.Constant)
+        and type(expr.slice.value) is int
+        and expr.slice.value == 0
+    ):
+        return None
+    call = expr.value
+    if (
+        isinstance(call, ast.Call)
+        and isinstance(call.func, ast.Attribute)
+        and call.func.attr == "split"
+        and isinstance(call.func.value, ast.Name)
+        and len(call.args) == 1
+        and not call.keywords
+        and isinstance(call.args[0], ast.Constant)
+        and isinstance(call.args[0].value, str)
+        and call.args[0].value
+    ):
+        return call.func.value.id
+    return None
+
+
+def _separator_digest(literal: bytes) -> str:
+    """Track separator changes without retaining literal text. This is not a privacy boundary."""
+    return hashlib.sha256(literal).hexdigest()
+
+
+def partial_result_sites(tree: ast.Module):
+    """Return exact count/first-field consumers, leaving ambiguous bindings alone."""
+    shadowed = Counter(_bound_name(n) for n in ast.walk(tree))
+    # A single direct return, no decorators, other definitions, imports or rebindings.
+    factories = set()
+    for func in tree.body:
+        if isinstance(func, ast.FunctionDef) and not func.decorator_list and shadowed[func.name] == 1:
+            body = func.body[1:] if ast.get_docstring(func) is not None else func.body
+            if len(body) == 1 and isinstance(body[0], ast.Return) and isinstance(body[0].value, (ast.Set, ast.SetComp)):
+                factories.add(func.name)
+    for fn in ast.walk(tree):
+        if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        nodes = [node for node, _ in _loop_context(fn)]
+        if not any(isinstance(n, ast.BitOr) or (isinstance(n, ast.Attribute) and n.attr == "split") for n in nodes):
+            continue
+        origins = _operation_origins(fn, nodes, shadowed, factories)
+        for node in nodes:
+            name = _first_field_name(node)
+            if name in origins and origins[name][0] == "str" and origins[name][2] < node.lineno:
+                yield (
+                    node.lineno,
+                    node.col_offset + 1,
+                    {
+                        "kind": "first_field",
+                        "receiver": name,
+                        "basis": origins[name][1],
+                        "separator_digest": _separator_digest(
+                            node.value.args[0].value.encode("utf-8", "surrogatepass")
+                        ),
+                    },
+                )
+        if "len" in shadowed:
+            continue
+        for left, right, count in _set_size_pairs(fn, nodes, shadowed):
+            names = _set_size_operands(left, ast.BitAnd)
+            if not names or count in names or names != _set_size_operands(right, ast.BitOr):
+                continue
+            if all(n in origins and origins[n][0] == "set" and origins[n][2] < left.lineno for n in names):
+                yield (
+                    right.lineno,
+                    right.col_offset + 1,
+                    {
+                        "kind": "union_size",
+                        "operands": list(names),
+                        "intersection": count,
+                        "basis": [origins[n][1] for n in names],
+                    },
+                )
+
+
+def _lookup_reference(expr):
+    """Return a simple name and optional single field. Avoid guessing computed keys."""
+    if isinstance(expr, ast.Name):
+        return expr.id, None
+    if isinstance(expr, (ast.Attribute, ast.Subscript)) and isinstance(expr.value, ast.Name):
+        if isinstance(expr, ast.Attribute):
+            return expr.value.id, expr.attr
+        if isinstance(expr.slice, ast.Constant) and isinstance(expr.slice.value, str):
+            return expr.value.id, expr.slice.value
+    return None, None
+
+
+def _first_match_key(gen, outer):
+    if len(gen.generators) != 1:
+        return None
+    inner = gen.generators[0]
+    if inner.is_async or not isinstance(inner.iter, ast.Name) or not isinstance(inner.target, ast.Name):
+        return None
+    item = inner.target.id
+    if item in outer or _lookup_reference(gen.elt)[0] != item or len(inner.ifs) != 1:
+        return None
+    test = inner.ifs[0]
+    if not isinstance(test, ast.Compare) or len(test.ops) != 1 or not isinstance(test.ops[0], ast.Eq):
+        return None
+    left, right = _lookup_reference(test.left), _lookup_reference(test.comparators[0])
+    if right[0] == item:
+        left, right = right, left
+    if left[0] == item and left[1] and right[0] in outer:
+        return inner.iter.id, left[1]
+    return None
+
+
+def first_match_lookups(tree: ast.Module) -> Iterator[tuple[int, int, str, str, str]]:
+    """Locate repeated next(row for row in rows if row.key == outer_key) scans.
+
+    Require a simple named collection used only as a scan input in the repeated
+    region. This is a local syntax check, not an alias or iterator purity proof.
+    """
+    calls = [
+        n
+        for n in ast.walk(tree)
+        if isinstance(n, ast.Call)
+        and isinstance(n.func, ast.Name)
+        and n.func.id == "next"
+        and len(n.args) in (1, 2)
+        and isinstance(n.args[0], ast.GeneratorExp)
+        and not n.keywords
+    ]
+    if not calls:
+        return
+    scopes = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
+    comprehensions = (ast.ListComp, ast.DictComp, ast.SetComp, ast.GeneratorExp)
+    boundaries = (*scopes, *comprehensions, ast.For, ast.While, ast.AsyncFor)
+    scan_inputs = {call.args[0].generators[0].iter for call in calls}
+    parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+    shadowed = set()
+    for node in parents:
+        if _bound_name(node) in ("next", "*"):
+            owner = parents[node]
+            while owner is not tree and not isinstance(owner, scopes):
+                owner = parents[owner]
+            shadowed.add(owner)
+
+    for call in sorted(calls, key=lambda n: (n.lineno, n.col_offset)):
+        child, region = call, parents[call]
+        while region is not tree and not isinstance(region, boundaries):
+            child, region = region, parents[region]
+        if isinstance(region, ast.For) and child in region.body:
+            target = region.target
+        elif isinstance(region, comprehensions) and len(region.generators) == 1 and child is not region.generators[0]:
+            target = region.generators[0].target
+        else:
+            continue
+        scope = region
+        while scope is not tree and scope not in shadowed:
+            scope = parents[scope]
+        if scope in shadowed:
+            continue
+        bindings = {n for n in ast.walk(target) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)}
+        outer = {n.id for n in bindings}
+        key = _first_match_key(call.args[0], outer)
+        if not key:
+            continue
+        receiver, field = key
+        protected = outer | {receiver}
+        for node in ast.walk(region):
+            if isinstance(node, (ast.Return, ast.Break, ast.Raise)):
+                break
+            if node not in bindings and _bound_name(node) in protected:
+                break
+            if isinstance(node, ast.Name) and node.id == receiver and node not in scan_inputs:
+                break
+        else:
+            missing = "default" if len(call.args) == 2 else "raises"
+            yield call.lineno, call.col_offset + 1, receiver, field, missing
+
+
+def _ranked_return(fn: ast.FunctionDef) -> bool:
+    """Evidence of a sorted return on at least one path, not a cost model."""
+    if any(_bound_name(n) == "sorted" for n in ast.walk(fn)):
+        return False
+    result = False
+    for node, _ in _loop_context(fn):
+        if isinstance(node, (ast.Yield, ast.YieldFrom)):
+            return False
+        if isinstance(node, ast.Return) and isinstance(node.value, ast.Call):
+            callee = node.value.func
+            if isinstance(callee, ast.Name) and callee.id == "sorted" and node.value.args:
+                result = True
+    return result
+
+
+def _result_read(call, parents, names):
+    """Classify a direct subscript or one local binding with no other data users."""
+    parent = parents.get(call)
+    read = call
+    guard = None
+    if isinstance(parent, ast.Assign) and len(parent.targets) == 1 and isinstance(parent.targets[0], ast.Name):
+        name = parent.targets[0].id
+        uses = [n for n in names[name] if n is not parent.targets[0]]
+        if not 1 <= len(uses) <= 2 or any(not isinstance(n.ctx, ast.Load) for n in uses):
+            return "other", None
+        subs = [n for n in uses if isinstance(parents.get(n), ast.Subscript) and parents[n].value is n]
+        if len(subs) != 1 or subs[0].lineno <= call.lineno:
+            return "other", None
+        read = subs[0]
+        # A matching name inside a nested scope may belong to a different variable.
+        # Accept only a following read in the very same list of statements.
+        block = parents[parent]
+        stmt = read
+        while not isinstance(stmt, ast.stmt):
+            stmt = parents[stmt]
+            if isinstance(stmt, (ast.Lambda, ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+                return "other", None
+        if not isinstance(stmt, (ast.Return, ast.Assign, ast.AnnAssign)):
+            return "other", None
+        body = next((v for _, v in ast.iter_fields(block) if isinstance(v, list) and parent in v), [])
+        if not body:
+            return "other", None
+        after = body.index(parent) + 1
+        if stmt not in body[after : after + 2]:
+            return "other", None
+        if len(uses) == 2:
+            guard = next(n for n in uses if n is not read)
+        if stmt is not body[after] and (guard is None or parents.get(parents[guard]) is not body[after]):
+            return "other", None
+    sub = parents.get(read)
+    if not isinstance(sub, ast.Subscript) or sub.value is not read or not isinstance(sub.ctx, ast.Load):
+        return "other", None
+    arg = sub.slice
+    if isinstance(arg, ast.Slice) and arg.lower is None and arg.step is None and arg.upper is not None:
+        return "prefix", None
+    if not isinstance(arg, ast.Constant) or type(arg.value) is not int or arg.value != 0:
+        return "other", None
+    if guard is None:
+        return "first", "unguarded"
+    test = parents.get(guard)
+    if isinstance(test, ast.IfExp) and test.test is guard and test.body is sub:
+        return "first", "guarded"
+    if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
+        branch = parents.get(test)
+        if (
+            isinstance(branch, ast.If)
+            and branch.test is test
+            and len(branch.body) == 1
+            and isinstance(branch.body[0], (ast.Return, ast.Continue, ast.Raise))
+            and branch.end_lineno < sub.lineno
+            and branch.lineno > call.lineno
+            and parents.get(branch) is parents.get(parent)
+        ):
+            return "first", "guarded"
+    return "other", None
+
+
+def _module_bindings(tree, path, by_module):
+    """Resolve simple imports within the selected files. Discard ambiguous or rebound names."""
+    bindings = defaultdict(set)
+    blocked = set()
+    pending = list(tree.body)
+    while pending:
+        stmt = pending.pop()
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            bindings[stmt.name].add(stmt)
+        elif isinstance(stmt, (ast.Import, ast.ImportFrom)):
+            for alias in stmt.names:
+                name = _bound_name(alias)
+                target = None
+                if isinstance(stmt, ast.Import) or (stmt.level == 1 and stmt.module is None):
+                    if "." not in alias.name:
+                        target = (str(PurePosixPath(path).with_name(alias.name + ".py")), None)
+                elif stmt.module and stmt.level == 0:
+                    paths = by_module.get(stmt.module, ())
+                    if len(paths) == 1:
+                        target = (next(iter(paths)), alias.name)
+                elif stmt.level == 1 and stmt.module and "." not in stmt.module:
+                    target = (str(PurePosixPath(path).with_name(stmt.module + ".py")), alias.name)
+                if target is None:
+                    blocked.add(name)
+                else:
+                    bindings[name].add(target)
+        else:
+            name = _bound_name(stmt)
+            if name:
+                blocked.add(name)
+            pending.extend(ast.iter_child_nodes(stmt))
+    shadowed = blocked | bindings.keys()
+    local = set()
+    imports = {}
+    if "*" not in shadowed:
+        for name, choices in bindings.items():
+            if name in blocked or len(choices) != 1:
+                continue
+            (target,) = choices
+            if isinstance(target, tuple):
+                imports[name] = target
+            elif isinstance(target, ast.FunctionDef) and not target.decorator_list and "sorted" not in shadowed:
+                if _ranked_return(target):
+                    local.add(name)
+    return local, imports
+
+
+def _result_calls(fn, path, imports, local):
+    # Include nested reads when checking a value cannot escape through a closure.
+    parents = {child: node for node in ast.walk(fn) for child in ast.iter_child_nodes(node)}
+    names = defaultdict(list)
+    bound = {_bound_name(n) for n in parents}
+    for node in parents:
+        if isinstance(node, ast.Name):
+            names[node.id].append(node)
+    for call, _ in _loop_context(fn):
+        if not isinstance(call, ast.Call):
+            continue
+        target = call.func
+        if isinstance(target, ast.Name) and target.id not in bound:
+            if target.id in local:
+                key, link = (path, target.id), "local_name"
+            elif target.id in imports and imports[target.id][1]:
+                key, link = imports[target.id], "direct_import"
+            else:
+                continue
+        elif isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name):
+            base = target.value.id
+            if base not in imports or base in bound or imports[base][1] is not None:
+                continue
+            key, link = (imports[base][0], target.attr), "sibling_import"
+        else:
+            continue
+        usage, empty = _result_read(call, parents, names)
+        yield key, call.lineno, usage, empty, call.col_offset + 1, link
+
+
+def detect_first_result(conn: sqlite3.Connection) -> list[dict]:
+    """Compare callers of Python helpers with a sorted return. Explicit scans only."""
+    from roam.catalog.detectors import _is_test_path
+    from roam.catalog.versions import detector_version
+
+    files = [(fid, path) for fid, path in _python_files(conn) if not _is_test_path(path)]
+    report = {"files_selected": len(files), "files_checked": 0, "unreadable": 0, "unparsed": 0}
+    reports = _SCAN_REPORTS.get()
+    if reports is not None:
+        reports["result_use_scan"] = report
+    producers = {}
+    calls = defaultdict(list)
+    paths = {path for _, path in files}
+    by_module = defaultdict(set)
+    for path in paths:
+        parts = PurePosixPath(path).with_suffix("").parts
+        for i in range(len(parts)):
+            by_module[".".join(parts[i:])].add(path)
+    for fid, path in files:
+        text = _file_text(conn, fid)
+        if text is None:
+            report["unreadable"] += 1
+            continue
+        try:
+            tree = ast.parse(text)
+        except (SyntaxError, ValueError, RecursionError):
+            report["unparsed"] += 1
+            continue
+        report["files_checked"] += 1
+        local, imports = _module_bindings(tree, path, by_module)
+        imports = {alias: key for alias, key in imports.items() if key[0] in paths}
+        if not local and not imports:
+            continue
+        functions = [n for n in tree.body if isinstance(n, ast.FunctionDef)]
+        symbols = {(name, start): sid for sid, start, _, name in _line_to_symbol(conn, fid)}
+        for fn in functions:
+            sid = symbols.get((fn.name, fn.lineno))
+            if sid is None and fn.decorator_list:
+                # The indexed range can begin at the first decorator, before the def.
+                sid = symbols.get((fn.name, fn.decorator_list[0].lineno))
+            if sid is None:
+                continue
+            if fn.name in local:
+                producers[path, fn.name] = (sid, fn.lineno)
+            for key, line, usage, empty, column, link in _result_calls(fn, path, imports, local):
+                calls[key].append((sid, path, fn.name, line, usage, empty, column, link))
+
+    findings = []
+    for key, (producer_id, start) in producers.items():
+        sites = calls.get(key, [])
+        uses = Counter(site[4] for site in sites)
+        if not uses["first"]:
+            continue
+        placeholders = ",".join("?" for _ in CALL_EDGE_KINDS)
+        edges = set(
+            (src, line)
+            for src, line in conn.execute(
+                f"SELECT source_id, line FROM edges WHERE target_id=? AND kind IN ({placeholders})",
+                (producer_id, *CALL_EDGE_KINDS),
+            )
+        )
+        producer = f"{key[0]}:{start}"
+        alternatives = [(use != "prefix", p, ln) for _, p, _, ln, use, *_ in sites if use != "first"]
+        other = None
+        if alternatives:
+            _, p, ln = min(alternatives)
+            other = f"{p}:{ln}"
+        for sid, path, name, line, use, empty, column, source_link in sites:
+            if use != "first":
+                continue
+            indexed = (sid, line) in edges
+            detail = {
+                "producer": producer,
+                "name": key[1],
+                "link": "indexed_call" if indexed else source_link,
+                "column": column,
+                "empty": empty,
+                "observed_uses": dict(uses),
+                "other_example": other,
+            }
+            tip = f"Inspect {key[1]} at {producer}. Compare a first-only path for this caller."
+            tip += " Check the empty branch." if empty == "guarded" else " Check IndexError on an empty list."
+            if not indexed:
+                tip += " Confirm the source-only binding."
+            if other:
+                tip += f" Check the separate use at {other} before changing the helper."
+            finding = _idiom_finding(
+                task_id="py-first-result",
+                detected_way="ranked-sequence",
+                symbol_id=sid,
+                symbol_name=name,
+                file_path=path,
+                line_no=line,
+                reason=f"{name} reads item zero from {key[1]}, which returns sorted data on at least one path.",
+                confidence="medium" if indexed else "low",
+                fix="Check empty input, equal keys and a later failing key. Compare item identity, effects and work.",
+            )
+            finding.update(
+                review_only=True,
+                suggested_way="",
+                detector_version=detector_version(finding["task_id"]),
+                tip=tip,
+                evidence={"result_use": detail, "matched_patterns": ["sorted return", "first item read"]},
+            )
+            findings.append(finding)
+    return findings
+
+
+# Avoid parsing every file containing a word like "populate" or a dict.pop(key).
+# Retain spaced, parenthesized, line-continued and commented spellings. Only
+# the AST establishes the receiver, argument and loop context.
+_POSSIBLE_POP_ZERO = re.compile(r"\bpop(?:[\s()\\]|#[^\n]*)+0")
+
+
 def detect_pop0_in_loop(conn: sqlite3.Connection) -> list[dict]:
-    """``queue.pop(0)`` inside a loop — every dequeue shifts the whole list
-    (O(n)). collections.deque.popleft() is O(1)."""
-    return _detect_loop_idiom(
-        conn,
-        _POP0_IN_LOOP_RE,
-        task_id="py-pop0-queue",
-        detected_way="list-as-queue",
-        reason="``{name}.pop(0)`` in a loop shifts every remaining element (O(n) per dequeue)",
-        fix="from collections import deque; {name} = deque(items); {name}.popleft()",
-        confidence="high",
-    )
+    """Review list front removals using receiver and loop evidence rather than the spelling of pop alone."""
+    from roam.catalog.versions import detector_version
+
+    findings = []
+    for file_id, path in _python_files(conn):
+        text = _file_text(conn, file_id)
+        if not text or "pop" not in text or not _POSSIBLE_POP_ZERO.search(text):
+            continue
+        try:
+            tree = ast.parse(text)
+        except (SyntaxError, ValueError, RecursionError):
+            continue
+        symbols = _line_to_symbol(conn, file_id)
+        for line, queue in sorted(_queue_sites(tree), key=lambda hit: hit[0]):
+            sym = _enclosing_symbol(line, symbols)
+            if sym is None:
+                continue
+            tip = "For a growing FIFO, compare deque.popleft(). Check aliases, indexing and the required result type."
+            if queue.get("inspects_front"):
+                tip = "The loop tests the first item. Preserve that boundary. For trimming, compare a start index and a slice."
+            elif not queue["growth_observed"]:
+                tip = "Only for a private batch drained in full, compare reversing once then pop(). Preserve tie order."
+            finding = _idiom_finding(
+                task_id="py-pop0-queue",
+                detected_way="list-as-queue",
+                symbol_id=sym[0],
+                symbol_name=sym[1],
+                file_path=path,
+                line_no=line,
+                reason=f"{queue['receiver']}.pop(0) in a loop can shift every remaining list element.",
+                confidence="medium",
+                fix="Compare output order, equal-priority items and caller-visible mutation. Measure queue lengths.",
+            )
+            finding.update(
+                review_only=True, evidence={"queue": queue}, tip=tip, detector_version=detector_version("py-pop0-queue")
+            )
+            findings.append(finding)
+    return findings
 
 
 def detect_deepcopy_in_loop(conn: sqlite3.Connection) -> list[dict]:
@@ -1862,9 +2700,11 @@ PYTHON_IDIOM_DETECTORS = [
     ("py-lambda-in-loop", "late-binding-closure", detect_lambda_in_loop),
     # loop-body performance idioms (2026-06-11 wave)
     ("py-manual-counter", "dict-get-increment", detect_manual_counter_in_loop),
+    ("py-prefix-recount", "count-from-zero", detect_prefix_recount),
     ("py-quadratic-list-concat", "list-reassign-concat", detect_list_reassign_concat_in_loop),
     ("py-sort-in-loop", "append-then-sort", detect_append_then_sort_in_loop),
     ("py-pop0-queue", "list-as-queue", detect_pop0_in_loop),
+    ("py-first-result", "ranked-sequence", detect_first_result),
     ("py-deepcopy-in-loop", "deepcopy-per-iteration", detect_deepcopy_in_loop),
     ("py-frame-concat-in-loop", "concat-per-iteration", detect_frame_concat_in_loop),
 ]
@@ -1882,10 +2722,14 @@ EXPERIMENTAL_PYTHON_IDIOM_DETECTOR_NAMES = frozenset(
     }
 )
 
+# Cross-file reviews parse multiple modules. Select them with --task or --only.
+EXPLICIT_PYTHON_TASKS = frozenset({"py-first-result"})
+
 DEFAULT_PYTHON_IDIOM_DETECTORS = [
     detector
     for detector in PYTHON_IDIOM_DETECTORS
     if getattr(detector[2], "__name__", "") not in EXPERIMENTAL_PYTHON_IDIOM_DETECTOR_NAMES
+    and detector[0] not in EXPLICIT_PYTHON_TASKS
 ]
 
 
@@ -1915,9 +2759,10 @@ _IDIOM_TRIGGERS: dict[str, tuple[str, ...]] = {
     "py-flask-debug-true": ("debug=True", "flask", "Flask"),
     "py-flask-secret-key-literal": ("SECRET_KEY", "secret_key"),
     "py-manual-counter": (".get(",),
+    "py-prefix-recount": ("finditer",),
     "py-quadratic-list-concat": ("+ [",),
     "py-sort-in-loop": (".sort(", "sorted("),
-    "py-pop0-queue": (".pop(0", ".pop( 0", ".pop(\t0"),
+    "py-pop0-queue": ("pop",),
     "py-deepcopy-in-loop": ("deepcopy",),
     "py-frame-concat-in-loop": ("pd.concat", "np.concatenate", "np.vstack", "np.hstack"),
 }

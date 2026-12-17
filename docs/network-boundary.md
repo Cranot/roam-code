@@ -28,6 +28,27 @@ OIDC/Fulcio/Rekor path. Verification with a local public key and bundle is the
 air-gap-friendly form; exact verification behavior also depends on the
 installed Cosign version.
 
+## Before sharing evidence
+
+Local analysis can produce a detailed record of a private project. Decide
+who needs the result and which decision they need to make. Keep source,
+case documents, full output, diagnostic logs, response handles and
+`.roam/` in a location approved for the original data. Use a minimal
+synthetic example for a public question. For suspected security issues,
+follow the [private reporting policy](../.github/SECURITY.md#reporting-a-vulnerability).
+
+| Recipient | What to provide | What to check first |
+| --- | --- | --- |
+| Local reviewer | Exact versions, inputs, scope, expected outcome and rerun results | The reviewer is authorized to see the underlying material. |
+| CI summary or agent | Reviewed counts of agreements, differences, missing results and pending work | For [paired cases](concepts/detector-evidence.md#limit-a-case-report-to-counts), use `--counts-only`. Small counts and repeated comparisons may still reveal information. |
+| Public issue | A short, sanitized excerpt from a synthetic example | Review paths, identifiers, snippets, free text and metadata. Keep raw logs private. |
+
+An MCP client receives tool results and may forward them under its own
+settings. Disabling Roam's optional summarization controls the sampling
+request. Review the host's data retention and forwarding policies separately.
+Pattern-based redaction only covers recognized formats. See the
+[MCP security guide](../dev/MCP-SECURITY-POSTURE.md) for the documented controls.
+
 ## Listeners and loopback transports
 
 Roam opens no listener during ordinary CLI analysis. These explicit modes do:

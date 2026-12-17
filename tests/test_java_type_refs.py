@@ -19,8 +19,11 @@ Covers:
 
 from __future__ import annotations
 
+import json
 import sys
 from pathlib import Path
+
+import pytest
 
 sys.path.insert(0, str(Path(__file__).parent))
 
@@ -49,6 +52,71 @@ def _type_ref_targets(refs) -> set[str]:
 
 def _call_targets(refs) -> set[str]:
     return {r["target_name"] for r in refs if r.get("kind") == "call"}
+
+
+@pytest.mark.parametrize("ext", ["java", "cs"])
+@pytest.mark.parametrize("separator", [" ", "\n"])
+def test_type_owners_preserve_qualified_method_on_a_shared_line(
+    project_factory, cli_runner, monkeypatch, ext, separator
+):
+    from tests.conftest import invoke_cli
+
+    code = (
+        "class Payload {}\nclass Packet { Payload item; }\n"
+        "class Display { void show(Payload row) {}" + separator + "void use(Packet box) {} }\n"
+    )
+    project = project_factory({f"Models.{ext}": code})
+    monkeypatch.chdir(project)
+    result = invoke_cli(cli_runner, ["uses", "Payload", "--type-paths"], cwd=project, json_mode=True)
+    assert result.exit_code == 0, result.output
+    data = json.loads(result.stdout)
+    assert not data["summary"].get("partial_success")
+    assert {p["steps"][0]["symbol"] for p in data["type_paths"]["paths"]} == {"Display.show", "Packet"}
+
+
+def test_java_overlapping_method_owners_remain_unresolved(project_factory, cli_runner, monkeypatch):
+    from tests.conftest import invoke_cli
+
+    code = "class Payload {}\nclass Display { void show(Payload p) {} void show(int i) {} }\n"
+    project = project_factory({"Models.java": code})
+    monkeypatch.chdir(project)
+    result = invoke_cli(cli_runner, ["uses", "Payload"], cwd=project, json_mode=True)
+    assert result.exit_code == 0, result.output
+    assert not json.loads(result.stdout)["consumers"].get("type_ref")
+
+
+def test_csharp_bare_annotations_skip_shadowed_and_foreign_types():
+    code = """namespace App;
+class Payload {}
+class Packet<Payload> { Payload item; }
+class Display {
+    void show(Payload row, Payload? maybe, Foreign other, int Payload) {}
+    void generic<Payload>(Payload ignored) {}
+    void local() { Payload value; }
+}
+"""
+    _, refs = _parse(code, "Models.cs")
+    assert [(r["source_name"], r["target_name"], r["line"]) for r in refs if r["kind"] == "type_ref"] == [
+        ("App.Display.show", "Payload", 5),
+        ("App.Display.show", "Payload", 5),
+    ]
+
+
+def test_csharp_bare_annotations_require_unambiguous_non_generic_peers():
+    code = """namespace Other { class Foreign {} class Duplicate {} }
+namespace App {
+    class Duplicate {}
+    class Generic<T> {}
+    class Peer {}
+    class Display {
+        Display(Peer row, Foreign unrelated, Duplicate ambiguous, Generic missingTypeArgument) {}
+    }
+}
+"""
+    _, refs = _parse(code, "Models.cs")
+    assert [
+        (r["source_name"], r["target_name"], r.get("local_target_line")) for r in refs if r["kind"] == "type_ref"
+    ] == [("App.Display.Display", "Peer", 5)]
 
 
 # ---------------------------------------------------------------------------

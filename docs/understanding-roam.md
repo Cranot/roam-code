@@ -5,7 +5,7 @@ with roam-code. `AGENTS.md` says how to build it. This page says what it is,
 why it is shaped the way it is, how its output must be read, how we talk about
 it, and how it got here.
 
-Written 2026-09-06 from the public docs, the source tree, and private working
+Originally written 2026-09-06 from the public docs, the source tree, and private working
 records, then reviewed by independent adversarial rounds against the same
 bytes. Public files are cited as `file:line`; line numbers are from the
 working tree on that date and will drift. Statements marked *[internal]* come
@@ -13,6 +13,9 @@ from private records that are not shipped. This page describes the working
 tree. Check installable capabilities against the actual published package
 artifact; a newer Git tag or source change alone does not establish what
 `pip install` gives you.
+
+The opening perspective was updated on 15 December 2026. The earlier review
+and dated measurements apply to their original versions.
 
 ## 1. The one card
 
@@ -22,6 +25,51 @@ and check changes with those tools. The purpose is wider than understanding
 code, finding defects, or reviewing a patch. The [product model behind the
 words](#the-product-model-behind-the-words) explains how to carry that meaning
 across surfaces without using one mandatory headline.
+
+### Why reuse matters as agents improve
+
+Imagine an agent that can write a correct dependency walker in seconds.
+It still needs to know which relationships matter in this repository, how
+the framework registers code, where the walker misses connections and which
+tests would expose those mistakes. If the next agent starts from scratch,
+it has to earn that knowledge again.
+
+**Today**, Roam lets an agent query a local index, inspect candidate
+relationships, consider alternative implementations and select checks for a
+change. Read the evidence in the context of the task. For example, a test
+file can exercise a function yet never assert the behavior being changed.
+
+**Over time**, the ambition is a curated library of engineering methods
+that agents can discover, combine and challenge. A method could carry its
+assumptions, examples where it works, counterexamples that exposed its limits
+and a check that tells the next agent when to reconsider it. A more capable
+agent might combine those methods to investigate questions that are too
+expensive to pursue routinely today. That is a hypothesis worth testing.
+
+Roam's potential can expand even when the code stays the same. A stronger
+agent may combine tools that were previously useful only in isolation.
+Research, a clearer understanding of the problem or a second look at a
+failed experiment can reveal a new use for an existing method. When a model
+improves, ask both what it can now do unaided and what it can do **for the
+first time** with the library.
+
+Consider replacing a repeated search with a lookup table. Roam can suggest
+an alternative. The engineer still needs to ask what happens with duplicate
+keys. A search might return the first match while the table keeps the last.
+A useful future capability could generate that distinguishing input, compare
+the two implementations and benchmark the surviving choices on the actual
+workload. The reusable insight is **how to test the substitution**. Which
+result is correct depends on the program.
+
+When using Roam, ask **what can I establish for this change?** When improving
+Roam, also ask **what should the next agent be able to do that I had to
+figure out myself?** Sometimes a saved example is enough. Sometimes a shared
+method opens up a whole class of investigations.
+
+See [how agents use Roam](#3-how-an-agent-should-use-it) and
+[what remains open](#9-potential-and-what-is-still-open).
+
+### How to read the original design language
 
 The earlier design phrase was "mechanical, instant codebase power, built for
 coding agents." Its words describe intent and need the qualifications below;
@@ -47,16 +95,14 @@ in particular, "instant" is not a timing promise for every command.
   index; broader analyses can take much longer, and CLI process startup alone
   can cost about 1.5 seconds on a slow Windows host (`README.md:849-853`).
   "Measure on your own machine before gating on these."
-- **Power.** 287 commands, 246 MCP tools, 28 languages, one SQLite file. The
-  breadth is deliberate: static power that is reusable, fast, and cheap, as
-  many mini-tools as the software-engineering spectrum needs, rather than a
-  small curated set *[internal design record, 2026-08]*.
+- **Power.** The breadth is deliberate. Small tools can share an index and
+  serve many different engineering questions. Check the [MCP inventory](mcp-tools.md)
+  for the tools exposed by each preset.
 - **For agents.** "Your agent writes the code. Roam gives it the bigger
   picture." (`README.md:5`). "Roam is agent-first: agents use its local
   codebase context and static checks as they work, while people set direction
-  and decide what ships" (`docs/website-maintenance.md:16-18`). The MCP
-  server's own instruction line states the design intent, not a measured
-  comparison: "One tool call replaces 5-10 Glob/Grep/Read calls."
+  and decide what ships" (`docs/website-maintenance.md:16-18`). Compare the
+  complete task with the agent's usual approach before claiming savings.
 
 Why mechanical: the owner's standing rule for every flow is to ask whether a
 question can be answered mechanically before making a model call, because the

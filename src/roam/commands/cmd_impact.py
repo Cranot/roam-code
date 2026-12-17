@@ -7,8 +7,9 @@ import time
 import click
 
 from roam.capability import roam_capability
-from roam.commands.resolve import ensure_index, find_symbol, symbol_not_found
+from roam.commands.resolve import _parse_file_hint, ensure_index, find_symbol, symbol_not_found
 from roam.db.connection import open_db
+from roam.db.queries import SYMBOL_BY_NAME, SYMBOL_BY_QUALIFIED
 
 # W607-T -- hoisted from inside ``impact()`` so monkeypatch on
 # ``roam.commands.cmd_impact.build_symbol_graph`` works the same way the
@@ -96,6 +97,8 @@ def _bounded_bfs(
     dependents: set = set()
     if sym_id not in RG:
         return dependents, False, False, False
+    if deadline is not None and time.monotonic() >= deadline:
+        return dependents, False, False, True
 
     hit_caller_cap = False
     hit_depth_cap = False
@@ -189,7 +192,7 @@ def _collect_dependents(
             path = node.get("file_path", "?")
             name = node.get("name", "?")
             qualified_name = node.get("qualified_name") or name
-            if kind == "function" and path.endswith((".py", ".pyi")) and "." in qualified_name:
+            if kind in ("function", "method") and path.endswith((".py", ".pyi")) and "." in qualified_name:
                 name = qualified_name
             by_kind.setdefault(edge_kind, []).append([abbrev_kind(kind), name, loc(path, None)])
 
@@ -237,7 +240,7 @@ def _uncapped_blast_total(G, RG, sym_id, own_file_path):
     return len(deps), len(files)
 
 
-def _find_indirect_refs(conn, sym, already_affected_files: set, *, limit: int = 50) -> list[dict]:
+def _find_indirect_refs(conn, sym, already_affected_files: set, *, limit: int = 50, warnings_out=None) -> list[dict]:
     """Scan source files for string-literal references to a symbol.
 
     picks up registry-dispatch consumers (e.g. cli's
@@ -247,6 +250,7 @@ def _find_indirect_refs(conn, sym, already_affected_files: set, *, limit: int = 
     not duplicates.
     """
     import re as _re
+    from gettext import GNUTranslations
     from pathlib import Path as _Path
 
     name = (sym["name"] or "").strip()
@@ -275,22 +279,38 @@ def _find_indirect_refs(conn, sym, already_affected_files: set, *, limit: int = 
         "SELECT path FROM files WHERE COALESCE(file_role, 'source') IN ('source','config','scripts')"
     ).fetchall()
     refs: list[dict] = []
+    unreadable = 0
+    first_error = ""
     for r in rows:
         rel = (r["path"] or "").replace("\\", "/")
         if rel == own_file or rel in affected_norm:
             continue
         full = _Path(rel)
-        if not full.is_file():
-            continue
         try:
+            if not full.is_file():
+                raise OSError("Indexed path is unavailable")
+            if full.suffix.lower() == ".mo":
+                # Compiled gettext catalogs can be indexed as unknown source.
+                # Require the binary signature before excluding a file.
+                with full.open("rb") as stream:
+                    magic = int.from_bytes(stream.read(4), "little")
+                if magic in (GNUTranslations.LE_MAGIC, GNUTranslations.BE_MAGIC):
+                    continue
             text = full.read_text(encoding="utf-8")
-        except OSError:
+        except (OSError, UnicodeDecodeError) as exc:
+            unreadable += 1
+            if not first_error:
+                first_error = f"{type(exc).__name__}:{rel}"
             continue
         for m in pattern.finditer(text):
             line_no = text.count("\n", 0, m.start()) + 1
             refs.append({"file": rel, "line": line_no, "match": m.group(0)})
             if len(refs) >= limit:
-                return refs
+                break
+        if len(refs) >= limit:
+            break
+    if unreadable and warnings_out is not None:
+        warnings_out.append(f"impact_indirect_refs_failed:{first_error} ({unreadable} unreadable files)")
     return refs
 
 
@@ -323,7 +343,49 @@ def _impact_verdict(dependents, affected_files, total_syms, *, affected_count=No
             f"Small blast radius — {sym_count} symbols in {file_count} files affected",
             reach_pct,
         )
-    return "No dependents — safe to change", reach_pct
+    return "No dependents found in the index", reach_pct
+
+
+def _impact_target(conn, name):
+    """Keep a single blast radius tied to one indexed declaration.
+
+    The general navigation resolver ranks duplicates and treats a path as
+    a hint. For impact a mistyped path must never widen the search.
+    """
+    path, lookup = _parse_file_hint(name)
+    if path:
+        path = path.replace("\\", "/").removeprefix("./")
+        if path.endswith(".php"):
+            lookup = lookup.removeprefix("\\")
+    else:
+        best = find_symbol(conn, name)
+        if not best or not best.get("_ambiguous") or best.get("_resolution_tier") == "fuzzy":
+            return best, [], 0
+
+    # Apply the path *inside* each resolver tier. A module-level helper
+    # takes precedence over Class.helper, but two classes still need a choice.
+    for query in (SYMBOL_BY_QUALIFIED, SYMBOL_BY_NAME):
+        rows = conn.execute(
+            f"""SELECT *, COUNT(*) OVER () AS match_count FROM ({query})
+                WHERE ? IS NULL OR file_path = ?
+                ORDER BY file_path, line_start, id LIMIT 20""",
+            (lookup, path, path),
+        ).fetchall()
+        if rows:
+            break
+    else:
+        return None, [], 0
+    count = rows[0]["match_count"]
+    if count == 1:
+        return dict(rows[0]), [], 0
+    return (
+        None,
+        [
+            {"symbol": f"{row['file_path']}:{row['qualified_name'] or row['name']}", "line": row["line_start"]}
+            for row in rows
+        ],
+        count,
+    )
 
 
 @roam_capability(
@@ -395,7 +457,8 @@ def _impact_verdict(dependents, affected_files, total_syms, *, affected_count=No
 def impact_cmd(ctx, name, hops, depth, max_callers, timeout):
     """Show indexed dependents a change to SYMBOL could affect.
 
-    SYMBOL is a symbol identifier (bare name or qualified name). Unlike
+    SYMBOL accepts a bare name, qualified name or exact repo path and name
+    such as src/models.ts:Row. Disambiguate duplicates before measuring. Unlike
     ``uses`` (which lists direct callers), this command computes the
     transitive blast radius (bounded by default) including affected
     files and PageRank-weighted importance. Indexed reachability identifies
@@ -517,7 +580,9 @@ def impact_cmd(ctx, name, hops, depth, max_callers, timeout):
             return default
 
     with open_db(readonly=True) as conn:
-        sym = _run_check("resolve_symbol", find_symbol, conn, name, default=None)
+        sym, candidates, candidate_count = _run_check(
+            "resolve_symbol", _impact_target, conn, name, default=(None, [], 0)
+        )
         if sym is None:
             # W1272 — Pattern-2c Convention (c): unresolved is a real
             # success of "I tried and there's nothing to analyze". The
@@ -543,17 +608,14 @@ def impact_cmd(ctx, name, hops, depth, max_callers, timeout):
             # replay-narrator render "agent tried to impact <name> →
             # unresolved" rather than rendering silence.
             unresolved_disclosure = resolution_disclosure("unresolved", target=name or "")
-            # W641-followup-A — canonical risk-LEVEL projection. An unresolved
-            # symbol has zero blast radius (we tried and there's nothing to
-            # analyze), so the canonical rank is the W631 floor "low". Emitted
-            # unconditionally so an agent can call
-            # ``risk_rank(summary["risk_level_canonical"])`` without
-            # None-handling on every envelope shape.
+            # Keep the W641 compatibility floor on every envelope. No risk
+            # assessment was performed for a missing or ambiguous definition.
             _not_found_canonical = normalize_risk_level("low") or "low"
             _nf_summary: dict = {
-                "verdict": f"Symbol '{name}' not found (risk_level {_not_found_canonical})",
+                "verdict": f"Symbol '{name}' not found. Impact was not measured.",
                 "partial_success": True,
                 "state": "not_found",
+                "risk_classification": "unknown",
                 "risk_level_canonical": _not_found_canonical,
                 "risk_rank": risk_rank(_not_found_canonical),
                 **unresolved_disclosure,
@@ -561,10 +623,20 @@ def impact_cmd(ctx, name, hops, depth, max_callers, timeout):
             _nf_kwargs: dict = {
                 "summary": _nf_summary,
                 "symbol": name or "",
+                "risk_classification": "unknown",
                 "risk_level_canonical": _not_found_canonical,
                 "risk_rank": risk_rank(_not_found_canonical),
                 **unresolved_disclosure,
             }
+            if candidates:
+                hint = "Use the exact file path and qualified name. If these repeat, check the listed lines."
+                _nf_summary.update(
+                    state="ambiguous",
+                    verdict=f"Ambiguous symbol '{name}' matches {candidate_count} definitions. Impact was not measured.",
+                    candidate_count=candidate_count,
+                    candidates_truncated=len(candidates) < candidate_count,
+                )
+                _nf_kwargs.update(candidates=candidates, hint=hint)
             # W607-T -- surface substrate-CALL markers on the not-found path.
             # partial_success is already True on this branch (unresolved
             # disclosure), but we still thread warnings_out top-level +
@@ -604,8 +676,17 @@ def impact_cmd(ctx, name, hops, depth, max_callers, timeout):
                 _nf_summary["warnings_out"] = list(_combined_nf)
                 _nf_kwargs["warnings_out"] = list(_combined_nf)
                 not_found_env = json_envelope("impact", **_nf_kwargs)
-            if json_mode:
+            if sarif_mode:
+                from roam.output.sarif import impact_to_sarif, with_sarif_disclosures, write_sarif
+
+                report = with_sarif_disclosures(impact_to_sarif(not_found_env), [_nf_summary["verdict"]])
+                click.echo(write_sarif(report))
+            elif json_mode:
                 click.echo(to_json(not_found_env))
+            elif candidates:
+                click.echo(f"VERDICT: {_nf_summary['verdict']} {hint}")
+                for candidate in candidates:
+                    click.echo(f"  {candidate['symbol']} (line {candidate['line']})")
             else:
                 # Preserve the suggestion list in text mode — it remains
                 # the most useful next step for a human user staring at a
@@ -622,6 +703,7 @@ def impact_cmd(ctx, name, hops, depth, max_callers, timeout):
         # the optional verdict suffix.
         resolution_tier = sym.get("_resolution_tier", "symbol")
         resolution_block = resolution_disclosure(resolution_tier, target=sym["qualified_name"] or sym["name"])
+        resolution_block["target_location"] = loc(sym["file_path"], sym["line_start"])
 
         if not json_mode and not sarif_mode:
             click.echo(
@@ -824,13 +906,13 @@ def impact_cmd(ctx, name, hops, depth, max_callers, timeout):
 
                 log_swallowed("cmd_impact:personalized_pagerank", _exc)
 
-        if not dependents:
+        if not dependents and not truncated and not total_symbols:
             # W641-followup-A — canonical risk-LEVEL projection. A leaf
             # symbol with zero dependents is the safest possible state:
             # canonical rank "low" (W631 floor). Augment the verdict with
             # the canonical bucket per LAW 6 (verdict line works standalone).
             _no_dep_canonical = normalize_risk_level("low") or "low"
-            no_dep_verdict = f"no dependents (risk_level {_no_dep_canonical})"
+            no_dep_verdict = f"no dependents found in the index (risk_level {_no_dep_canonical})"
             if resolution_tier == "fuzzy":
                 no_dep_verdict = f"{no_dep_verdict} [fuzzy resolution -- target '{sym['qualified_name'] or sym['name']}' may not be what you meant]"
             _nd_summary: dict = {
@@ -906,7 +988,7 @@ def impact_cmd(ctx, name, hops, depth, max_callers, timeout):
             elif json_mode:
                 click.echo(to_json(no_dep_env))
             else:
-                click.echo("VERDICT: no dependents — safe to change")
+                click.echo(f"VERDICT: {no_dep_verdict}")
             return
 
         # W607-BB — wrap the weighted_impact rollup compute. This is the
@@ -944,13 +1026,14 @@ def impact_cmd(ctx, name, hops, depth, max_callers, timeout):
             conn,
             sym,
             affected_files,
+            warnings_out=_w607t_warnings_out,
             default=[],
         )
         # W607-T -- the verdict synthesis is the only purely-arithmetic
         # substrate here, but a corrupted graph (len(G) == 0 while
         # dependents is non-empty) would still emit a usable verdict --
-        # the wrap is precautionary, not load-bearing. Default mirrors
-        # the leaf-symbol verdict shape so the envelope can still emit.
+        # the wrap is precautionary. Keep synthesis failures distinct
+        # from a valid zero.
         verdict, reach_pct = _run_check(
             "verdict_synthesis",
             _impact_verdict,
@@ -959,7 +1042,7 @@ def impact_cmd(ctx, name, hops, depth, max_callers, timeout):
             len(G),
             affected_count=total_symbols,
             affected_files_count=total_files,
-            default=("No dependents — safe to change", 0.0),
+            default=("Impact verdict unavailable", 0.0),
         )
         if cap_applied:
             # W335/W342 Pattern-3a — the verdict COUNT above is the honest
@@ -1259,6 +1342,9 @@ def impact_cmd(ctx, name, hops, depth, max_callers, timeout):
             return
 
         click.echo(f"VERDICT: {verdict}\n")
+        for warning in _w607t_warnings_out:
+            if warning.startswith("impact_indirect_refs_failed:"):
+                click.echo(f"Indirect reference scan incomplete. {warning}", err=True)
         # W335/W342 Pattern-3a — report the HONEST uncapped totals (agree with
         # preflight) and disclose the display cap so the counts never silently
         # contradict the peer command. "100 of 1847 affected symbols (capped)".

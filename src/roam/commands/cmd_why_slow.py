@@ -1,9 +1,9 @@
 """Find runtime hotspots — symbols with high call_count and/or high p99 latency.
 
-Reads from the ``runtime_stats`` table (populated by ``roam trace-ingest``)
-and ranks symbols by a runtime-cost score:
+Reads from the ``runtime_stats`` table (populated by ``roam ingest-trace``)
+and ranks individual observations by a runtime-cost score:
 
-    score = log10(call_count + 1) * (p99_latency_ms or 1)
+    score = log10(call_count + 1) * (p99_latency_ms if known, else 1)
 
 Optionally filters to symbols touched by a git diff so a CI step can
 gate "is this PR slowing down a hot path?"
@@ -43,18 +43,15 @@ from roam.output.formatter import format_table, json_envelope, loc, to_json
 
 
 def _runtime_score(call_count: int, p99: float | None) -> float:
-    """Cost = log10(call_count + 1) * (p99_ms or 1).
-
-    Captures the intuition that a function called 1M times at 1ms is
-    typically a worse offender than a function called 10 times at 100ms.
-    """
+    """Rank observed latency and log volume. Use a 1 ms proxy only for missing latency."""
     if not call_count:
         return 0.0
-    p99 = p99 or 1.0
+    if p99 is None:
+        p99 = 1.0
     return math.log10(call_count + 1) * p99
 
 
-def _query_hotspots(conn, top: int, changed_files: set[str] | None):
+def _query_hotspots(conn, min_calls: int, changed_files: set[str] | None):
     """Return rows joined with symbol metadata.
 
     A row may have NULL symbol_id (trace name didn't resolve to an
@@ -79,8 +76,9 @@ def _query_hotspots(conn, top: int, changed_files: set[str] | None):
         FROM runtime_stats rs
         LEFT JOIN symbols s ON rs.symbol_id = s.id
         LEFT JOIN files f ON s.file_id = f.id
-        WHERE rs.call_count > 0
-        """
+        WHERE rs.call_count > 0 AND rs.call_count >= ?
+        """,
+        (min_calls,),
     ).fetchall()
 
     scored = []
@@ -101,11 +99,12 @@ def _query_hotspots(conn, top: int, changed_files: set[str] | None):
                 "last_seen": r["last_seen"],
                 "score": _runtime_score(r["call_count"] or 0, r["p99"]),
                 "indexed": r["symbol_id"] is not None,
+                "symbol_id": r["symbol_id"],
             }
         )
 
-    scored.sort(key=lambda x: x["score"], reverse=True)
-    return scored[:top]
+    scored.sort(key=lambda x: (-x["score"], x["file_path"], x["name"], x["source"] or ""))
+    return scored
 
 
 @roam_capability(
@@ -123,16 +122,16 @@ def _query_hotspots(conn, top: int, changed_files: set[str] | None):
     requires_index=True,
 )
 @click.command()
-@click.option("--top", default=20, type=int, help="Limit to top <N> hotspots (default 20)")
+@click.option("--top", default=20, type=click.IntRange(min=1), help="Limit to top <N> observations (default 20)")
 @click.option("--changed", is_flag=True, help="Filter to symbols in changed files (vs base branch)")
 @click.option("--base", default="HEAD~1", help="Base ref for --changed (default HEAD~1)")
 @click.option("--min-calls", default=0, type=int, help="Filter out symbols below this call_count")
 @click.pass_context
 def why_slow(ctx, top: int, changed: bool, base: str, min_calls: int):
-    """Find runtime hotspots — symbols slow under real production traffic.
+    """Rank runtime observations from imported traces.
 
-    Reads from runtime_stats. Run ``roam trace-ingest`` first to populate
-    this table from OpenTelemetry/Jaeger/Zipkin or generic CSV traces.
+    Run ``roam ingest-trace`` first with OpenTelemetry, Jaeger, Zipkin
+    or generic JSON. Sources stay separate. Check unmatched rows before editing.
     """
     json_mode = ctx.obj.get("json") if ctx.obj else False
     ensure_index()
@@ -143,8 +142,8 @@ def why_slow(ctx, top: int, changed: bool, base: str, min_calls: int):
         if total_traced == 0:
             verdict = "NO RUNTIME DATA"
             message = (
-                "No runtime data ingested. Run `roam trace-ingest <file>` "
-                "with an OpenTelemetry, Jaeger, Zipkin, or generic CSV "
+                "No positive call counts. Run `roam ingest-trace <file>` "
+                "with an OpenTelemetry, Jaeger, Zipkin, or generic JSON "
                 "trace dump to populate runtime_stats."
             )
             if json_mode:
@@ -179,7 +178,8 @@ def why_slow(ctx, top: int, changed: bool, base: str, min_calls: int):
                     if _git_error is not None:
                         _summary["git_error"] = _git_error
                         _summary["state"] = _git_error
-                        _summary["verdict"] = f"NO CHANGES (git error: {_git_error})"
+                        _summary["partial_success"] = True
+                        _summary["verdict"] = f"Changed files unavailable (git error: {_git_error})"
                     click.echo(
                         to_json(
                             json_envelope(
@@ -191,15 +191,19 @@ def why_slow(ctx, top: int, changed: bool, base: str, min_calls: int):
                     )
                     return
                 if _git_error is not None:
-                    click.echo(f"VERDICT: NO CHANGES (git error: {_git_error}) vs {base}")
+                    click.echo(f"VERDICT: Changed files unavailable (git error: {_git_error}) vs {base}")
                 else:
                     click.echo(f"VERDICT: NO CHANGES vs {base}")
                 return
 
-        hotspots = _query_hotspots(conn, top=top, changed_files=changed_files)
-        hotspots = [h for h in hotspots if h["call_count"] >= min_calls]
-
-        verdict = "OK" if not hotspots else f"{len(hotspots)} HOTSPOT(S)"
+        eligible = _query_hotspots(conn, min_calls, changed_files)
+        hotspots = eligible[:top]
+        unmatched = sum(not h["indexed"] for h in eligible)
+        verdict = "No runtime observations match the filters" if not hotspots else f"{len(hotspots)} HOTSPOT(S)"
+        if len(eligible) > top:
+            verdict += f" shown of {len(eligible)} eligible observations"
+        if unmatched:
+            verdict += f". {unmatched} eligible observations lack a matched symbol."
 
         if json_mode:
             click.echo(
@@ -210,6 +214,11 @@ def why_slow(ctx, top: int, changed: bool, base: str, min_calls: int):
                             "verdict": verdict,
                             "total_traced": total_traced,
                             "hotspots": len(hotspots),
+                            "eligible": len(eligible),
+                            "truncated": len(eligible) > top,
+                            "unmatched_observations": unmatched,
+                            "total_traced_definition": "Positive-count rows before filters, separate per trace source",
+                            "score_definition": "log10(call_count + 1) times p99 in ms, using 1 ms for missing p99",
                             "filtered_changed": changed,
                             "min_calls": min_calls,
                         },
@@ -220,7 +229,7 @@ def why_slow(ctx, top: int, changed: bool, base: str, min_calls: int):
             return
 
         click.echo(f"VERDICT: {verdict}")
-        click.echo(f"Total traced symbols: {total_traced}")
+        click.echo(f"Total runtime observations: {total_traced}")
         if changed:
             click.echo(f"Filtered to changed files vs {base}: {len(changed_files or [])}")
         click.echo()
@@ -231,11 +240,13 @@ def why_slow(ctx, top: int, changed: bool, base: str, min_calls: int):
         rows = []
         for h in hotspots:
             location = loc(h["file_path"], h["line_start"]) if h["line_start"] else h["file_path"]
-            p99 = f"{h['p99_ms']:.1f}ms" if h["p99_ms"] is not None else "—"
+            p99 = f"{h['p99_ms']:.1f}ms" if h["p99_ms"] is not None else "unknown"
             err = f"{h['error_rate'] * 100:.1f}%" if h["error_rate"] else "0%"
             rows.append(
                 [
                     h["name"][:40],
+                    h["source"] or "-",
+                    "yes" if h["indexed"] else "no",
                     f"{h['call_count']:,}",
                     p99,
                     err,
@@ -243,4 +254,4 @@ def why_slow(ctx, top: int, changed: bool, base: str, min_calls: int):
                     location[:40] if location else "",
                 ]
             )
-        click.echo(format_table(["Symbol", "Calls", "p99", "Errs", "Score", "Location"], rows))
+        click.echo(format_table(["Symbol", "Source", "Indexed", "Calls", "p99", "Errs", "Score", "Location"], rows))

@@ -377,17 +377,21 @@ def tiny_indexed(tmp_path, monkeypatch):
     return proj
 
 
-def test_pr_analyze_empty_diff_input(tmp_path, tiny_indexed, cli_runner):
-    """Empty diff file must produce a SAFE / no-changes verdict, not crash."""
+@pytest.mark.parametrize("content", ["", "  \n"])
+def test_pr_analyze_empty_diff_input(tmp_path, tiny_indexed, cli_runner, content):
+    """An empty external patch must never select unrelated working tree edits."""
+    (tiny_indexed / "src" / "main.py").write_text("def add(a, b):\n    return a - b\n")
     diff_path = tmp_path / "empty.diff"
-    diff_path.write_text("")
+    diff_path.write_text(content)
     result = invoke_cli(cli_runner, ["pr-analyze", "--input", str(diff_path)], json_mode=True)
-    # Empty diff is benign — exit 0, verdict in safe territory.
-    assert result.exit_code in (0, 5)
+    assert result.exit_code == 0
     payload = _json.loads(result.output)
     summary = payload.get("summary") or {}
-    # Empty input → ai_likelihood 0 — verdict shouldn't be BLOCK from that alone.
     assert summary.get("ai_likelihood") == 0
+    assert summary.get("state") == "no_changes"
+    assert summary["verdict"].split()[0] == "NOCHANGES"
+    assert payload["pr_prep"]["diff"]["summary"]["changed_files"] == 0
+    assert payload["pr_prep"]["diff"]["blast_radius"] == []
 
 
 def test_pr_analyze_with_nonexistent_rules_file(tmp_path, tiny_indexed, cli_runner):

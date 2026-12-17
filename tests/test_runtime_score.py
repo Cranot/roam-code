@@ -37,6 +37,18 @@ def _add(conn, sid, calls, p99, err):
     conn.commit()
 
 
+@pytest.mark.parametrize("order", [1, -1])
+def test_one_symbol_and_bulk_choose_the_same_observation(order):
+    conn = sqlite3.connect(":memory:")
+    conn.execute(
+        "CREATE TABLE runtime_stats (symbol_id INTEGER, call_count INTEGER, p99_latency_ms REAL, error_rate REAL)"
+    )
+    for args in [(1, 1, 1, 0), (1, 9999, 1000, 0)][::order]:
+        _add(conn, *args)
+    assert runtime_score(conn, 1) == runtime_score_max_for_symbols(conn, [1]) == 0.9
+    conn.close()
+
+
 class TestRuntimeScore:
     def test_no_row_returns_zero(self):
         conn = _make_runtime_db()

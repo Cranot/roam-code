@@ -157,7 +157,9 @@ def test_detector_version_returns_override_when_present():
 
     # nested-lookup was tightened in migration 51 — override registered.
     assert detector_version("nested-lookup") != "1.0.0"
-    assert detector_version("nested-lookup") == "1.1.0"
+    assert detector_version("nested-lookup") == "2.0.0"
+    # Python call locations can explicitly fall back to symbol_start.
+    assert detector_version("io-in-loop") == "4.0.0"
 
 
 # ---------------------------------------------------------------------------

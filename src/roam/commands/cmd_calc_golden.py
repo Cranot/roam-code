@@ -8,9 +8,9 @@ a candidate implementation against the corpus **cent-exact** — via a named
 rounding rule or any external runner (one process, JSONL on stdio).
 
 This is characterization testing for money math: the corpus is the exogenous
-deterministic oracle (no model calls, no judges). ``check`` exits 5 on any
-cent-level breach OR when zero cases were replayed on a non-empty corpus (a
-silent oracle is treated as a failing oracle, never a passing one).
+deterministic oracle (no model calls, no judges). ``check`` exits 5 for a
+mismatch, incomplete comparison, empty corpus or failed runner. An explicit
+sample only checks the selected rows.
 
 SARIF is deliberately NOT emitted: corpus extraction/audit/replay is an oracle
 pipeline, not a per-violation static finding stream; results ride the JSON
@@ -29,6 +29,8 @@ Usage::
 
 from __future__ import annotations
 
+import re
+from collections import Counter
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
@@ -38,6 +40,7 @@ from roam.capability import roam_capability
 from roam.index.golden_calc import (
     RULE_SEMANTICS,
     RULES,
+    GoldenCase,
     audit_corpus,
     check_with_rule,
     check_with_runner,
@@ -45,7 +48,9 @@ from roam.index.golden_calc import (
     iter_records,
     parse_derivations,
     parse_mapping,
+    predict,
     read_corpus,
+    resolve_rate,
     write_corpus,
 )
 from roam.output.formatter import json_envelope, to_json
@@ -197,6 +202,74 @@ def extract(ctx, source, inputs_spec, expect_spec, bucket_by, derive_spec, where
         click.echo(f"  {bucket}: {n}")
 
 
+def _net_probe(
+    domain: tuple[str, str, str],
+    cases: list[GoldenCase],
+    report: dict,
+    base_key: str,
+    rate_key: str,
+    target_key: str,
+    rate_map: dict[str, str] | None,
+) -> dict:
+    """Split exact-fit net rules in ascending cent order within the declared domain."""
+    low, high, rate_input = domain
+    rate_text = rate_map.get(rate_input.strip(), "") if rate_map is not None else rate_input
+    # Bound coefficients so Decimal multiplication is exact at default precision.
+    if not all(re.fullmatch(r"[0-9]{1,12}(?:\.[0-9]{1,2})?", s) for s in (low, high)) or not re.fullmatch(
+        r"[0-9]{1,5}(?:\.[0-9]{1,8})?", rate_text
+    ):
+        raise click.UsageError(
+            "probe domain needs nonnegative amounts (12 integer digits, 2 decimals max) "
+            "and a rate or mapped percent (5 integer digits, 8 decimals max)"
+        )
+    first, last = int(Decimal(low) * 100), int(Decimal(high) * 100)
+    if not first <= last < first + 10_000:
+        raise click.UsageError("probe domain requires MIN <= MAX with at most 10,000 inclusive cent values")
+    pct = Decimal(rate_text)
+    probe = {
+        "state": "unavailable",
+        "min": low,
+        "max": high,
+        "rate_input": rate_input,
+        "rate_pct": str(pct),
+        "order": "ascending_inclusive_cents",
+        "cases_supplied": len(cases),
+        "tested": 0,
+    }
+    if len(report["buckets"]) != 1 or report["cases_evaluated"] != len(cases):
+        return {**probe, "reason": "provide one nonempty bucket with all cases evaluated"}
+    probe["bucket"] = report["buckets"][0]["bucket"]
+    if base_key == rate_key or any(base_key in c.derived or rate_key in c.derived for c in cases):
+        return {**probe, "reason": "provide distinct, independent base and rate inputs"}
+    # Percentages are rounded for display. One missed case can still display 100%.
+    rules = list(RULES)
+    for case in cases:
+        rate = resolve_rate(case, rate_key, rate_map)
+        base = Decimal(str(case.inputs[base_key]))
+        observed = Decimal(str(case.expect[target_key]))
+        if rate is None or not all(v.is_finite() for v in (base, rate, observed)):
+            return {**probe, "reason": "provide finite values for every observation"}
+        rules = [r for r in rules if predict(r, base, rate) == observed]
+        if not rules:
+            break
+    probe["rules"] = rules
+    if len(rules) < 2:
+        return {**probe, "state": "no_tie"}
+    for cents in range(first, last + 1):
+        net = Decimal(cents).scaleb(-2)
+        predictions = {r: str(predict(r, net, pct)) for r in rules}
+        probe["tested"] += 1
+        if len(set(predictions.values())) > 1:
+            return {
+                **probe,
+                "state": "proposed",
+                "inputs": {base_key: str(net), rate_key: rate_input},
+                "target": target_key,
+                "predictions": predictions,
+            }
+    return {**probe, "state": "no_split"}
+
+
 @calc_golden.command("audit")
 @click.argument("corpus", type=click.Path(exists=True, dir_okay=False))
 @click.option("--base", "base_key", required=True, help="Input case_key holding the net base (e.g. net).")
@@ -210,8 +283,16 @@ def extract(ctx, source, inputs_spec, expect_spec, bucket_by, derive_spec, where
     help="Input case_key holding a tax-inclusive gross (e.g. from --derive gross=net+vat); "
     "enables the gross-inclusive second-path families (vat_from_gross / net_from_gross).",
 )
+@click.option(
+    "--probe-net",
+    nargs=3,
+    metavar="MIN MAX RATE",
+    help="For one net-only bucket, try valid nonnegative amounts in ascending cents, inclusive "
+    "(10,000 maximum), at one fixed percentage or mapped code. Suggest the first disagreement among "
+    "rules matching every observation. Supply only inputs valid for this bucket.",
+)
 @click.pass_context
-def audit(ctx, corpus, base_key, rate_key, target_key, rate_map_spec, gross_key):
+def audit(ctx, corpus, base_key, rate_key, target_key, rate_map_spec, gross_key, probe_net):
     """Which calculation shape + rounding rule best explains each bucket? (+ residuals)."""
     json_mode = ctx.obj.get("json") if ctx.obj else False
     token_budget = ctx.obj.get("budget", 0) if ctx.obj else 0
@@ -222,9 +303,10 @@ def audit(ctx, corpus, base_key, rate_key, target_key, rate_map_spec, gross_key)
     role_keys = {"net": base_key}
     if gross_key:
         role_keys["gross"] = gross_key
-    report = audit_corpus(
-        cases, base_key, rate_key, target_key, rate_map=_parse_rate_map(rate_map_spec), role_keys=role_keys
-    )
+    if probe_net and gross_key:
+        raise click.UsageError("--probe-net supports net-only audits. Omit --gross for a net-only comparison.")
+    rate_map = _parse_rate_map(rate_map_spec)
+    report = audit_corpus(cases, base_key, rate_key, target_key, rate_map=rate_map, role_keys=role_keys)
     ev = report["cases_evaluated"]
     unex_net = report["unexplained_by_best_rule"]
     unex_best_fam = report["unexplained_by_best_family"]
@@ -238,6 +320,23 @@ def audit(ctx, corpus, base_key, rate_key, target_key, rate_map_spec, gross_key)
         f"{unex_union} by NO family rule at all [{', '.join(report['families_fitted'])}]"
     )
     facts = [f"{ev} cases scanned", f"{unex_union} residual cases found", f"{len(report['buckets'])} buckets"]
+    if probe_net:
+        probe = _net_probe(probe_net, cases, report, base_key, rate_key, target_key, rate_map)
+        report["net_probe"] = probe
+        if probe["state"] == "unavailable":
+            report["partial_success"] = True
+            message = f"Net probe unavailable, {probe['reason']}"
+        elif probe["state"] == "no_tie":
+            message = f"{len(probe['rules'])} net rules fit every case. No tie to test"
+        elif probe["state"] == "no_split":
+            message = f"Tied net rules agree on all {probe['tested']} tested inputs in the probe domain"
+        else:
+            message = (
+                f"Try {base_key}={probe['inputs'][base_key]} at {probe['rate_pct']}%. "
+                f"Obtain an independent {target_key} value"
+            )
+        verdict += f". {message}"
+        facts.insert(0, message)
     if json_mode:
         click.echo(
             to_json(
@@ -251,6 +350,10 @@ def audit(ctx, corpus, base_key, rate_key, target_key, rate_map_spec, gross_key)
         )
         return
     click.echo(f"VERDICT: {verdict}")
+    if probe_net and probe["state"] == "proposed":
+        click.echo("  Predictions only. " + ", ".join(f"{r}={v}" for r, v in probe["predictions"].items()))
+    elif probe_net and probe["state"] == "no_split":
+        click.echo("  Tied rules " + ", ".join(probe["rules"]))
     for b in report["buckets"]:
         click.echo(
             f"\n  bucket {b['bucket']}: {b['cases']} cases — best {b['best_family']} "
@@ -294,15 +397,15 @@ def audit(ctx, corpus, base_key, rate_key, target_key, rate_map_spec, gross_key)
     help="(runner mode) seconds before the runner is killed.",
 )
 @click.option(
-    "--sample", type=click.IntRange(min=0), default=0, help="Deterministic stride-sample N cases (0 = full corpus)."
+    "--sample", type=click.IntRange(min=0), default=0, help="Check at most N rows by stride (0 = full corpus)."
 )
 @click.pass_context
 def check(ctx, corpus, rule, base_key, rate_key, target_key, rate_map_spec, runner, tolerance, runner_timeout, sample):
-    """Replay the corpus against an oracle; exit 5 on any cent-level breach.
+    """Compare selected rows within tolerance. Exit 5 on mismatch or incomplete evidence.
 
-    Liveness: zero replayed cases on a non-empty corpus exits 5, and in runner
-    mode ANY unanswered case (missing > 0) also exits 5 — a runner that
-    silently drops the hard buckets must never read green.
+    Rule mode checks the named target. Runner mode checks every expected
+    numeric field and requires a successful runner exit. A sample result
+    applies only to the selected rows. Omit --sample to check the full corpus.
     """
     json_mode = ctx.obj.get("json") if ctx.obj else False
     token_budget = ctx.obj.get("budget", 0) if ctx.obj else 0
@@ -312,14 +415,25 @@ def check(ctx, corpus, rule, base_key, rate_key, target_key, rate_map_spec, runn
         tol = Decimal(tolerance)
     except InvalidOperation as exc:
         raise click.UsageError(f"--tolerance {tolerance!r} is not a decimal number") from exc
-    if tol < 0:
-        raise click.UsageError("--tolerance must be >= 0")
+    if not tol.is_finite() or tol < 0:
+        raise click.UsageError("--tolerance must be finite and >= 0")
     try:
         cases = read_corpus(corpus)
     except (ValueError, KeyError, TypeError) as exc:
         raise click.UsageError(f"malformed corpus {corpus}: {exc}") from exc
-    if sample and len(cases) > sample:
-        stride = -(-len(cases) // sample)  # ceil: spans the whole corpus (no untested tail)
+    if any(
+        not isinstance(c.inputs, dict)
+        or not isinstance(c.expect, dict)
+        or not isinstance(c.bucket, str)
+        or type(c.id) is not int
+        for c in cases
+    ):
+        raise click.UsageError("Each case needs an integer id, string bucket and inputs and expect objects.")
+    corpus_total = len(cases)
+    bucket_totals: Counter[str] = Counter()
+    if sample and corpus_total > sample:
+        bucket_totals = Counter(c.bucket for c in cases)
+        stride = -(-corpus_total // sample)
         cases = cases[::stride]
     if rule:
         if not (base_key and rate_key and target_key):
@@ -333,28 +447,50 @@ def check(ctx, corpus, rule, base_key, rate_key, target_key, rate_map_spec, runn
 
         result = check_with_runner(cases, shlex.split(runner), tolerance=tol, timeout=runner_timeout)
         oracle = f"runner:{runner}"
-    is_runner = bool(runner.strip())
-    gate_failed = (
-        result.failed > 0
-        or (result.replayed == 0 and result.total > 0)
-        or (is_runner and result.missing > 0)  # partial oracle = failing oracle
-    )
+    for name, count in bucket_totals.items():
+        bucket = result.bucket(name)
+        bucket["omitted"] = count - bucket["total"]
+    omitted = corpus_total - result.total
+    scope = f"sample {result.total} of {corpus_total}" if omitted else f"{corpus_total} selected"
+    runner_failed = bool(result.runner_exit_code)
+    incomplete = not result.total or result.replayed != result.total or runner_failed
+    gate_failed = incomplete or result.failed > 0
     pass_pct = round(100.0 * result.passed / result.replayed, 2) if result.replayed else 0.0
-    verdict = (
-        f"{result.passed}/{result.replayed} replayed of {result.total} cases cent-exact ({pass_pct}%) vs {oracle}"
-        f"{f'; {result.missing} case(s) never answered' if is_runner and result.missing else ''}"
-        f"{'; GATE FAILED' if gate_failed else ''}"
-        f"{'; LIVENESS: 0 cases replayed' if result.replayed == 0 and result.total > 0 else ''}"
+    limits = []
+    if not result.total:
+        limits.append("empty corpus")
+    if result.invalid:
+        limits.append(f"{result.invalid} invalid")
+    if result.missing:
+        limits.append(f"{result.missing} unanswered")
+    if runner_failed:
+        limits.append(f"runner exit {result.runner_exit_code}")
+    fields = f"target {target_key!r}" if rule else "all expected fields"
+    compared = (
+        f"{result.passed}/{result.replayed} compared cases within tolerance {tol}"
+        if result.replayed
+        else "no comparable cases"
     )
+    verdict = f"{'GATE FAILED. ' if gate_failed else ''}{scope}, {fields}, {compared} vs {oracle}"
+    if incomplete:
+        verdict += ". Incomplete comparison (" + ", ".join(limits) + ")"
     facts = [
-        f"{result.replayed} cases ran",
-        f"{result.failed} failures found",
-        f"{result.total} cases scanned",
+        verdict,
+        f"{result.failed} mismatches found",
+        f"{omitted} cases omitted",
     ]
     summary = {
         "verdict": verdict,
         "oracle": oracle,
         "total": result.total,
+        "corpus_total": corpus_total,
+        "sampled": bool(omitted),
+        "omitted": omitted,
+        "full_corpus_checked": not omitted and not incomplete,
+        "partial_success": incomplete,
+        "invalid": result.invalid,
+        "tolerance": str(tol),
+        **({"target": target_key} if rule else {"runner_exit_code": result.runner_exit_code}),
         "replayed": result.replayed,
         "passed": result.passed,
         "failed": result.failed,
@@ -380,8 +516,9 @@ def check(ctx, corpus, rule, base_key, rate_key, target_key, rate_map_spec, runn
         return
     click.echo(f"VERDICT: {verdict}")
     for bucket, b in sorted(result.buckets.items()):
-        flag = "" if b["passed"] == b["replayed"] else "  <- FAILURES"
-        click.echo(f"  {bucket}: {b['passed']}/{b['replayed']}{flag}")
+        details = ", ".join(f"{n} {field}" for field in ("invalid", "missing", "omitted") if (n := b[field]))
+        flag = "  <- FAILURES" if b["failed"] else ""
+        click.echo(f"  {bucket}: {b['passed']}/{b['replayed']} compared" + (f", {details}" if details else "") + flag)
     for f in result.failures[:10]:
         click.echo(f"  FAIL id={f['id']} bucket={f['bucket']} {f['deltas']}")
     ctx.exit(_EXIT_GATE if gate_failed else 0)

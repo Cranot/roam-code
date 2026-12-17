@@ -124,16 +124,21 @@ def _diff_for_commit(sha: str, *, root: Path | None = None) -> str:
         return ""
 
 
-def _critique_diff(diff_text: str) -> dict:
+def _critique_diff(diff_text: str, *, subject: str = "") -> dict:
     """Run roam critique --json on a diff (in-process)."""
     if not diff_text.strip():
         return {"summary": {}}
     from roam.cli import cli
 
     runner = CliRunner()
-    result = runner.invoke(cli, ["--json", "critique"], input=diff_text, catch_exceptions=False)
+    # Without an explicit intent, critique reads the subject at HEAD, even
+    # when the diff belongs to a different commit.
+    result = runner.invoke(cli, ["--json", "critique", f"--intent={subject}"], input=diff_text, catch_exceptions=False)
     try:
-        return _json.loads(result.output) if result.output else {"summary": {}}
+        payload = _json.loads(result.stdout)
+        if result.exit_code not in (0, 5) or not isinstance(payload, dict) or not payload.get("summary"):
+            return {"summary": {}, "_parse_error": True}
+        return payload
     except _json.JSONDecodeError:
         return {"summary": {}, "_parse_error": True}
 
@@ -141,11 +146,14 @@ def _critique_diff(diff_text: str) -> dict:
 def _summarize_finding_count(critique_payload: dict) -> tuple[int, int, int]:
     """Return (high, medium, low) counts from a critique envelope."""
     summary = critique_payload.get("summary") or {}
-    high = int(summary.get("high_severity_findings") or summary.get("high_severity_total") or summary.get("high") or 0)
-    # medium / low aren't always exposed; default to total minus high.
+    breakdown = critique_payload.get("severity_breakdown") or {}
+    legacy = summary.get("high_severity_findings") or summary.get("high_severity_total") or summary.get("high") or 0
+    high = int(summary.get("high_severity", breakdown.get("high", legacy)))
+    low = int(breakdown.get("low", 0))
+    # Older producers only exposed a total and a high count.
     total = int(summary.get("findings") or summary.get("total") or 0)
-    medium = max(0, total - high)
-    return high, medium, 0
+    medium = int(breakdown.get("medium", max(0, total - high - low)))
+    return high, medium, low
 
 
 def _short_finding_summary(critique_payload: dict, *, max_kinds: int = 3) -> list[str]:
@@ -457,6 +465,7 @@ def postmortem_cmd(ctx, commit_range: str, limit: int, show_n: int):
     commits_with_findings = 0
     total_high = 0
     total_medium = 0
+    total_low = 0
 
     # W607-DR -- extract_commit_fields boundary. Wraps per-commit dict
     # field extraction so a malformed commit row (KeyError, AttributeError
@@ -477,13 +486,13 @@ def postmortem_cmd(ctx, commit_range: str, limit: int, show_n: int):
     # _summarize_finding_count that raise on integer arithmetic) surfaces
     # a marker rather than crashing the loop. Floor returns the current
     # running totals unchanged so the loop continues with no double-count.
-    def _accumulate_counts(_total_high, _total_medium, _commits_with_findings, _high, _medium) -> tuple[int, int, int]:
-        _new_high = _total_high + _high
-        _new_medium = _total_medium + _medium
-        _new_with_findings = _commits_with_findings
-        if _high + _medium > 0:
-            _new_with_findings = _commits_with_findings + 1
-        return (_new_high, _new_medium, _new_with_findings)
+    def _accumulate_counts(_total_high, _total_medium, _commits_with_findings, _high, _medium, _low, _total_low):
+        return (
+            _total_high + _high,
+            _total_medium + _medium,
+            _commits_with_findings + int(_high + _medium + _low > 0),
+            _total_low + _low,
+        )
 
     # Progress chrome MUST go to stderr — click.progressbar defaults to stdout,
     # which corrupts `roam --json postmortem > out.json` (the label lands as the
@@ -522,8 +531,20 @@ def postmortem_cmd(ctx, commit_range: str, limit: int, show_n: int):
                 "classify_failure",
                 _critique_diff,
                 diff_text,
+                subject=_fields["subject"],
                 default={"summary": {}},
             ) or {"summary": {}}
+            check_status = critique.get("check_status") or {}
+            if not diff_text.strip():
+                _w607an_warnings_out.append(f"postmortem_no_visible_patch:{_fields['short_sha']}")
+            elif (
+                critique.get("_parse_error")
+                or critique.get("partial_success")
+                or (critique.get("summary") or {}).get("partial_success")
+            ):
+                gaps = [f"{name}={state}" for name, state in check_status.items() if state != "ran"]
+                detail = ", ".join(gaps) or "critique output incomplete"
+                _w607an_warnings_out.append(f"postmortem_critique_incomplete:{_fields['short_sha']}:{detail}")
             _counts = _run_check_an(
                 "aggregate_by_phase",
                 _summarize_finding_count,
@@ -539,9 +560,11 @@ def postmortem_cmd(ctx, commit_range: str, limit: int, show_n: int):
                 commits_with_findings,
                 high,
                 medium,
-                default=(total_high, total_medium, commits_with_findings),
-            ) or (total_high, total_medium, commits_with_findings)
-            total_high, total_medium, commits_with_findings = _accum
+                _low,
+                total_low,
+                default=(total_high, total_medium, commits_with_findings, total_low),
+            ) or (total_high, total_medium, commits_with_findings, total_low)
+            total_high, total_medium, commits_with_findings, total_low = _accum
             kinds = (
                 _run_check_an(
                     "compute_root_cause",
@@ -560,13 +583,15 @@ def postmortem_cmd(ctx, commit_range: str, limit: int, show_n: int):
                     "date": _fields["date"],
                     "high": high,
                     "medium": medium,
+                    "low": _low,
+                    "check_status": check_status,
                     "kinds": kinds,
                 }
             )
 
     # Rank: high-first, then medium, then total
     def _rank_commits(rows):
-        rows.sort(key=lambda c: (-c["high"], -c["medium"], -(c["high"] + c["medium"])))
+        rows.sort(key=lambda c: (-c["high"], -c["medium"], -c["low"]))
         return rows
 
     per_commit = (
@@ -626,7 +651,7 @@ def postmortem_cmd(ctx, commit_range: str, limit: int, show_n: int):
         _scanned = len(_commits) if _commits is not None else 0
         return (
             f"{_commits_with_findings} of {_scanned} commits would have surfaced findings "
-            f"({_total_high} high, {_total_medium} medium total)"
+            f"({_total_high} high, {_total_medium} medium, {total_low} low)"
         )
 
     verdict = _run_check_cv(
@@ -691,6 +716,7 @@ def postmortem_cmd(ctx, commit_range: str, limit: int, show_n: int):
             "commits_with_findings": _pred_fields["commits_with_findings"],
             "total_high": _pred_fields["total_high"],
             "total_medium": _pred_fields["total_medium"],
+            "total_low": total_low,
             # W607-CV: surface score_classify result on the envelope so
             # consumers can read the run state without re-deriving from
             # raw counts.
@@ -745,6 +771,8 @@ def postmortem_cmd(ctx, commit_range: str, limit: int, show_n: int):
                 list(_w607an_warnings_out) + list(_w607cv_warnings_out) + list(_w607dr_warnings_out)
             )
         if _combined_warnings_out:
+            summary_payload["verdict"] = "Incomplete replay. " + summary_payload["verdict"]
+            summary_payload["run_state"] = "DEGRADED"
             summary_payload["warnings_out"] = list(_combined_warnings_out)
             summary_payload["partial_success"] = True
             envelope_kwargs["warnings_out"] = list(_combined_warnings_out)
@@ -800,7 +828,8 @@ def postmortem_cmd(ctx, commit_range: str, limit: int, show_n: int):
     # marker rather than crashing the CLI before any per-commit detail.
     # Floor: the literal "postmortem completed" verdict (LAW 6).
     def _render_verdict_line(_verdict) -> None:
-        click.echo(f"VERDICT: {_verdict}")
+        prefix = "Incomplete replay. " if _w607an_warnings_out or _w607cv_warnings_out or _w607dr_warnings_out else ""
+        click.echo(f"VERDICT: {prefix}{_verdict}")
 
     _run_check_dr(
         "render_verdict_line",
@@ -824,12 +853,12 @@ def postmortem_cmd(ctx, commit_range: str, limit: int, show_n: int):
     def _format_top_hits(_per_commit, _show_n) -> None:
         click.echo(f"Top {min(_show_n, len(_per_commit))} hits:")
         for c in _per_commit[:_show_n]:
-            if c["high"] + c["medium"] == 0:
+            if c["high"] + c["medium"] + c["low"] == 0:
                 continue
             kinds_str = " — " + ", ".join(c["kinds"]) if c["kinds"] else ""
             click.echo(
                 f"  {c['short_sha']}  ({c['date']})  {c['subject'][:50]:<50s}  "
-                f"high={c['high']} med={c['medium']}{kinds_str}"
+                f"high={c['high']} med={c['medium']} low={c['low']}{kinds_str}"
             )
 
     _run_check_dr(

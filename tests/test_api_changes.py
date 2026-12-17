@@ -54,8 +54,44 @@ def _make_api_project(tmp_path, initial_code):
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize(("filename", "attrs"), [("Widget.vue", ' lang="ts"'), ("Widget.svelte", "")])
+def test_component_change_compares_real_scripts(tmp_path, cli_runner, monkeypatch, filename, attrs):
+    """The working tree and the Git side must use matching script and component rules."""
+    stable = "export function stay() { return 2 }\n"
+    old = "export function retired() { return 1 }\n"
+    header = f"<!-- <script>export function fake() {{}}</script> -->\n<script{attrs}>\n"
+    end = "</script>\n"
+    proj = _make_api_project(tmp_path, {filename: header + stable + old + end})
+    monkeypatch.chdir(proj)
+    (proj / "src" / filename).write_text(header + stable + end)
+    out, rc = index_in_process(proj)
+    assert rc == 0, out
+    result = invoke_cli(cli_runner, ["api-changes", "--base", "HEAD", "--severity", "info"], cwd=proj, json_mode=True)
+    data = parse_json_output(result, "api-changes")
+    assert result.exit_code == 0
+    assert data["summary"]["breaking_count"] == 1, data["changes"]
+    assert len(data["changes"]) == 1
+    assert "retired" in str(data["changes"][0])
+
+
 class TestRemovedSymbols:
     """Test detection of removed public symbols."""
+
+    @pytest.mark.parametrize(
+        "args,collection",
+        [(["api-changes", "--base", "HEAD"], "changes"), (["breaking", "HEAD"], "removed")],
+    )
+    def test_removed_file_cannot_borrow_a_matching_suffix(self, tmp_path, cli_runner, monkeypatch, args, collection):
+        source = "def serve(value): return value\n"
+        proj = _make_api_project(tmp_path, {"api.py": source, "other/src/api.py": source, "keep.py": source})
+        monkeypatch.chdir(proj)
+        (proj / "src/api.py").unlink()
+        (proj / "src/keep.py").write_text(source.replace("return value", "return 2"))
+        out, rc = index_in_process(proj)
+        assert rc == 0, out
+        data = parse_json_output(invoke_cli(cli_runner, args, cwd=proj, json_mode=True), args[0])
+        assert [row["file"] for row in data[collection]] == ["src/api.py"], data
+        assert "serve" in str(data[collection])
 
     def test_removed_function(self, tmp_path, cli_runner, monkeypatch):
         """Removing a public function should be detected as BREAKING."""
@@ -118,6 +154,27 @@ class TestRemovedSymbols:
 
 class TestSignatureChanges:
     """Test detection of changed function signatures."""
+
+    @pytest.mark.parametrize(
+        "args,collection",
+        [(["api-changes", "--base", "HEAD"], "changes"), (["breaking", "HEAD"], "signature_changed")],
+    )
+    def test_text_identifies_the_change_beyond_a_shared_prefix(
+        self, tmp_path, cli_runner, monkeypatch, args, collection
+    ):
+        prefix = "def adversarial(ctx, staged, commit_range, severity, fail_on_critical, "
+        proj = _make_api_project(tmp_path, {"review.py": prefix + "fmt): pass\n"})
+        monkeypatch.chdir(proj)
+        (proj / "src/review.py").write_text(prefix + "output_format): pass\n")
+        out, rc = index_in_process(proj)
+        assert rc == 0, out
+        data = parse_json_output(invoke_cli(cli_runner, args, cwd=proj, json_mode=True), args[0])
+        (change,) = data[collection]
+        assert "fmt" in change["old_signature"] and "output_format" in change["new_signature"]
+        result = invoke_cli(cli_runner, args, cwd=proj)
+        assert result.exit_code == 0, result.output
+        assert "fmt" in result.stdout and "output_format" in result.stdout, result.stdout
+        assert "adversarial" in result.stdout
 
     def test_added_required_param(self, tmp_path, cli_runner, monkeypatch):
         """Adding a required parameter should be BREAKING."""

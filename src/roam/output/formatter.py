@@ -225,6 +225,23 @@ def format_signature(sig: str | None, max_len: int = 80) -> str:
     return sig
 
 
+def format_signature_change(old: str | None, new: str | None, display: Callable[[str | None], str]) -> tuple[str, str]:
+    """Keep the caller's labels unless they conceal a change in the stored signatures."""
+    before, after = display(old), display(new)
+    if before != after or (old or "") == (new or ""):
+        return before, after
+
+    left, right = old or "", new or ""
+    pivot = len(os.path.commonprefix((left, right)))
+    start, stop = max(0, pivot - 16), pivot + 32
+
+    def excerpt(raw: str) -> str:
+        # Show a bounded window even for multiline signatures and long shared prefixes.
+        return f"{before} [first difference at character {pivot + 1}, near {raw[start:stop]!r}]"
+
+    return excerpt(left), excerpt(right)
+
+
 def format_edge_kind(kind: str) -> str:
     return kind.replace("_", " ")
 
@@ -1688,6 +1705,10 @@ def stamp_query_index_freshness(out: dict, freshness: QueryIndexFreshness, *, co
         and ((freshness.stale and query_read_index()) or query_is_stale_sensitive(command))
     ):
         summary["partial_success"] = True
+        # Commands such as impact also expose a top-level mirror. Freshness
+        # is evaluated after their own analysis has populated both fields.
+        if "partial_success" in out:
+            out["partial_success"] = True
     else:
         summary.setdefault("partial_success", False)
 
@@ -1779,10 +1800,14 @@ def json_envelope(
     *,
     uncapped: bool = False,
     persist_response: bool = True,
+    allow_cache: bool = True,
     include_index_metadata: bool = True,
     **payload,
 ) -> dict:
     """Wrap command output in a self-describing envelope.
+
+    Set allow_cache=False for caller-supplied data that can change independently
+    of the index. Apply this restriction before projection, including compact mode.
 
     Every ``roam --json <cmd>`` call should use this to produce consistent
     top-level keys that downstream tools (CI, dashboards, AI agents) can
@@ -1824,6 +1849,8 @@ def json_envelope(
 
     compact = _compact_json_envelope_or_none(command, summary, payload)
     if compact is not None:
+        if not allow_cache:
+            compact.setdefault("_meta", {}).update(cacheable=False, cache_ttl_s=0)
         if freshness is not None:
             stamp_query_index_freshness(compact, freshness, command=command)
         mark_index_stale_refusal(compact)
@@ -1845,6 +1872,8 @@ def json_envelope(
         stamp_query_index_freshness(out, freshness)
     _add_agent_contract(out, summary, explicit_contract)
     _stamp_response_meta(out, command)
+    if not allow_cache:
+        out["_meta"].update(cacheable=False, cache_ttl_s=0)
     mark_index_stale_refusal(out)
 
     # Best-effort side-car write to `.roam/responses/` so `pr-bundle
@@ -1860,6 +1889,33 @@ def json_envelope(
     if persist_response:
         _write_response_to_responses_dir(out)
     return _apply_envelope_budget(_project_if_requested(out), budget, uncapped=uncapped)
+
+
+def aggregate_envelope(command: str, summary: dict, counts: dict) -> dict:
+    """Fixed aggregate transport. Callers must supply only safe, closed fields.
+
+    Omit identity, timing and automatic sidecars. Keep the whole denominator
+    in compact and agent modes too. Projections are incompatible with this view.
+    """
+    if _active_projection_expressions():
+        raise ValueError("Aggregate reports require the complete summary")
+    envelope = json_envelope(
+        command,
+        summary=summary,
+        counts=counts,
+        persist_response=False,
+        allow_cache=False,
+        include_index_metadata=False,
+        uncapped=True,
+    )
+    return {
+        "command": envelope["command"],
+        "schema": ENVELOPE_SCHEMA_NAME,
+        "schema_version": ENVELOPE_SCHEMA_VERSION,
+        "_meta": {key: envelope["_meta"][key] for key in ("cacheable", "cache_ttl_s")},
+        "summary": {key: envelope["summary"][key] for key in summary},
+        "counts": envelope["counts"],
+    }
 
 
 def _envelope_index_status() -> QueryIndexFreshness | None:

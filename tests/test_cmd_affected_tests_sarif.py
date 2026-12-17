@@ -1,8 +1,8 @@
 """W1160: SARIF projection for ``roam affected-tests`` output.
 
 The killer signal for affected-tests is *which tests cover the changed
-symbol/file* and *how directly* they cover it. Six kinds project onto
-six closed-enum SARIF rule ids, each with a severity so a CI
+symbol/file* and *how directly* they cover it. Seven kinds project onto
+seven closed-enum SARIF rule ids, each with a severity so a CI
 consumer (GitHub Code Scanning, code-scanning APIs) can triage by
 distance from the change:
 
@@ -16,6 +16,7 @@ distance from the change:
   the changed symbol's module.
 - ``affected-tests/cli-possible`` (defaultLevel ``note``): the analysis
   cannot rule out that the test runs the changed command.
+- ``affected-tests/file-input`` (defaultLevel ``note``): possible path input.
 - ``affected-tests/colocated`` (defaultLevel ``note``): test file shares
   a directory with a changed source file (filename convention only).
 
@@ -49,7 +50,7 @@ def test_empty_tests_produces_valid_sarif_with_zero_results() -> None:
     assert "runs" in doc and len(doc["runs"]) == 1
     run = doc["runs"][0]
     assert run["results"] == []
-    # The rule catalogue is always present (closed enum of 6 rules).
+    # The rule catalogue is always present (closed enum of 7 rules).
     rules = run["tool"]["driver"]["rules"]
     rule_ids = {r["id"] for r in rules}
     assert rule_ids == {
@@ -58,6 +59,7 @@ def test_empty_tests_produces_valid_sarif_with_zero_results() -> None:
         "affected-tests/transitive",
         "affected-tests/module-import",
         "affected-tests/cli-possible",
+        "affected-tests/file-input",
         "affected-tests/colocated",
     }
 

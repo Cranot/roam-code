@@ -562,6 +562,20 @@ def _source_context_for_target_disambiguation(
         source_sym = _call_source(source_name, source_file, line, file_symbols, symbols_by_qualified, symbols_by_name)
         if source_sym is None:
             return None, ""  # The file symbol is materialized only for a resolved edge.
+    elif kind == "type_ref" and source_name and source_file.endswith((".java", ".cs")):
+        # A qualified source distinguishes two methods on one line. The
+        # short-name table cannot resolve Display.show, and picking the
+        # last declaration on that line can silently swap their consumers.
+        owners = [
+            s
+            for s in symbols_by_qualified.get(source_name, ())
+            if s.get("file_path") == source_file
+            and line is not None
+            and (s.get("line_start") or 0) <= line <= (s.get("line_end") or 0)
+        ]
+        if len(owners) != 1:
+            return None  # Missing owner or overloads with overlapping source ranges.
+        source_sym = owners[0]
     else:
         source_sym = _best_match(source_name, source_file, symbols_by_name)
         if source_sym is None:
@@ -918,8 +932,10 @@ def resolve_references(
     visible_symbols = {}
     for name, candidates in symbols_by_name.items():
         for sym in candidates:
-            if sym.get("is_python_local") or (
-                sym.get("kind") == "method" and sym["file_path"].endswith((".py", ".pyi"))
+            if (
+                sym.get("is_python_local")
+                or (sym.get("kind") == "method" and sym["file_path"].endswith((".py", ".pyi")))
+                or (sym.get("kind") in {"class", "interface", "struct", "enum"} and sym["file_path"].endswith(".cs"))
             ):
                 local_targets[sym["file_path"], sym.get("line_start"), name] = sym
             if not sym.get("is_python_local"):
@@ -1064,6 +1080,19 @@ def _resolve_standard(
     (W1260 / W1257-audit).
     """
     from roam.index.parser import detect_language
+
+    if kind in {"call", "reference"} and "." in target_name and source_file.lower().endswith(".php"):
+        # PHP emits Namespace\Class.method, while the declared method uses
+        # backslashes throughout. A property can share the same qualified name.
+        methods = [
+            s
+            for s in symbols_by_qualified.get(target_name.replace(".", "\\"), ())
+            if s.get("kind") == "method" and s.get("file_path", "").lower().endswith(".php")
+        ]
+        if len(methods) != 1:
+            return None
+        modifiers = (methods[0].get("signature") or "").partition("function")[0].split()
+        return methods[0] if "static" in modifiers else None
 
     if kind in {"call", "reference", "import"} and detect_language(source_file) in {
         "javascript",
@@ -1229,8 +1258,11 @@ def _standard_target_key(ref: dict, source_parent: str) -> _StandardTargetKey:
         ref.get("receiver_base_import_path"),
         ref.get("binding_import_path"),
         ref.get("binding_export"),
+        ref.get("binding_namespace"),
         ref.get("local_target_line"),
         ref.get("python_base_module"),
+        ref.get("python_import_module"),
+        ref.get("python_constructor_module"),
     )
 
 
@@ -1452,6 +1484,19 @@ def _precompute_standard_targets_for_precise_reuse(
         if std_key in hoisted_standard_targets:
             continue
         local_line = ref.get("local_target_line")
+        if "python_import_module" in ref and (
+            kind != "import"
+            or any(s.get("kind") in {"class", "function"} for s in symbols_by_name.get(target_name, ()))
+        ):
+            hoisted_standard_targets[std_key] = python_classes.resolve(
+                source_file, ref["python_import_module"], target_name, allow_function=True
+            )
+            continue
+        if "python_constructor_module" in ref and len(symbols_by_name.get(target_name, ())) > 1:
+            declared = python_classes.resolve(source_file, ref["python_constructor_module"], target_name)
+            if declared is not None:
+                hoisted_standard_targets[std_key] = declared
+                continue
         if "python_base_module" in ref:
             hoisted_standard_targets[std_key] = python_classes.resolve(
                 source_file, ref["python_base_module"], target_name
@@ -1462,7 +1507,7 @@ def _precompute_standard_targets_for_precise_reuse(
             continue
         if "binding_import_path" in ref:
             path = modules.module_path(source_file, ref["binding_import_path"])
-            targets = modules.resolve(path, ref["binding_export"]) or []
+            targets = modules.resolve(path, ref["binding_export"], namespace=ref.get("binding_namespace")) or []
             hoisted_standard_targets[std_key] = targets[0] if len(targets) == 1 else None
             continue
         if "receiver" in ref:

@@ -78,22 +78,61 @@ def runtime_score(
     than raising, so the reranker can call this for every candidate
     without a separate "is hot?" check.
     """
-    row = conn.execute(
-        "SELECT call_count, p99_latency_ms, error_rate FROM runtime_stats WHERE symbol_id = ? LIMIT 1",
+    # Sources can describe overlapping traffic. Use the strongest individual
+    # observation just like the bulk path, independent of ingestion order.
+    rows = conn.execute(
+        "SELECT call_count, p99_latency_ms, error_rate FROM runtime_stats WHERE symbol_id = ?",
         (symbol_id,),
-    ).fetchone()
-    if not row:
-        return 0.0
-
-    return round(
-        _score_from_metrics(
-            float(row[0] or 0),
-            float(row[1] or 0),
-            float(row[2] or 0),
-            log_baseline=log_baseline,
-        ),
-        4,
     )
+    scores = (
+        _score_from_metrics(float(calls or 0), float(p99 or 0), float(error or 0), log_baseline=log_baseline)
+        for calls, p99, error in rows
+    )
+    return round(max(scores, default=0.0), 4)
+
+
+def runtime_observations(conn: sqlite3.Connection, symbol_ids: list[int] | None = None) -> dict[int, dict]:
+    """Keep one intact observation per matched symbol, with its source and denominator.
+
+    Compare the same score used in retrieval. Break ties by volume, latency,
+    errors and source. A source may be another export of the same workload.
+    Combining its counts or percentiles would require independent windows.
+    """
+    from roam.db.connection import batched_in
+
+    fields = (
+        "symbol_id",
+        "symbol_name",
+        "file_path",
+        "trace_source",
+        "call_count",
+        "p50_latency_ms",
+        "p99_latency_ms",
+        "error_rate",
+        "otel_db_system",
+        "otel_db_operation",
+        "otel_db_statement_type",
+    )
+    sql = "SELECT " + ", ".join(fields) + " FROM runtime_stats WHERE symbol_id "
+    if symbol_ids is None:
+        rows = conn.execute(sql + "IS NOT NULL")
+    else:
+        rows = batched_in(conn, sql + "IN ({ph})", list(dict.fromkeys(symbol_ids)))
+    best = {}
+    priorities = {}
+    for row in rows:
+        item = dict(zip(fields, row))
+        sid = item["symbol_id"]
+        calls = item["call_count"] or 0
+        p99 = item["p99_latency_ms"] or 0
+        error = item["error_rate"] or 0
+        priority = (_score_from_metrics(calls, p99, error), calls, p99, error, item["trace_source"] or "")
+        if sid not in best or priority > priorities[sid]:
+            item["observation_count"] = best[sid]["observation_count"] if sid in best else 0
+            best[sid] = item
+            priorities[sid] = priority
+        best[sid]["observation_count"] += 1
+    return best
 
 
 def runtime_score_max_for_symbols(
@@ -181,32 +220,13 @@ def _compute_hotspots(conn: sqlite3.Connection) -> list[dict]:
 
     Returns a list of hotspot dicts sorted by runtime rank.
     """
-    # Get runtime stats joined with symbol info
-    runtime_rows = conn.execute(
-        "SELECT rs.symbol_id, rs.symbol_name, rs.file_path, "
-        "rs.call_count, rs.p50_latency_ms, rs.p99_latency_ms, rs.error_rate "
-        "FROM runtime_stats rs "
-        "ORDER BY rs.call_count DESC"
-    ).fetchall()
-
-    if not runtime_rows:
+    observations = runtime_observations(conn)
+    if not observations:
         return []
 
-    # Build runtime ranking (1-based)
-    runtime_ranked = []
-    for rank, row in enumerate(runtime_rows, 1):
-        runtime_ranked.append(
-            {
-                "symbol_id": row[0],
-                "symbol_name": row[1],
-                "file_path": row[2],
-                "call_count": row[3],
-                "p50_latency_ms": row[4],
-                "p99_latency_ms": row[5],
-                "error_rate": row[6],
-                "runtime_rank": rank,
-            }
-        )
+    runtime_ranked = sorted(observations.values(), key=lambda row: (-(row["call_count"] or 0), row["symbol_id"]))
+    for rank, row in enumerate(runtime_ranked, 1):
+        row["runtime_rank"] = rank
 
     static_scores = _static_scores_with_bounded_io(
         conn,
@@ -261,6 +281,8 @@ def _compute_hotspots(conn: sqlite3.Connection) -> list[dict]:
                 "runtime_rank": runtime_rank,
                 "classification": classification,
                 "runtime_stats": {
+                    "trace_source": item["trace_source"],
+                    "observation_count": item["observation_count"],
                     "call_count": item["call_count"],
                     "p50_latency_ms": item["p50_latency_ms"],
                     "p99_latency_ms": item["p99_latency_ms"],

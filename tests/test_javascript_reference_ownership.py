@@ -30,6 +30,362 @@ def test_issue_136_no_phantom_edge(project_factory, target):
     assert not [e for e in edges(project) if e[4] == target], edges(project)
 
 
+@pytest.mark.parametrize("language", ["typescript", "tsx", "vue"])
+def test_inline_import_types_keep_positions_and_runtime_imports(language):
+    from pathlib import Path
+
+    from roam.commands.changed_files import parse_source_with_grammar
+    from roam.index.parser import parse_file
+    from roam.languages.registry import get_extractor
+
+    text = """// αβ
+type Rows = import(
+  './a'
+).Row[]
+interface Model {
+  item: import('./b').Box<import('./c').Row>
+  ext: import('vue').Ref<Rows>
+}
+function run(v: ReturnType<typeof import('./d').build>) {
+  return import('./lazy').then(load)
+}
+const selected = ref<import('./a').Row>(load())
+const quoted = "import('./fake').Ghost[]"
+// type Phantom = import('./fake').Foo[]
+const other = obj.import('./fake').Ghost
+type Nested = import('./b').Space.Row
+"""
+    if language == "vue":
+        text = '<template>π</template><script setup lang="ts">' + text + "</script>"
+    raw = text.replace("\n", "\r\n").encode()
+    file = {"typescript": "f.ts", "tsx": "f.tsx", "vue": "f.vue"}[language]
+    for tree, source, effective in [
+        parse_file(Path(file), language, source=raw),
+        parse_source_with_grammar(raw, language),
+    ]:
+        assert not tree.root_node.has_error
+        assert len(raw) == len(source)
+        assert b"import(\r\n  './a'" in source
+        extractor = get_extractor(language)
+        symbols = extractor.extract_symbols(tree, source, file)
+        assert any(s["name"] == "Rows" and "import(" in s["signature"] for s in symbols)
+        refs = extractor.extract_references(tree, source, file)
+        typed = [r for r in refs if r["kind"] == "type_ref"]
+        assert [(r["line"], r["binding_import_path"], r["binding_export"]) for r in typed if "binding_export" in r] == [
+            (4, "./a", "Row"),
+            (6, "./b", "Box"),
+            (6, "./c", "Row"),
+            (7, "vue", "Ref"),
+            (9, "./d", "build"),
+            (12, "./a", "Row"),
+        ]
+        assert [r["target_name"] for r in typed if "binding_export" not in r] == ["Rows"]
+        calls = [r["target_name"] for r in refs if r["kind"] == "call"]
+        assert calls == ["then", "ref", "load", "import"]
+        assert [r["target_name"] for r in refs if r["kind"] == "module_import"].count("./lazy") == 1
+        assert all(r["target_name"] not in {"$", "i", "Ghost", "Space", "Foo"} for r in refs)
+
+
+def test_inline_import_types_require_type_context_and_complete_repair():
+    from roam.commands.changed_files import parse_source_with_grammar
+    from roam.languages.registry import get_extractor
+
+    for raw in (
+        b"const value = import('./api').answer; const other = typeof import('./api').answer",
+        b"const value = a < import('./api').answer && b > (c)",
+        b"const value = import('./api').then(run); const fake = /import('fake').Ghost/",
+    ):
+        tree, source, _ = parse_source_with_grammar(raw, "typescript")
+        assert tree.root_node.text == raw
+        refs = get_extractor("typescript").extract_references(tree, source, "f.ts")
+        assert not [r for r in refs if r["kind"] == "type_ref"]
+    bad = b"type Rows = import('./a').Row[]\nconst broken = ;\n"
+    tree, _, _ = parse_source_with_grammar(bad, "typescript")
+    assert tree.root_node.has_error
+    assert tree.root_node.text == bad
+
+
+def test_inline_import_types_resolve_by_module_and_export(project_factory, monkeypatch):
+    import json
+
+    from click.testing import CliRunner
+
+    from roam.cli import cli
+
+    project = project_factory(
+        {
+            "src/a.ts": "export interface Row { code: string }\nexport function build() { return 1 }\n",
+            "src/b.ts": "export interface Row { title: string }\n",
+            "src/other.ts": "export interface Ref { code: number }\nexport type Missing = string\n",
+            "src/barrel.ts": "export type { Row as Renamed } from './b'\n",
+            "src/usage.ts": (
+                "export type First = import('@/a').Row[]\n"
+                "export type Second = import('./b').Row\n"
+                "export type Third = import('./barrel').Renamed\n"
+                "export type External = import('vue').Ref<string>\n"
+                "export type Wrong = import('./a').Missing\n"
+                "export function render(v: ReturnType<typeof import('./a').build>) { return v }\n"
+            ),
+            "src/App.vue": (
+                '<template>Δ</template>\n<script setup lang="ts">\n'
+                "const rows = ref<import('./b').Row>(fetchRows())\n</script>\n"
+            ),
+        }
+    )
+    typed = [e for e in edges(project) if e[3] == "type_ref"]
+    assert {(e[1], e[2], e[4], e[5]) for e in typed} == {
+        ("First", 1, "Row", "src/a.ts"),
+        ("Second", 2, "Row", "src/b.ts"),
+        ("Third", 3, "Row", "src/b.ts"),
+        ("render", 6, "build", "src/a.ts"),
+        ("rows", 3, "Row", "src/b.ts"),
+    }
+    assert not [e for e in edges(project) if e[3:5] == ("call", "build")]
+    monkeypatch.chdir(project)
+    result = CliRunner().invoke(cli, ["--json", "uses", "build"])
+    assert result.exit_code == 0, result.output
+    assert [row["name"] for row in json.loads(result.stdout)["consumers"]["type_ref"]] == ["render"]
+
+
+def test_generic_payloads_walk_named_tuples_and_callback_types():
+    from tree_sitter_language_pack import get_parser
+
+    from roam.languages.typescript_lang import TypeScriptExtractor
+
+    source = b"""import type { Item as Row } from './models'
+const emit = defineEmits<{
+    change: [target: Row, other?: Row[]]
+    (e: 'open', item: Row): void
+    close(item: Row): Row
+    key: keyof Row
+    title: Row['title']
+    complete: (arg: Row) => Row
+    hidden: <Row>(value: Row) => Row
+    masked<Row>(arg: Row): Row;
+    <Row>(e: 'shadow', item: Row): Row
+    Row: [Row: string]
+}>()
+"""
+    tree = get_parser("typescript").parse(source)
+    assert not tree.root_node.has_error
+    refs = TypeScriptExtractor().extract_references(tree, source, "emit.ts")
+    typed = [ref for ref in refs if ref["kind"] == "type_ref"]
+    assert [r["line"] for r in typed] == [3, 3, 4, 5, 5, 6, 7, 8, 8]
+    assert all(r["binding_import_path"] == "./models" and r["binding_export"] == "Item" for r in typed)
+
+
+def test_type_import_and_typeof_keep_separate_targets_in_the_same_module(project_factory):
+    project = project_factory(
+        {
+            "models.ts": (
+                "export type Result = { value: number }\n"
+                "export const Result = { value: 42 }\n"
+                "export interface OnlyType { value: string }\n"
+                "export const onlyValue = 7\n"
+            ),
+            "barrel.ts": "export * from './models'\n",
+            "use.ts": (
+                "import type { Result as Model } from './barrel'\n"
+                "export type Shape = import('./barrel').Result\n"
+                "export type Value = typeof import('./barrel').Result\n"
+                "export const selected = ref<Model>()\n"
+                "export type NoValue = typeof import('./models').OnlyType\n"
+                "export type NoType = import('./models').onlyValue\n"
+            ),
+        }
+    )
+    with sqlite3.connect(project / ".roam/index.db") as conn:
+        targets = conn.execute(
+            "SELECT s.name, t.name, t.line_start FROM edges e JOIN symbols s ON s.id=e.source_id "
+            "JOIN symbols t ON t.id=e.target_id WHERE e.kind = 'type_ref' ORDER BY e.line"
+        ).fetchall()
+    assert targets == [("Shape", "Result", 1), ("Value", "Result", 2), ("selected", "Result", 1)]
+
+
+def test_import_then_type_reexport_preserves_both_aliases_and_cycles(project_factory):
+    project = project_factory(
+        {
+            "src/models.ts": "export interface Item { tag: string }\n",
+            "src/query.ts": "import type { Item as Local } from '@/models'\nexport type { Local as Row }\n",
+            "src/service.ts": "import { type Row } from './query'\nexport { type Row }\n",
+            "src/other.ts": "export interface Row { title: string }\nexport interface Loop {}\n",
+            "src/cycle.ts": "import type { Loop } from './loop'\nexport type { Loop }\n",
+            "src/loop.ts": "import type { Loop } from './cycle'\nexport type { Loop }\n",
+            "src/use.ts": (
+                "import type { Row as Selected } from './service'\n"
+                "export const selection = ref<Selected | null>()\n"
+                "export type Loaded = import('./query').Row[]\n"
+                "export type Lost = import('./cycle').Loop\n"
+            ),
+        }
+    )
+    typed = [e for e in edges(project) if e[0] == "src/use.ts" and e[3] == "type_ref"]
+    assert {(e[1], e[2], e[4], e[5]) for e in typed} == {
+        ("selection", 2, "Item", "src/models.ts"),
+        ("Loaded", 3, "Item", "src/models.ts"),
+    }
+
+
+@pytest.mark.parametrize("language", ["typescript", "tsx"])
+def test_generic_loader_type_query_preserves_real_dynamic_call(language):
+    from roam.commands.changed_files import parse_source_with_grammar
+    from roam.languages.registry import get_extractor
+
+    source = (
+        b"mock('./api', async (original) => ({\n"
+        b"  ...(await original<typeof import('./api')>()),\n"
+        b"  use: () => import('./live'),\n"
+        b"}))\n"
+        b"async function build() {\n"
+        b"  const actual = await original<typeof import('./copy')>()\n"
+        b"  return { ...actual, value: read() }\n}\n"
+    )
+    tree, raw, _ = parse_source_with_grammar(source, language)
+    assert not tree.root_node.has_error
+    assert raw == source
+    refs = get_extractor(language).extract_references(tree, raw, "driver.ts")
+    assert [(r["target_name"], r["line"]) for r in refs if r["kind"] == "module_import"] == [("./live", 3)]
+    assert any(r["target_name"] == "read" and r["line"] == 7 for r in refs)
+    assert all(r["target_name"] not in {"$", "i"} for r in refs)
+    broken, _, _ = parse_source_with_grammar(source + b"const broken = ;", language)
+    assert broken.root_node.has_error
+
+
+def test_inline_instantiated_typeof_uses_value_namespace():
+    from roam.commands.changed_files import parse_source_with_grammar
+    from roam.languages.typescript_lang import TypeScriptExtractor
+
+    source = (
+        b"type Builder = typeof import('./x').make<string>\n"
+        b"type Shape = import('./x').make<string>\n"
+        b"type Outer = typeof import('./x').make<import('./other').Item[]>\n"
+    )
+    tree, _, _ = parse_source_with_grammar(source, "typescript")
+    assert not tree.root_node.has_error
+    refs = TypeScriptExtractor().extract_references(tree, source, "usage.ts")
+    assert [(r["target_name"], r["binding_namespace"]) for r in refs if r["kind"] == "type_ref"] == [
+        ("make", "value"),
+        ("make", "type"),
+        ("make", "value"),
+        ("Item", "type"),
+    ]
+    assert not [r for r in refs if r["kind"] == "call"]
+
+
+def test_inline_type_import_keeps_the_enclosing_function(project_factory):
+    project = project_factory(
+        {
+            "src/models.ts": "export interface Item { tag: string }\n",
+            "src/usage.ts": (
+                "export const options = 0\n"
+                "export function build() {\n"
+                "  const options = ref<import('./models').Item[]>()\n"
+                "  return options\n"
+                "}\n"
+            ),
+        }
+    )
+    typed = [e for e in edges(project) if e[3] == "type_ref"]
+    assert typed == [("src/usage.ts", "build", 3, "type_ref", "Item", "src/models.ts")]
+
+
+def test_generic_invocations_emit_bound_type_references_once():
+    from tree_sitter_language_pack import get_parser
+
+    from roam.languages.typescript_lang import TypeScriptExtractor
+
+    source = b"""import type { Item as Row } from './models'
+interface Local { title: string }
+const state = ref<ReadonlyArray<Row> | null>(load())
+const index = new Map<string, Local[]>()
+const settings = defineProps<{ items?: Array<Row>, active: Local }>()
+function wrap<Row>() {
+  return build<Row>(read())
+}
+function local() {
+  type Row = number
+  return ref<Row>(0)
+}
+const missing = ref<Unbound>()
+const compare = left < middle && middle > right
+"""
+    tree = get_parser("typescript").parse(source)
+    assert not tree.root_node.has_error
+    refs = TypeScriptExtractor().extract_references(tree, source, "app.ts")
+    types = [r for r in refs if r["kind"] == "type_ref"]
+    assert [(r["source_name"], r["target_name"], r["line"]) for r in types] == [
+        ("state", "Row", 3),
+        ("index", "Local", 4),
+        ("settings", "Row", 5),
+        ("settings", "Local", 5),
+    ]
+    assert types[0]["binding_import_path"] == "./models"
+    assert types[0]["binding_export"] == "Item"
+    assert [r["target_name"] for r in refs if r["kind"] == "call"] == [
+        "ref",
+        "load",
+        "Map",
+        "defineProps",
+        "build",
+        "read",
+        "ref",
+        "ref",
+    ]
+
+
+@pytest.mark.parametrize("language", ["javascript", "typescript"])
+def test_immediately_invoked_factory_preserves_both_argument_lists(language):
+    from tree_sitter_language_pack import get_parser
+
+    from roam.languages.registry import get_extractor
+
+    source = b"const result = build(load())(save())"
+    tree = get_parser(language).parse(source)
+    refs = get_extractor(language).extract_references(tree, source, "app.js")
+    assert [ref["target_name"] for ref in refs if ref["kind"] == "call"] == ["build", "load", "save"]
+
+
+def test_generic_invocations_link_vue_and_ts_consumers(project_factory, monkeypatch):
+    import json
+
+    from click.testing import CliRunner
+
+    from roam.cli import cli
+
+    project = project_factory(
+        {
+            "models.ts": "export interface Item { code: string }\n",
+            "other.ts": "export interface Row { title: string }\n",
+            "App.vue": (
+                '<template><main /></template>\n<script setup lang="ts">\n'
+                "import type { Item as Row } from './models'\n"
+                "const props = defineProps<{ items: Row[] }>()\n"
+                "const selected = ref<Row | null>(null)\n"
+                "</script>\n"
+            ),
+            "cache.ts": (
+                "import type { Item as Row } from './models'\n"
+                "const cache = new Map<string, Row>()\n"
+                "const erased = ref<Unbound>()\n"
+                "const factory = createStore<Row>({})()\n"
+            ),
+            "decoy.ts": "export interface Unbound { title: string }\n",
+        }
+    )
+    refs = [e for e in edges(project) if e[3] == "type_ref"]
+    assert {(e[0], e[1], e[2], e[4], e[5]) for e in refs} == {
+        ("App.vue", "props", 4, "Item", "models.ts"),
+        ("App.vue", "selected", 5, "Item", "models.ts"),
+        ("cache.ts", "cache", 2, "Item", "models.ts"),
+        ("cache.ts", "factory", 4, "Item", "models.ts"),
+    }
+    monkeypatch.chdir(project)
+    result = CliRunner().invoke(cli, ["--json", "uses", "Item"])
+    assert result.exit_code == 0, result.output
+    consumers = json.loads(result.stdout)["consumers"]["type_ref"]
+    assert sorted(row["name"] for row in consumers) == ["cache", "factory", "props", "selected"]
+
+
 CONTROLS = [
     (
         {

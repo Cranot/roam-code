@@ -99,7 +99,7 @@ def _compute_surprise(conn, change_fids):
         pattern_set = {m["file_id"] for m in members}
 
         intersection = len(change_set & pattern_set)
-        union = len(change_set | pattern_set)
+        union = len(change_set) + len(pattern_set) - intersection
         if union > 0:
             jaccard = intersection / union
             if jaccard > max_jaccard:

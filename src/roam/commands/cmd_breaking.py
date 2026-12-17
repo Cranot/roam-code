@@ -29,6 +29,9 @@ from roam.commands.changed_files import (
     git_show_at_ref as _git_show,
 )
 from roam.commands.changed_files import (
+    indexed_symbols_for_path as _get_current_symbols,
+)
+from roam.commands.changed_files import (
     parse_source_with_grammar as _parse_source_bytes,
 )
 from roam.commands.resolve import ensure_index
@@ -36,6 +39,7 @@ from roam.db.connection import find_project_root, open_db
 from roam.output.formatter import (
     abbrev_kind,
     format_signature,
+    format_signature_change,
     json_envelope,
     to_json,
 )
@@ -243,46 +247,8 @@ def _compare_file(
 
 
 # ---------------------------------------------------------------------------
-# Current DB symbol lookup
+# Compare the two endpoints
 # ---------------------------------------------------------------------------
-
-
-def _get_current_symbols(conn, file_path: str) -> list[dict]:
-    """Fetch current symbols for *file_path* from the index DB.
-
-    Returns dicts with the same keys as the extractor output so
-    ``_compare_file`` can work uniformly.
-    """
-    row = conn.execute("SELECT id FROM files WHERE path = ?", (file_path,)).fetchone()
-    if not row:
-        # Try LIKE match
-        row = conn.execute(
-            "SELECT id FROM files WHERE path LIKE ? LIMIT 1",
-            (f"%{file_path}",),
-        ).fetchone()
-    if not row:
-        return []
-
-    file_id = row["id"]
-    rows = conn.execute(
-        "SELECT name, qualified_name, kind, signature, line_start, line_end, "
-        "visibility, is_exported FROM symbols WHERE file_id = ?",
-        (file_id,),
-    ).fetchall()
-
-    return [
-        {
-            "name": r["name"],
-            "qualified_name": r["qualified_name"],
-            "kind": r["kind"],
-            "signature": r["signature"],
-            "line_start": r["line_start"],
-            "line_end": r["line_end"],
-            "visibility": r["visibility"],
-            "is_exported": bool(r["is_exported"]),
-        }
-        for r in rows
-    ]
 
 
 def collect_breaking_changes(conn, root, changed, base_ref, head_ref=None):
@@ -529,8 +495,7 @@ def breaking(ctx, target):
         click.echo("SIGNATURE CHANGED:")
         for s in all_sig_changed:
             kind = abbrev_kind(s["kind"])
-            old_sig = _display_sig(s["old_signature"])
-            new_sig = _display_sig(s["new_signature"])
+            old_sig, new_sig = format_signature_change(s["old_signature"], s["new_signature"], _display_sig)
             loc = f"{s['file']}:{s['line']}" if s.get("line") else s["file"]
             click.echo(f"  {kind} {old_sig} -> {new_sig}    {loc}")
         click.echo()

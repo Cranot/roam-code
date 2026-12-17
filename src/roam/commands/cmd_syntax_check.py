@@ -84,6 +84,23 @@ def _extract_error_context(source: bytes, node) -> str:
     return "(syntax error)"
 
 
+def _paired_vue_component(end_tag) -> bool:
+    """The HTML grammar can treat <Input> as a void element before a Vue slot."""
+    name = end_tag.named_children[0].text
+    if not name[:1].isupper():
+        return False
+    sibling = end_tag.prev_named_sibling
+    while sibling is not None:
+        if sibling.type == "erroneous_end_tag" and sibling.named_children[0].text == name:
+            return False
+        if sibling.type == "element" and sibling.named_child_count == 1:
+            tag = sibling.named_children[0]
+            if tag.type == "start_tag" and tag.named_child_count and tag.named_children[0].text == name:
+                return True
+        sibling = sibling.prev_named_sibling
+    return False
+
+
 def check_syntax(file_path: str, source: bytes, tree) -> list[dict]:
     """Walk a tree-sitter AST and collect ERROR / MISSING nodes.
 
@@ -95,7 +112,12 @@ def check_syntax(file_path: str, source: bytes, tree) -> list[dict]:
         return errors
 
     def _visit(node):
-        if node.type == "ERROR" or node.is_missing:
+        # Vue/HTML can recover mismatched closing tags with a named node
+        # even when root_node.has_error is false.
+        mismatched = node.type == "erroneous_end_tag"
+        if mismatched and str(file_path).lower().endswith(".vue") and _paired_vue_component(node):
+            return
+        if node.type == "ERROR" or mismatched or node.is_missing:
             line = node.start_point[0] + 1
             col = node.start_point[1] + 1
             errors.append(
@@ -113,6 +135,49 @@ def check_syntax(file_path: str, source: bytes, tree) -> list[dict]:
 
     _visit(tree.root_node)
     return errors
+
+
+def _vue_cast_markup(file_path, source, tree, parser, typescript):
+    """Retry Vue markup only for a valid generic cast misread as a tag.
+
+    Keep interpolation delimiters and the rest of the template intact.
+    Never mask an unchecked expression or a malformed TypeScript cast.
+    """
+    masked = bytearray(source)
+    pending = [node for node in tree.root_node.named_children if node.type == "template_element"]
+    changed = False
+    while pending:
+        node = pending.pop()
+        if not node.is_error or node.text != b"{{":
+            pending.extend(child for child in node.named_children if child.has_error)
+            continue
+        start = node.end_byte
+        newline = source.find(b"\n", start)
+        end = source.find(b"}}", start, newline if newline >= 0 else len(source))
+        if end < 0:
+            continue
+        expression = source[start:end]
+        if b" as " not in expression or b"<" not in expression:
+            continue
+        root = typescript.parse(b"(" + expression + b")").root_node
+        if root.has_error or root.named_child_count != 1:
+            continue
+        # The added '(' shifts the parsed byte offsets by one.
+        nodes = [root]
+        while nodes:
+            part = nodes.pop()
+            if part.type == "as_expression":
+                target = part.named_children[-1]
+                if target.type == "generic_type":
+                    args = target.child_by_field_name("type_arguments")
+                    if args is not None:
+                        a, b = start + args.start_byte - 1, start + args.end_byte - 1
+                        masked[a:b] = b" " * (b - a)
+                        changed = True
+            nodes.extend(part.named_children)
+    if changed:
+        return check_syntax(file_path, source, parser.parse(bytes(masked)))
+    return None
 
 
 def _parse_file_for_syntax(file_path: str) -> dict | None:
@@ -173,11 +238,57 @@ def _parse_file_for_syntax(file_path: str) -> dict | None:
         retried = reparse_without_import_types(source, grammar)
         if retried is not None:
             errors = check_syntax(file_path, source, retried)
-    return {
-        "path": file_path.replace("\\", "/"),
-        "language": language,
-        "errors": errors,
-    }
+    result = {"path": file_path.replace("\\", "/"), "language": language, "errors": errors}
+    if language in {"vue", "svelte"}:
+        # The outer grammar checks markup but treats script bodies as raw
+        # text. Keep its diagnostics and check each inline script separately.
+        from roam.languages.js_imports import script_regions_with_offsets
+
+        markup_errors = len(errors)
+        typed_parser = None
+        checked = 0
+        incomplete = False
+        for body, script_lang, row, start, _ in script_regions_with_offsets(source, language):
+            if script_lang == "external":
+                continue
+            if script_lang == "unsupported":
+                incomplete = True
+                continue
+            try:
+                script_parser = get_parser(script_lang)
+                script_tree = script_parser.parse(body)
+            except (LanguageNotFoundError, LookupError, ValueError):
+                incomplete = True
+                continue
+            if script_tree is None:
+                incomplete = True
+                continue
+            checked += 1
+            if script_lang in {"typescript", "tsx"}:
+                typed_parser = script_parser
+            if not script_tree.root_node.has_error:
+                continue
+            from roam.parser_pack import reparse_without_import_types
+
+            retried = reparse_without_import_types(body, script_lang)
+            col = start - source.rfind(b"\n", 0, start) - 1
+            for error in check_syntax(file_path, body, retried if retried is not None else script_tree):
+                if error["line"] == 1:
+                    error["column"] += col
+                if error["end_line"] == 1:
+                    error["end_col"] += col
+                error["line"] += row
+                error["end_line"] += row
+                errors.append(error)
+        if markup_errors and language == "vue" and typed_parser is not None:
+            markup = _vue_cast_markup(file_path, source, tree, parser, typed_parser)
+            if markup is not None:
+                errors[:markup_errors] = markup
+        if incomplete:
+            if not checked and not errors:
+                return None
+            result["script_check_incomplete"] = True
+    return result
 
 
 def _get_changed_files() -> list[str]:
@@ -299,7 +410,8 @@ def syntax_check(ctx, paths, changed):
     # Disclose them instead of letting `total_files` silently undercount and
     # the verdict claim "clean".
     all_skipped = total_files == 0 and skipped > 0
-    partial_success = skipped > 0
+    incomplete_scripts = [r["path"] for r in results if r.get("script_check_incomplete")]
+    partial_success = skipped > 0 or bool(incomplete_scripts)
 
     # Name the stand-in-grammar share of the skip so it cannot be read as
     # "unsupported file type, nothing of yours was in scope".
@@ -327,6 +439,8 @@ def syntax_check(ctx, paths, changed):
         if skipped > 0:
             verdict += f", {skipped} skipped -- unparseable/unsupported{stand_in_note}"
 
+    if incomplete_scripts:
+        verdict += f", incomplete script checks in {len(incomplete_scripts)} files"
     if json_mode:
         summary = {
             "verdict": verdict,
@@ -340,6 +454,8 @@ def syntax_check(ctx, paths, changed):
         if partial_success:
             summary["files_skipped"] = skipped
             summary["partial_success"] = True
+            if incomplete_scripts:
+                summary["incomplete_script_files"] = incomplete_scripts
             if stand_in_skipped > 0:
                 summary["files_skipped_stand_in_grammar"] = stand_in_skipped
                 summary["incomplete_reasons"] = ["grammar_is_stand_in"]

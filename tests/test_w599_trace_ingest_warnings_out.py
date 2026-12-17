@@ -55,10 +55,7 @@ Closed-enum kinds (per format):
 Intentional-absence decisions (W978 + "Make fallback chains loud"):
 
   * Wrong-shape paths emit a ``_corrupt:WrongFormat`` marker —
-    misroute is an operator-grade signal (a Jaeger doc handed to the
-    OTel reader will silently produce zero rows and a SUCCESS
-    verdict; that is the silent-fallback failure mode the W599 plumb
-    is designed to disclose).
+    the CLI reports a format mismatch separately from an empty trace.
   * Empty-records paths emit a ``_empty:`` marker — cold-trace dumps
     are common and legitimate, but a programmatic caller benefits
     from being able to distinguish "no spans because file was empty"
@@ -70,12 +67,9 @@ Intentional-absence decisions (W978 + "Make fallback chains loud"):
     ``cmd_ingest_trace`` already produces structured parse-error
     envelopes. There is no silent-None path to plumb there.
 
-Caller audit: only one live caller exists per format —
-``cmd_ingest_trace.ingest_trace_cmd`` (cmd_ingest_trace.py:165). It
-catches ``(json.JSONDecodeError, OSError, ValueError)`` and surfaces a
-structured parse-error envelope via ``_emit_parse_error``. It does NOT
-thread ``warnings_out``. W599 leaves the caller unchanged — the plumb
-is read-only and additive.
+The CLI dispatches the selected reader with a warning bucket and
+surfaces parse exceptions via ``_emit_parse_error``. Auto-detection
+keeps its existing exception contract.
 
 The empty-list / wrong-shape return is PRESERVED on every drop path —
 the existing caller contract (an empty list means "no spans to ingest")
@@ -558,26 +552,12 @@ def test_per_format_symmetry_signature() -> None:
 
 
 # ===========================================================================
-# (9) Caller-side audit: cmd_ingest_trace caller is unmodified
+# (9) Caller-side audit: the CLI receives the reader's warnings
 # ===========================================================================
 
 
-def test_callers_unmodified() -> None:
-    """AST-check that the CLI caller in cmd_ingest_trace.py is unchanged.
-
-    The single live caller of the four ingesters is
-    ``cmd_ingest_trace.ingest_trace_cmd`` at cmd_ingest_trace.py:165 which
-    invokes ``ingester(conn, path)`` with positional args only. W599
-    is read-only and additive — the caller does NOT thread
-    ``warnings_out``. The audit confirms by AST:
-
-      * the call site at cmd_ingest_trace.py invokes the resolved
-        ingester via positional args only (no ``warnings_out`` kwarg).
-
-    A future refactor can opt the caller into threading the bucket;
-    this test pins the current "audit-only, caller unmodified"
-    contract.
-    """
+def test_ingester_caller_requests_reader_warnings() -> None:
+    """Keep the CLI connected to wrong-format and empty-trace evidence."""
     src_path = repo_root() / "src" / "roam" / "commands" / "cmd_ingest_trace.py"
     tree = ast.parse(src_path.read_text(encoding="utf-8"))
 
@@ -598,10 +578,7 @@ def test_callers_unmodified() -> None:
     )
     for call in ingester_calls:
         kwarg_names = [kw.arg for kw in call.keywords if kw.arg is not None]
-        assert "warnings_out" not in kwarg_names, (
-            f"caller at cmd_ingest_trace.py:{call.lineno} now threads warnings_out; "
-            f"W599 was audit-only — update this test if intentionally opted in."
-        )
+        assert "warnings_out" in kwarg_names, f"reader warning bucket missing at cmd_ingest_trace.py:{call.lineno}"
 
 
 def test_auto_detect_caller_unmodified() -> None:

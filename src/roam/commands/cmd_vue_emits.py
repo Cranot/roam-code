@@ -203,6 +203,8 @@ def _has_open_handler_binding(attrs: str) -> bool:
 
 
 def _scan(root: Path) -> dict:
+    from roam.parser_pack import LanguageNotFoundError
+
     vue_files = sorted(
         path for path in root.rglob("*.vue") if not any(part in _VUE_DIRS_TO_SKIP for part in path.parts)
     )
@@ -210,6 +212,7 @@ def _scan(root: Path) -> dict:
     scripts: dict[Path, str] = {}
     templates: dict[Path, tuple[str, int] | None] = {}
     unreadable_sources: list[str] = []
+    unavailable_scripts: list[str] = []
     for path in vue_files:
         source = read_source(path)
         if source is None:
@@ -220,7 +223,11 @@ def _scan(root: Path) -> dict:
             # partial_success in JSON, stderr in text).
             unreadable_sources.append(path.relative_to(root).as_posix())
             continue
-        processed, _ = _preprocess_vue(source)
+        try:
+            processed, _ = _preprocess_vue(source)
+        except (LanguageNotFoundError, LookupError, ValueError):
+            unavailable_scripts.append(path.relative_to(root).as_posix())
+            continue
         script = processed.decode("utf-8", errors="replace")
         emits = _extract_component_emits(script)
         if emits is not None:
@@ -272,6 +279,7 @@ def _scan(root: Path) -> dict:
         "components_scanned": len(components),
         "usages_checked": usages_checked,
         "unreadable_sources": unreadable_sources,
+        "unavailable_scripts": unavailable_scripts,
     }
 
 
@@ -315,7 +323,12 @@ def vue_emits(ctx):
     # the scan, so a zero-finding verdict is partial, not proven clean.
     # Empty bucket -> byte-identical output on the clean-and-measured path.
     warnings_out = [f"vue_emits_source_unreadable:{path}:excluded from scan" for path in result["unreadable_sources"]]
+    warnings_out.extend(
+        f"vue_emits_script_unavailable:{path}:excluded from scan" for path in result["unavailable_scripts"]
+    )
     if warnings_out:
+        verdict += f", {len(warnings_out)} Vue files skipped"
+        summary["verdict"] = verdict
         summary["partial_success"] = True
         summary["warnings_out"] = list(warnings_out)
     if json_mode:

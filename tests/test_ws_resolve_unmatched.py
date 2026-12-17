@@ -284,6 +284,10 @@ class TestResolveEnvelopeUnmatched:
         # Verdict must mention BOTH matched and unmatched counts (LAW 6).
         assert "unmatched" in summary["verdict"].lower()
         assert str(summary["matched_count"]) in summary["verdict"]
+        # A route can be registered through a helper outside the scanned group.
+        assert "404" not in summary["verdict"]
+        assert "scanned" in data["agent_contract"]["facts"][0]
+        assert all("scanned" in call["reason_detail"] for call in data["unmatched"])
 
     def test_full_match_clean_state(self, ws_full, monkeypatch):
         data = self._invoke_json(ws_full, monkeypatch)

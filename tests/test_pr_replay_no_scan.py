@@ -61,6 +61,84 @@ def test_no_scan_names_input_state(history, command, revision, state):
         assert "clean window" not in data["report_markdown"].lower()
 
 
+def test_history_preserves_actual_critique_high_and_medium_counts(tmp_path, monkeypatch):
+    """Replay the same patches that produce a real exit-5 decision."""
+    monkeypatch.chdir(tmp_path)
+    git_init(tmp_path)
+    path = tmp_path / "work.py"
+    callers = "".join(
+        f"\ndef task_{target}_{n}():\n    return {target}()\n"
+        for target, count in (("primary", 21), ("secondary", 11))
+        for n in range(count)
+    )
+    for value in (1, 2, 3):
+        path.write_text(
+            f"def primary():\n    return {value}\n\ndef secondary():\n    return {value}\n" + callers, encoding="utf-8"
+        )
+        git_commit(tmp_path)
+    out, rc = index_in_process(tmp_path)
+    assert rc == 0, out
+    runner = CliRunner()
+    persisted = runner.invoke(cli, ["--json", "clones", "--persist"])
+    assert persisted.exit_code == 0, persisted.output
+    patch = cmd_postmortem._diff_for_commit("HEAD", root=tmp_path)
+    check = runner.invoke(cli, ["--json", "critique"], input=patch)
+    assert check.exit_code == 5, check.output
+    critique = json.loads(check.stdout)
+    assert not critique["summary"]["partial_success"], critique["check_status"]
+    assert critique["summary"]["high_severity"] == 1
+    assert critique["severity_breakdown"]["medium"] == 1
+    result = runner.invoke(cli, ["--json", "pr-replay", "--range", "HEAD~2..HEAD"])
+    assert result.exit_code == 0, result.output
+    report = json.loads(result.stdout)
+    assert [(row["high"], row["medium"]) for row in report["commits"]] == [(1, 1), (1, 1)]
+    review = report["review_suggestions"]
+    assert len(review["what_review_would_have_blocked"]) == 2
+    assert review["recurring_risk_classes"][0]["class"] == "impact"
+    assert len(review["recurring_risk_classes"][0]["example_commits"]) == 2
+    assert "suggested_roam_rules_yml" not in review
+
+
+def test_partial_critique_preserves_low_severity_and_withholds_recommendation(history, monkeypatch):
+    def partial(diff, *, subject):
+        return {
+            "summary": {"high_severity": 0, "findings": 1, "partial_success": True},
+            "findings": [{"check": "intent", "severity": "low"}],
+            "severity_breakdown": {"high": 0, "medium": 0, "low": 1},
+        }
+
+    monkeypatch.setattr(cmd_postmortem, "_critique_diff", partial)
+    for n in range(2):
+        (history / "a.py").write_text(f"value = {n}\n", encoding="utf-8")
+        git_commit(history)
+    result = CliRunner().invoke(cli, ["--json", "pr-replay", "--range", "HEAD~2..HEAD"])
+    data = json.loads(result.stdout)
+    assert data["summary"]["partial_success"] is True
+    assert "incomplete" in data["summary"]["verdict"].lower()
+    assert "incomplete" in data["report_markdown"].lower()
+    assert data["review_suggestions"]["suggested_ci_gates"] == []
+    assert [(c["low"], c["medium"]) for c in data["commits"]] == [(1, 0), (1, 0)]
+
+
+def test_postmortem_uses_each_historical_subject_for_intent(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "base.py").write_text("value = 1\n", encoding="utf-8")
+    git_init(tmp_path)
+    for name, subject in (("earlier", "remove obsolete function"), ("later", "add a function")):
+        (tmp_path / f"{name}.py").write_text(f"def {name}():\n    return 3\n", encoding="utf-8")
+        git_commit(tmp_path, subject)
+    out, rc = index_in_process(tmp_path)
+    assert rc == 0, out
+    runner = CliRunner()
+    setup = runner.invoke(cli, ["clones", "--persist"])
+    assert setup.exit_code == 0, setup.output
+    result = runner.invoke(cli, ["--json", "postmortem", "HEAD~2..HEAD"])
+    assert result.exit_code == 0, result.output
+    rows = {c["subject"]: c["kinds"] for c in json.loads(result.stdout)["commits"]}
+    assert rows["add a function"] == []
+    assert rows["remove obsolete function"] == ["intent x1"]
+
+
 def test_sample_without_history_reports_partial_in_text(history):
     result = CliRunner().invoke(cli, ["pr-replay", "--tier", "sample"])
     assert "PR Replay unavailable" in result.output
@@ -91,6 +169,12 @@ def test_sample_with_nonempty_clean_range_succeeds(tmp_path, monkeypatch):
     git_commit(project)
     out, rc = index_in_process(project, "--force")
     assert rc == 0, out
+    skipped = CliRunner().invoke(cli, ["--json", "pr-replay", "--range", "HEAD~1..HEAD"])
+    incomplete = json.loads(skipped.stdout)
+    assert incomplete["summary"]["partial_success"]
+    assert "Clean window" not in incomplete["report_markdown"]
+    persisted = CliRunner().invoke(cli, ["--json", "clones", "--persist"])
+    assert persisted.exit_code == 0, persisted.output
 
     result = CliRunner().invoke(cli, ["--json", "pr-replay", "--tier", "sample", "--range", "HEAD~1..HEAD"])
     assert result.exit_code == 0, result.output

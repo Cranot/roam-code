@@ -124,6 +124,64 @@ const x = [1, 2,
 # ===========================================================================
 
 
+@pytest.mark.parametrize("ext", ["vue", "svelte"])
+def test_component_checks_typed_script_in_original_coordinates(tmp_path, ext):
+    files = {
+        f"Good.{ext}": '<script lang="ts">const n: number = 1</script>\n',
+        f"Bad.{ext}": '<script lang="ts">\nconst n: number = ;\n</script>\n',
+        f"Skipped.{ext}": '<script lang="coffee">n = 1</script>\n',
+    }
+    result = _invoke(_make_files(tmp_path, files), *files, json_mode=True)
+    data = json.loads(result.stdout)
+    assert result.exit_code == EXIT_GATE_FAILURE, data["summary"]
+    assert data["summary"]["total_files"] == 2
+    assert data["summary"]["partial_success"]
+    assert data["summary"]["files_skipped"] == 1
+    (bad,) = data["files"]
+    assert bad["path"] == f"Bad.{ext}" and bad["language"] == ext
+    assert bad["errors"][0]["line"] == 2
+
+
+def test_mixed_component_reports_skipped_block_and_real_error(tmp_path):
+    head = '<script lang="coffee">n = 1</script>\n<script setup lang="ts">'
+    bad = "const n: number = ;"
+    proj = _make_files(tmp_path, {"Mixed.vue": head + bad + "</script>"})
+    result = _invoke(proj, "Mixed.vue", json_mode=True)
+    data = json.loads(result.stdout)
+    assert result.exit_code == EXIT_GATE_FAILURE
+    assert data["summary"]["partial_success"]
+    assert data["summary"]["incomplete_script_files"] == ["Mixed.vue"]
+    err = data["files"][0]["errors"][0]
+    assert err["line"] == 2 and err["column"] > len(head.splitlines()[-1])
+
+
+def test_vue_component_with_void_html_name_preserves_its_closing_tag(tmp_path):
+    source = "<template><Input><template #prefix>ok</template></Input></template>"
+    files = {"Good.vue": source, "Bad.vue": source.replace("</Input>", "</Wrong>")}
+    result = _invoke(_make_files(tmp_path, files), *files, json_mode=True)
+    assert result.exit_code == EXIT_GATE_FAILURE
+    assert [f["path"] for f in json.loads(result.stdout)["files"]] == ["Bad.vue"]
+
+
+def test_vue_generic_cast_checks_expression_and_surrounding_markup(tmp_path):
+    header = '<script setup lang="ts">const row = {}</script>\n'
+    template = "<template><div>{{ (row as Record<string, unknown>).name }}</div></template>\n"
+    files = {
+        "Typed.vue": header + template,
+        "BrokenCast.vue": header + template.replace(".name", "."),
+        "BrokenMarkup.vue": header + template.replace("</div>", "</aside>"),
+        "Mismatched.vue": "<template><div>x</aside></template>",
+        "Plain.vue": header.replace(' lang="ts"', "") + template,
+        "BrokenScript.vue": header.replace("= {}", "= ;") + template,
+    }
+    result = _invoke(_make_files(tmp_path, files), *files, json_mode=True)
+    data = json.loads(result.stdout)
+    assert result.exit_code == EXIT_GATE_FAILURE
+    assert {f["path"] for f in data["files"]} == set(files) - {"Typed.vue"}
+    script_errors = next(f["errors"] for f in data["files"] if f["path"] == "BrokenScript.vue")
+    assert {e["line"] for e in script_errors} == {1}
+
+
 class TestValidFiles:
     def test_valid_python(self, tmp_path):
         proj = _make_files(tmp_path, {"app.py": VALID_PYTHON})

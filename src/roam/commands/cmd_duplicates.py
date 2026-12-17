@@ -146,7 +146,8 @@ def _jaccard(a: set, b: set) -> float:
         return 1.0
     if not a or not b:
         return 0.0
-    return len(a & b) / len(a | b)
+    shared = len(a & b)
+    return shared / (len(a) + len(b) - shared)
 
 
 # ---------------------------------------------------------------------------

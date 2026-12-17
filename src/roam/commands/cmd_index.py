@@ -149,6 +149,9 @@ def run_index_command(ctx, force, verbose, quiet, rebuild):
                 f"WHERE f.language IN ({parseable_langs}) AND NOT (s.kind = 'module' AND s.name = '<module>')"
             ).fetchone()[0]
             coverage = (parsed_ok * 100 / parseable_count) if parseable_count else 0
+            excluded_languages = {
+                r["language"]: r["cnt"] for r in lang_rows if r["language"] not in _SUPPORTED_LANGUAGES
+            }
 
             # W1502 — the three-valued corpus verdict, shared with ``init``
             # and ``doctor``. ``index`` already computed ``coverage`` here and
@@ -272,6 +275,8 @@ def run_index_command(ctx, force, verbose, quiet, rebuild):
                             languages={r["language"]: r["cnt"] for r in lang_rows[:8]},
                             avg_symbols_per_file=round(avg_sym, 1),
                             parse_coverage_pct=round(coverage, 0),
+                            parse_coverage_scope="primary_languages_only",
+                            parse_coverage_excluded_languages=excluded_languages,
                             corpus=corpus.as_dict(),
                             parse_issues_scope=parse_issues_scope,
                             **({"parse_issues": parse_issues} if parse_issues else {}),
@@ -285,7 +290,13 @@ def run_index_command(ctx, force, verbose, quiet, rebuild):
                 click.echo(f"  Completed in {elapsed:.1f}s")
                 click.echo(f"  Files: {file_count}  Symbols: {sym_count}  Edges: {edge_count}")
                 click.echo(f"  Languages: {lang_str}")
-                click.echo(f"  Avg symbols/file: {avg_sym:.1f}  Parse coverage: {coverage:.0f}%")
+                coverage_text = (
+                    f"{coverage:.0f}% ({parsed_ok}/{parseable_count})" if parseable_count else "no eligible files"
+                )
+                click.echo(f"  Avg symbols/file: {avg_sym:.1f}  Parse coverage: {coverage_text}")
+                if excluded_languages:
+                    excluded = ", ".join(f"{lang}={count}" for lang, count in sorted(excluded_languages.items()))
+                    click.echo(f"  Outside primary language coverage: {excluded}")
                 click.echo("  Parse issues cover only files parsed in this run.")
                 if snapshot_message:
                     click.echo(snapshot_message)

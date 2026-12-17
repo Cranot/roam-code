@@ -9,6 +9,7 @@ a CommonJS destructuring.
 
 import pytest
 
+from tests.test_javascript_reference_ownership import edges
 from tests.test_js_edge_resolution import calls
 
 FILES = {
@@ -111,3 +112,115 @@ def test_evidenced_owner_keeps_its_edge(shape_calls, shape):
 
 def test_unevidenced_receivers_stay_unresolved(shape_calls):
     assert not [e for e in shape_calls if e[0] == "src/unrelated.ts"], shape_calls
+
+
+@pytest.mark.parametrize("prefix", ["", "apps/shop/"])
+def test_vue_and_typescript_tests_share_source_alias(project_factory, prefix):
+    """Keep distinct callers, including module-scope assertions in anonymous Vitest callbacks."""
+    project = project_factory(
+        {
+            prefix + "src/lib/labels.ts": "export function emptyLabel(count: number) { return String(count) }",
+            prefix + "src/ui/Screen.vue": (
+                '<script setup lang="ts">\n'
+                "import { emptyLabel } from '@/lib/labels'\n"
+                "function showOne() { warn(emptyLabel(1)) }\n"
+                "function showAll() {\n"
+                "  warn(emptyLabel(2))\n"
+                "  warn(`${emptyLabel(3)}!`)\n"
+                "}\n"
+                "</script>\n"
+            ),
+            prefix + "tests/ui/labels.test.ts": (
+                "import { describe, expect, it } from 'vitest'\n"
+                "import { emptyLabel } from '@/lib/labels'\n"
+                "describe('labels', () => {\n"
+                "  it('renders', () => {\n"
+                "    expect(emptyLabel(1)).toBe('1')\n"
+                "    expect(emptyLabel(2)).toBe('2')\n"
+                "  })\n"
+                "})\n"
+            ),
+            "apps/other/src/lib/labels.ts": "export function emptyLabel(count: number) { return '' }",
+        }
+    )
+    screen = prefix + "src/ui/Screen.vue"
+    test = prefix + "tests/ui/labels.test.ts"
+    label = prefix + "src/lib/labels.ts"
+    assert {edge for edge in calls(project) if edge[3] == "emptyLabel"} == {
+        (screen, "showOne", label, "emptyLabel"),
+        (screen, "showAll", label, "emptyLabel"),
+        (test, test + "::<module>", label, "emptyLabel"),
+    }
+
+
+@pytest.mark.parametrize("configured", [False, True])
+def test_source_alias_does_not_guess_between_project_roots(project_factory, configured):
+    files = {
+        "src/lib/labels.ts": "export function emptyLabel() { return 'outer' }",
+        "web/src/lib/labels.ts": "export function emptyLabel() { return 'inner' }",
+        "web/src/Screen.vue": (
+            '<script setup lang="ts">\n'
+            "import { emptyLabel as label } from '@/lib/labels'\n"
+            "function show() { return label() }\n"
+            "</script>\n"
+        ),
+    }
+    if configured:
+        files["web/tsconfig.json"] = '{"compilerOptions":{"paths":{"@/*":["src/*"]}}}'
+    project = project_factory(files)
+    links = {(row[5], row[3]) for row in edges(project) if row[4] == "emptyLabel"}
+    expected = {("web/src/lib/labels.ts", kind) for kind in ("call", "import")} if configured else set()
+    assert links == expected
+
+
+@pytest.mark.parametrize("spec", ["type { Option }", "{ type Option }"])
+def test_source_alias_keeps_explicit_component_type_exports(project_factory, spec):
+    project = project_factory(
+        {
+            "src/Widget.vue": '<script lang="ts">\nexport interface Option { id: string }\n</script>',
+            "src/Screen.vue": (
+                '<script setup lang="ts">\n'
+                f"import {spec} from '@/Widget.vue'\n"
+                "function show(p: Option) { return p.id }\n"
+                "</script>\n"
+            ),
+        }
+    )
+    assert {row[3] for row in edges(project) if row[4:] == ("Option", "src/Widget.vue")} == {"import", "type_ref"}
+
+
+def test_source_alias_incremental_outer_collision(project_factory):
+    from tests.conftest import index_in_process
+
+    project = project_factory(
+        {
+            "web/src/labels.ts": "export function emptyLabel() { return 'inner' }",
+            "web/src/Screen.vue": (
+                '<script setup lang="ts">\n'
+                "import { emptyLabel } from '@/labels'\n"
+                "function show() { return emptyLabel() }\n"
+                "</script>\n"
+            ),
+            "web/tests/labels.test.ts": "import { emptyLabel } from '@/labels'\nit('works', () => emptyLabel())\n",
+            "web/src/unaffected.ts": "export function unaffected() { return 1 }",
+            "api/src/other.ts": "export function other() { return 0 }",
+        }
+    )
+
+    def links():
+        return {(row[0], row[3], row[5]) for row in edges(project) if row[4] == "emptyLabel"}
+
+    before = links()
+    assert len(before) == 3
+    outer = project / "src/labels.ts"
+    outer.parent.mkdir()
+    outer.write_text("export function emptyLabel() { return 'outer' }")
+    output, code = index_in_process(project)
+    assert code == 0, output
+    assert "1 added, 2 modified, 0 removed" in output, output
+    assert links() == set()
+    outer.unlink()
+    output, code = index_in_process(project)
+    assert code == 0, output
+    assert "0 added, 2 modified, 1 removed" in output, output
+    assert links() == before

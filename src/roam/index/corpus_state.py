@@ -162,9 +162,7 @@ class _Census:
     total_files: int = 0
     candidates: int = 0
     expected_files: int = 0
-    # Subset of ``expected_files`` in a language roam can extract symbols
-    # from. Discovery can find non-source files in a repository with no
-    # indexable source, so the plain file count cannot identify that case.
+    # Subset of discovered files in the same primary languages as _counts().
     expected_source: int = 0
     filtered: dict[str, int] = field(default_factory=dict)
     sample: list[str] = field(default_factory=list)
@@ -244,8 +242,11 @@ def _census_disk(root: Path) -> _Census:
             load_exclude_patterns,
         )
         from roam.index.gitignore import compile_exclude_patterns
-        from roam.languages.registry import _is_supported_language, get_language_for_file
+        from roam.languages.registry import _SUPPORTED_LANGUAGES, get_language_for_file
 
+        # Match _counts() and _probe_parse_errors(). Generic and plugin
+        # extractors can contribute symbols, but a mapped extension alone
+        # does not put a file in the primary coverage denominator.
         walked = _walk_files(root)
         census.total_files = len(walked)
         if len(walked) > _MAX_CENSUS_FILES:
@@ -255,16 +256,13 @@ def _census_disk(root: Path) -> _Census:
         for rel in walked:
             if _is_skippable(rel):
                 continue
-            lang = get_language_for_file(rel)
-            if lang and _is_supported_language(lang):
+            if get_language_for_file(rel) in _SUPPORTED_LANGUAGES:
                 candidates.append(rel)
         census.candidates = len(candidates)
 
         expected = set(discover_files(root))
         census.expected_files = len(expected)
-        census.expected_source = sum(
-            1 for rel in expected if (lang := get_language_for_file(rel)) and _is_supported_language(lang)
-        )
+        census.expected_source = sum(get_language_for_file(rel) in _SUPPORTED_LANGUAGES for rel in expected)
         if not candidates:
             return census
 
@@ -547,9 +545,9 @@ def classify(
     else:
         reason = REASON_NO_SOURCE_FILES
         detail = (
-            f"no indexable content: {files} file(s) were indexed but none are in a language "
-            f"roam can extract symbols from, so this index holds 0 symbols. Nothing that "
-            f"depends on symbols can answer anything about this repo."
+            f"no indexable content: {files} file(s) were indexed with 0 symbols. "
+            "None are in the primary language set used for parse coverage. "
+            "Generic and plugin mappings can still yield symbols in other files."
         )
         remediation = (
             "This is expected for a docs-only or config-only repo. `roam doctor` reports which grammars are installed."

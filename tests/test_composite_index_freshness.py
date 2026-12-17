@@ -156,6 +156,49 @@ def test_cached_pr_analysis_checks_index_freshness(edited_project, cli_runner, m
     assert json.loads(refused.stdout)["error_code"] == "INDEX_STALE"
 
 
+@pytest.mark.parametrize("prime_cache", [False, True], ids=["live", "fresh-cache-hit"])
+@pytest.mark.parametrize("state", ["stale", "unknown"])
+def test_external_patch_with_degraded_index_requires_review(
+    edited_project, cli_runner, prime_cache, state, monkeypatch
+):
+    diff_path = edited_project / ".roam" / "review.diff"
+    diff_path.write_bytes(subprocess.check_output(["git", "diff", "HEAD", "--", "app.py"]))
+    assert cli_runner.invoke(cli, ["index"]).exit_code == 0
+
+    def analyze():
+        args = ["--json", "pr-analyze", "--input", str(diff_path)]
+        if prime_cache:
+            args.append("--cache")
+        result = cli_runner.invoke(cli, args)
+        assert result.exit_code == 0, result.output
+        return json.loads(result.stdout)
+
+    fresh = analyze()
+    assert fresh["_meta"]["index_state"] == "fresh"
+    assert fresh["summary"]["verdict"].split()[0] == "SAFE"
+    if state == "stale":
+        (edited_project / "scratch.py").write_bytes(b"def scratch(): pass\n")
+    else:
+        run = subprocess.run
+
+        def timeout(command, *args, **kwargs):
+            if command[:2] == ["git", "status"] and "--porcelain=v2" in command:
+                raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+            return run(command, *args, **kwargs)
+
+        monkeypatch.setattr(subprocess, "run", timeout)
+    review = analyze()
+    assert bool(review.get("cache_hit")) == prime_cache
+    assert review["_meta"]["index_state"] == state
+    assert review["summary"]["partial_success"] is True
+    assert review["summary"]["verdict"].split()[0] == "REVIEW"
+    assert state in review["summary"]["reasons"][0]
+    assert "roam index" in review["summary"]["reasons"][0]
+    assert "**REVIEW**" in review["rationale"]["summary_text"]
+    assert "clean" not in review["rationale"]["summary_text"]
+    assert "roam index" in review["rationale"]["next_steps"][0]
+
+
 @pytest.mark.parametrize("rebuild", [False, True], ids=["restore-working-tree", "rebuild-index"])
 def test_pr_analysis_recomputes_after_index_becomes_fresh(edited_project, cli_runner, rebuild):
     # Keep the analyzed diff fixed when the checkout/index changes.
@@ -183,6 +226,24 @@ def test_pr_analysis_recomputes_after_index_becomes_fresh(edited_project, cli_ru
     assert fresh["_meta"]["index_state"] == "fresh"
     assert fresh["pr_prep"]["_meta"]["index_state"] == "fresh"
     assert not fresh.get("cache_hit")
+    assert analyze()["cache_hit"] is True
+
+
+def test_pr_analysis_cache_distinguishes_external_and_local_scope(edited_project, cli_runner):
+    diff_path = edited_project / ".roam" / "same.diff"
+    diff_path.write_bytes(subprocess.check_output(["git", "diff", "HEAD", "--", "app.py"]))
+    assert cli_runner.invoke(cli, ["index"]).exit_code == 0
+
+    def analyze(*args):
+        result = cli_runner.invoke(cli, ["--json", "pr-analyze", "--cache", *args])
+        assert result.exit_code == 0, result.output
+        return json.loads(result.stdout)
+
+    assert not analyze().get("cache_hit")
+    supplied = analyze("--input", str(diff_path))
+    assert not supplied.get("cache_hit")
+    assert "external diff" in supplied["pr_prep"]["diff"]["summary"]["verdict"]
+    assert analyze("--input", str(diff_path))["cache_hit"] is True
     assert analyze()["cache_hit"] is True
 
 

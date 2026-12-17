@@ -37,19 +37,30 @@ DEFAULT_VERSION: str = "1.0.0"
 # Bumping a value below makes the change visible to the manifest writer
 # and any future ``roam doctor`` drift check.
 DETECTOR_VERSION_OVERRIDES: dict[str, str] = {
+    "list-prepend": "2.0.0",  # Python front insertion reviews use exact loop sites
+    "py-pop0-queue": "2.0.0",  # receiver and growth evidence, review only
     "broad-except-swallow": "1.1.0",
-    "loop-invariant-call": "2.0.1",
-    "loop-lookup": "1.0.1",
-    "branching-recursion": "1.0.1",
+    # Review-only findings separate workload priority from confidence.
+    "loop-invariant-call": "3.0.0",  # bind Python calls to their loop and exclude stream reads
+    "sort-to-select": "3.0.0",  # JS-family selections bind to the actual sorted result
+    "io-in-loop": "4.0.0",  # Python loop call locations and explicit symbol_start fallback
+    "loop-lookup": "1.1.1",  # apply JS receiver checks to all indexed variants, including .mts and .cts
+    # Scope the five JS idioms to executable script blocks in components.
+    "js-shift-in-loop": "1.0.1",
+    "js-concat-reassign-in-loop": "1.0.1",
+    "js-push-then-sort-in-loop": "1.0.1",
+    "js-json-deepclone": "2.1.0",  # one observed same-file Vue caller when the input binding is established
+    "js-delete-in-loop": "1.0.1",
+    "branching-recursion": "2.0.0",  # require repeatable states and shareable results
     "manual-power": "2.0.0",
     "spread-accumulator": "1.0.1",
-    "serial-await-loop": "2.0.0",
+    "serial-await-loop": "3.0.0",  # preserve ordering and failure semantics in review guidance
     # nested-lookup tightened in migration 51 (added the
     # loop_eq_with_dependent_write predicate to cut a ~85% FP rate on
     # PHP streaming-CSV / matrix-render code). Pre-W21 indexes built
     # with the looser predicate still carry the old findings; consumers
     # comparing manifests can spot the bump and trigger re-detection.
-    "nested-lookup": "1.1.0",
+    "nested-lookup": "2.0.0",  # review multiplicity and output size
     # dangerous-eval tightened (2026-05-20) to suppress the RegExp.exec()
     # union FP: dotted `<receiver>.exec(` is the safe JS/TS regex API (kept
     # firing only for `child_process`/`cp` shell-exec receivers), and

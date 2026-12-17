@@ -43,6 +43,58 @@ def cli_runner() -> CliRunner:
 class TestAffectedTestsResolution:
     """Resolution disclosure on ``roam affected-tests <symbol>``."""
 
+    def test_ambiguous_binding_and_class_require_path_for_complete_selection(self, project_factory, cli_runner):
+        root = project_factory(
+            {
+                "app/adapters.py": "Container = factory()\n",
+                "app/products.py": "class Container: pass\n",
+                "tests/test_store.py": "from app.products import Container\ndef test_build(): Container()\n",
+            }
+        )
+
+        def query(target, status=0):
+            result = invoke_cli(cli_runner, ["--json", "affected-tests", target], cwd=root)
+            assert result.exit_code == status, result.output
+            return json.loads(result.stdout)
+
+        ambiguous = query("Container")
+        assert ambiguous["partial_success"] is ambiguous["summary"]["partial_success"] is True
+        assert "ambiguous" in ambiguous["summary"]["verdict"].lower()
+        assert ambiguous["agent_contract"]["facts"][0].startswith("Ambiguous")
+        assert set(ambiguous["target_choices"]) == {"app/products.py:Container", "app/adapters.py:Container"}
+        exact = query("app/products.py:Container")
+        assert exact["partial_success"] is False
+        assert exact["resolution"] == "symbol"
+        assert exact["summary"]["target"] == "app/products.py:Container"
+        assert not ambiguous["test_commands"] and not ambiguous["pytest_command"]
+        assert "tests/test_store.py" in exact["test_files"]
+        assert query("app/missing.py:Container", 1)["resolution"] == "unresolved"
+        assert query("app/products.py:Containe", 1)["resolution"] == "unresolved"
+        args = ["affected-tests", "Container"]
+        for command in (args, [*args, "--command"], ["--sarif", *args]):
+            result = invoke_cli(cli_runner, command, cwd=root)
+            assert result.exit_code == 0, result.output
+            assert "ambiguous" in result.stdout.lower()
+
+    def test_empty_class_selection_points_to_an_executable_text_search(self, project_factory, cli_runner):
+        root = project_factory(
+            {
+                "app/catalog/product_attributes.py": "class ProductContainer: pass\n",
+                "tests/unit/catalog/test_product_attributes.py": (
+                    'def test_save():\n    """Check the ProductContainer after loading."""\n    pass\n'
+                ),
+            }
+        )
+        result = invoke_cli(cli_runner, ["--json", "affected-tests", "ProductContainer"], cwd=root)
+        assert result.exit_code == 0, result.output
+        data = json.loads(result.stdout)
+        assert data["tests"] == data["test_commands"] == []
+        commands = data["agent_contract"]["next_commands"]
+        assert commands == ["roam grep --test-only -F ProductContainer"]
+        search = invoke_cli(cli_runner, ["--json", *commands[0].split()[1:]], cwd=root)
+        assert search.exit_code == 0, search.output
+        assert "test_product_attributes.py" in str(json.loads(search.stdout)["matches"])
+
     def test_exact_match_emits_symbol_resolution(self, indexed_project, cli_runner, monkeypatch) -> None:
         """Exact qualified/simple-name match -> ``resolution=symbol``."""
         monkeypatch.chdir(indexed_project)
