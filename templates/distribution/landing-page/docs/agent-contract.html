@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>The Agent Contract — Roam Docs · How agents should call Roam</title>
-  <meta name="description" content="Choose Roam checks for an edit, interpret missing evidence and hand off a test another reviewer can repeat. Includes CLI examples and MCP guidance.">
+  <meta name="description" content="Trace a caller, compare two implementations on the same inputs and hand off a reproducible check. Includes CLI examples, MCP guidance and a four-case replay.">
   <link rel="canonical" href="https://roam-code.com/docs/agent-contract">
   <link rel="icon" type="image/svg+xml" href="/favicon.svg">
   <meta name="theme-color" content="#0049b7">
@@ -17,7 +17,7 @@
   <link rel="stylesheet" href="/landing.css">
   <meta name="robots" content="index,follow">
   <meta property="og:title" content="The Agent Contract — Roam Docs · How agents should call Roam">
-  <meta property="og:description" content="Choose Roam checks for an edit, interpret missing evidence and hand off a test another reviewer can repeat. Includes CLI examples and MCP guidance.">
+  <meta property="og:description" content="Trace a caller, compare two implementations on the same inputs and hand off a reproducible check. Includes CLI examples, MCP guidance and a four-case replay.">
   <meta property="og:url" content="https://roam-code.com/docs/agent-contract">
   <meta property="og:image" content="https://roam-code.com/og-code-analysis.png">
   <meta property="og:image:width" content="1731">
@@ -84,8 +84,8 @@
   <main tabindex="-1" id="main" class="docs-page">
     <p class="eyebrow">Working with an agent</p>
     <h1>The Agent Contract</h1>
-    <p class="subtitle">Give your agent a specific behavior to check. Ask it to show the code it inspected, the test it ran and the uncertainty that remains.</p>
-    <nav class="route-jumps" aria-label="On this page"><a href="#choose-check">Choose a check</a><a href="#handoff">Hand off the result</a><a href="#canonical-envelope">Read JSON</a><a href="#eight-evidence-questions">Review evidence</a><a href="#mcp-boundary-security">MCP details</a></nav>
+    <p class="subtitle">Tell your agent which behavior must survive an edit. Ask for the source it inspected, the inputs it tried and the result a reviewer can reproduce.</p>
+    <nav class="route-jumps" aria-label="On this page"><a href="#choose-check">Choose a check</a><a href="#compare-cases">Compare cases</a><a href="#handoff">Hand off the result</a><a href="#canonical-envelope">Read JSON</a><a href="#eight-evidence-questions">Review evidence</a><a href="#mcp-boundary-security">MCP details</a></nav>
 
     <article>
       <div class="callout">
@@ -153,6 +153,16 @@
         does not prove that dynamic or external consumers do not exist.
       </p>
 
+      <p>
+        For a field or type change, check <code>roam uses --help</code>
+        for <code>--type-paths</code>. If available, try
+        <code>roam --json uses models.ts:Row --type-paths</code>
+        with the exact definition from your project. Inspect indirect
+        paths through types separately from direct references. Over MCP,
+        use <code>type_paths=true</code> only if the connected
+        <code>roam_uses</code> schema includes it.
+      </p>
+
       <h3>3. Review the intended patch</h3>
       <pre class="terminal" aria-label="Roam critique command"><span class="t-prompt">$</span> <span class="t-cmd">roam --json critique --working-tree --intent "Describe the intended change"</span></pre>
       <p>
@@ -199,6 +209,118 @@
         requires imported traces. Check the observed workload and the exact
         function before choosing what to benchmark. See the
         <a href="/docs/command-reference#evidence-limits">evidence limits</a>.
+      </p>
+
+      <h2 id="compare-cases">Compare two implementations on the same inputs</h2>
+      <p>
+        <strong>Can the totals match while a saved credit disappears?</strong>
+        Run both paths in your own test harness and record the results.
+        Roam compares the answers you supply. It does not execute either
+        implementation or decide which behavior the business requires.
+      </p>
+      <pre class="terminal" aria-label="Check whether your installed CLI supports paired cases"><span class="t-prompt">$</span> <span class="t-cmd">roam case-table --help</span></pre>
+      <p>
+        Check for <code>--cases</code> and, for the replay below, <code>followups</code>.
+        If either is absent, use your test runner to compare the rows directly.
+        Check CLI and MCP capabilities separately. A CLI flag does not imply
+        an argument of the same name on an MCP tool.
+      </p>
+
+      <h3 id="cart-replay">Two carts, one missing credit</h3>
+      <p>
+        In this synthetic example, two carts both show a zero total.
+        Saving the restored cart should preserve 500 cents of credit.
+        Reset each starting cart before trying each action. The values
+        below illustrate the comparison format.
+      </p>
+      <div class="table-wrap" tabindex="0" role="group" aria-label="Expected and observed credit in cents"><table>
+        <thead><tr><th>ID</th><th>Cart</th><th>Action</th><th>Required credit</th><th>Observed credit</th></tr></thead>
+        <tbody>
+          <tr><td>a</td><td>New</td><td>View</td><td>0</td><td>0</td></tr>
+          <tr><td>b</td><td>Restored</td><td>View</td><td>0</td><td>0</td></tr>
+          <tr><td>c</td><td>New</td><td>Save</td><td>0</td><td>0</td></tr>
+          <tr><td>d</td><td>Restored</td><td>Save</td><td><strong>500</strong></td><td><strong>0</strong></td></tr>
+        </tbody>
+      </table></div>
+
+      <details>
+        <summary>Adapt the four rows to a local pairs.json file</summary>
+        <p>
+          Use synthetic inputs and keep the file outside the indexed repository.
+          Replace the example target with a unique indexed path and symbol,
+          and the placeholder with the lowercase SHA-256 digest of the exact
+          source file bytes. List related files and their digests under
+          <code>dependencies</code> when they affect the calculation. Use
+          <code>agreed</code> only for a documented requirement, <code>runtime</code>
+          for a captured run or <code>source_model</code> for a model of the source.
+          Replace the example answers with your own observations.
+        </p>
+        <pre class="terminal" aria-label="Illustrative paired case file"><code>{
+  "target": "checkout.py:apply_credit",
+  "sha256": "&lt;SHA-256 of checkout.py&gt;",
+  "task": "accumulation",
+  "reference_kind": "agreed",
+  "reference": "Example rule: retain 500 cents of credit when saving a restored cart",
+  "checks": ["total_cents"],
+  "followups": {"history":"cart", "action":"step", "consider":["credit_cents"]},
+  "cases": [
+    {"id":"a", "inputs":{"cart":"new","step":"view"},
+     "reference":{"total_cents":0,"credit_cents":0},
+     "observed":{"total_cents":0,"credit_cents":0}},
+    {"id":"b", "inputs":{"cart":"restored","step":"view"},
+     "reference":{"total_cents":0,"credit_cents":0},
+     "observed":{"total_cents":0,"credit_cents":0}},
+    {"id":"c", "inputs":{"cart":"new","step":"save"},
+     "reference":{"total_cents":0,"credit_cents":0},
+     "observed":{"total_cents":0,"credit_cents":0}},
+    {"id":"d", "inputs":{"cart":"restored","step":"save"},
+     "reference":{"total_cents":0,"credit_cents":500},
+     "observed":{"total_cents":0,"credit_cents":0}}
+  ]
+}</code></pre>
+      </details>
+
+      <p>
+        From the indexed project, match the target to the one in your file.
+        Run the first command for row details. The other two views are optional.
+        Check each command’s help for <code>--cases</code> before using it.
+      </p>
+      <pre class="terminal" aria-label="Compare cases, inspect a contrast and compare result digests"><span class="t-prompt">$</span> <span class="t-cmd">roam --json case-table checkout.py:apply_credit --cases ../pairs.json</span>
+<span class="t-prompt">$</span> <span class="t-cmd">roam --json algo --cases ../pairs.json</span>
+<span class="t-prompt">$</span> <span class="t-cmd">roam --json fingerprint --cases ../pairs.json</span></pre>
+      <ul>
+        <li><code>case-table</code> compares full answers. It reports one difference
+          in four pairs, even with only <code>total_cents</code> in <code>checks</code>.
+          Read <code>summary.differences</code>, <code>missing</code>,
+          <code>omitted</code> and <code>partial_success</code> even after exit 0.
+          A missing answer is incomplete. Explicit JSON <code>null</code> is an answer.</li>
+        <li><code>algo</code> looks for a nearby agreement to contrast with a
+          difference. Check which input fields changed before inferring a cause.</li>
+        <li><code>fingerprint</code> compares the supplied observations by digest.
+          Match the inputs first. Equal digests cover only those supplied cases.</li>
+      </ul>
+
+      <h3 id="next-replay">Choose the next replay</h3>
+      <p>
+        Read <code>followup_report.next.kind</code>. Here it is <code>observe</code>.
+        Total alone hides the difference. All four pairs are present, yet
+        <code>summary.partial_success</code> is true because the selected field
+        cannot distinguish the carts. Review <code>followup_report.field_review.add</code>,
+        add <code>credit_cents</code> to <code>checks</code> and remove
+        <code>consider</code> from <code>followups</code>. Rerun the comparison.
+        It now asks you to <code>inspect</code> rows <strong>c and d</strong>.
+        The comparison is complete, but row d still differs by 500 cents.
+        Save each cart from its original state and compare the credit after
+        reload. After a fix, repeat all four rows.
+      </p>
+      <p>
+        If the next step is <code>capture</code>, collect the missing result.
+        For <code>obtain_reference</code>, get an independent answer.
+        For <code>resolve_conflict</code>, reproduce both named repeats.
+        Keep the evidence local. When only totals are needed and the installed
+        command lists <code>--counts-only</code>, add it to the paired command.
+        Confirm <code>summary.mode</code> is <code>paired_counts</code> and
+        review even small counts before sharing.
       </p>
 
       <h2 id="handoff">Leave a check the next person can repeat</h2>
@@ -263,9 +385,7 @@
   },
   "_meta": { "timestamp": "...", "index_age_s": 42 }
 }</span></pre>
-      <p>
-        Read the fields relevant to the question.
-      </p>
+      <p>Check whether the requested work ran before interpreting its result.</p>
       <ul>
         <li><code>isError: true</code> sits <em>inside</em> a successful
           JSON-RPC result; it is not a protocol-level error.
@@ -273,18 +393,18 @@
         <li>Preserve useful observations from failed or partial results,
           but keep missing computation explicit. <code>partial_success: false</code>
           alone does not establish success; the cold-start error uses that value too.</li>
-        <li>The <code>error</code> field carries actionable guidance,
-          never a raw exception trace.</li>
+        <li>Read <code>error_code</code> and <code>hint</code> when present.
+          A failed lookup leaves the answer open.</li>
         <li>Use <code>summary.verdict</code> for orientation, then inspect
           error state, required scope, freshness, failed checks, and caps.
           A completed zero-finding scan is valid within its bounds; an empty
           list without scan evidence is unknown.</li>
-        <li>Fetch required detail from response handles. Complete delivery
-          does not repair incomplete computation; a complete requested
-          projection need not include unrelated sections.</li>
-        <li><code>next_command</code> (when set) is a literal
-          copy-paste-executable <code>roam &lt;subcommand&gt;</code>
-          string, not a description.</li>
+        <li>When a response returns a handle, request the needed sections
+          with <code>roam_fetch_handle</code>. This retrieves detail already
+          computed. A skipped check still needs to run.</li>
+        <li>Before running a suggested <code>next_command</code>, check the
+          target, available options and whether the operation writes files
+          or runs project code.</li>
       </ul>
       <p>
         Worked example: the cold-start envelope an MCP tool returns
@@ -329,12 +449,11 @@
         </tbody>
       </table></div>
       <p>
-        Wrong: <code>"7 of 10 capabilities are AI-safe"</code> (ends on
-        <code>AI-safe</code>, not anchored). Right:
-        <code>"7 of 10 AI-safe capabilities"</code> (ends on
-        <code>capabilities</code>, anchored). When an agent generates a
-        fact for a consumer, also check that the claim is supported and its
-        next action is usable. A grammatical anchor does not establish either.
+        For example, <code>3 indexed callers</code> names a result
+        the reader can inspect under <code>direct_dependents.call</code>
+        in the <a href="/data/examples/checkout-impact-2026-09-13.json">checkout example</a>.
+        Qualify the scope and give a usable next action. Counting three
+        edges alone cannot tell a reviewer whether all three paths still work.
       </p>
 
       <h2 id="eight-evidence-questions">The eight evidence questions</h2>

@@ -225,6 +225,19 @@ def test_homepage_preserves_the_illustrative_example_below_the_real_atlas(page):
     assert "roam impact calculate_total" in example.text()
 
 
+def test_refund_example_distinguishes_matching_charges_from_missing_evidence(page):
+    section = next(node for node in page.elements if node.attrs.get("id") == "compare-behavior")
+    text = normalized(section.text())
+    assert "Illustrative" in text and "test harness runs both versions" in text
+    assert "saved results" in text
+    table = next(section.find("table"))
+    assert [normalized(row.text()) for row in table.find("tr")][1:] == ["Card charge €90 €90", "Card refund €90 €90"]
+    reveal = normalized(next(section.find("details")).text())
+    assert "€10 restored" in reveal and "€0 in the rewrite" in reveal
+    assert "missing result" in reveal
+    assert any(link.attrs.get("href") == "/docs/agent-contract#compare-cases" for link in section.find("a"))
+
+
 def test_homepage_metadata_keeps_agent_first_positioning(page):
     title = normalized(next(page.root.find("title")).text())
     assert "agent" in title.lower()

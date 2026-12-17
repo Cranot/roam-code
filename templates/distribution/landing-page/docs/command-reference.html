@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>Command Reference - Roam Docs</title>
-  <meta name="description" content="Find a Roam command for your agent's next question: inspect code relationships, investigate algorithm choices, preview an edit, or check a change.">
+  <meta name="description" content="Trace a type, choose tests or review an algorithm with Roam. Run a four-case checkout example to see how to compare two implementations.">
   <link rel="canonical" href="https://roam-code.com/docs/command-reference">
   <link rel="icon" type="image/svg+xml" href="/favicon.svg">
   <meta name="theme-color" content="#0049b7">
@@ -16,7 +16,7 @@
   <link rel="stylesheet" href="/landing.css">
   <meta name="robots" content="index,follow">
   <meta property="og:title" content="Command Reference — Roam Docs">
-  <meta property="og:description" content="Find a Roam command for your agent's next question: inspect code relationships, investigate algorithm choices, preview an edit, or check a change.">
+  <meta property="og:description" content="Trace a type, choose tests or review an algorithm with Roam. Run a four-case checkout example to see how to compare two implementations.">
   <meta property="og:url" content="https://roam-code.com/docs/command-reference">
   <meta property="og:image" content="https://roam-code.com/og-code-analysis.png">
   <meta property="og:image:width" content="1731">
@@ -84,19 +84,24 @@
     <p class="eyebrow">Reference</p>
     <h1>Command Reference</h1>
     <p class="subtitle">
-      Pick a command for the question your agent is working on: find relevant code, investigate a pattern, explore an alternative, or check a change. Start with the examples below; the <a href="#complete-reference">complete reference</a> lists the full CLI. Ordinary analysis is local and credential-free; explicitly enabled network features are inventoried on the <a href="/security#network-boundary">security page</a>.
+      Start with a question about your code. Follow a definition to its callers,
+      compare two implementations on the same inputs or choose a test that
+      can tell them apart.
     </p>
+    <nav class="route-jumps" aria-label="On this page"><a href="#start-here">First commands</a><a href="#trace-a-change">Trace a change</a><a href="#compare-behavior">Compare behavior</a><a href="#algorithm-choices">Review an algorithm</a><a href="#complete-reference">All commands</a></nav>
     <div class="callout">
-      Use <code>roam --json &lt;command&gt;</code> for structured analysis results. Read the verdict together with its scope and any incomplete checks. Run <code>roam &lt;command&gt; --help</code> for the installed version's arguments and options.
+      <strong>Check your installation.</strong> Run <code>roam --version</code> and
+      <code>roam &lt;command&gt; --help</code> for the options your copy supports.
+      Use <code>roam --json &lt;command&gt;</code> for structured results. Read
+      <a href="#evidence-limits">what the verdict covers</a> before acting.
     </div>
 
     <section>
       <h2>How to read this reference</h2>
       <p>
-        Start with your task, not the size of the command list. The groups below
-        offer entry points for code investigation, implementation choices and
-        change checks. See the <a href="/#senses">homepage examples</a> for the
-        questions behind these tools.
+        The groups below organize commands by task. Ordinary analysis runs
+        locally without credentials. Review <a href="/security#network-boundary">optional network features</a>
+        before connecting an agent or sharing a report.
       </p>
       <div class="table-wrap" tabindex="0" role="group" aria-label="Scrollable reference table"><table>
         <thead><tr><th>Tier</th><th>What it covers</th><th>When to reach for it</th></tr></thead>
@@ -110,9 +115,11 @@
       </table></div>
     </section>
 
-    <section>
+    <section id="start-here">
       <h2>Five commands to start with</h2>
-      <p>Useful starting points, not a complete workflow or the MCP <code>core</code> preset. <a href="/setup">Connect Roam and build the index first</a>; refresh it as the code changes.</p>
+      <p><a href="/docs/getting-started#install">Install Roam and build the index</a> in the project root.
+        Replace the example names with definitions in your repository. For an agent,
+        check the <a href="/docs/mcp-usage">tools in the connected MCP preset</a> separately.</p>
       <div class="table-wrap" tabindex="0" role="group" aria-label="Scrollable reference table"><table>
         <thead>
           <tr><th>Verb</th><th>What it does</th><th>Example</th></tr>
@@ -173,9 +180,9 @@
           <tr><td><code>roam health --gate</code></td><td>Same, but exits non-zero on threshold breach</td></tr>
           <tr id="complexity"><td><code>roam complexity</code></td><td>Rank functions by cognitive complexity to choose code worth investigating. This measures branching and nesting, not runtime speed or correctness.</td></tr>
           <tr><td><code>roam debt</code></td><td>Tech-debt aggregate; <code>--roi</code> ranks refactor candidates</td></tr>
-          <tr><td><code>roam check-rules</code></td><td>Run all built-in + community rule packs</td></tr>
+          <tr><td><code>roam check-rules</code></td><td>Check structural rules with your selected profile and project thresholds.</td></tr>
           <tr><td><code>roam test-gaps --changed</code></td><td>Find changed symbols without indexed test connections or imported coverage evidence. Also accepts explicit file paths; it does not run tests.</td></tr>
-          <tr><td><code>roam why-slow</code></td><td>Runtime hotspots from ingested traces</td></tr>
+          <tr><td><code>roam why-slow</code></td><td>Rank observations from imported traces. Check <code>indexed</code> to see which observations matched the code.</td></tr>
         </tbody>
       </table></div>
     </section>
@@ -241,6 +248,44 @@
       </table></div>
     </section>
 
+    <section id="trace-a-change">
+      <h2>Trace a change from the definition to a test</h2>
+      <p>Suppose two packages define <code>calculate_total</code>. Run these
+        commands from the indexed root, substituting your own path and name.
+        Check the source location before following a caller.</p>
+<pre><code>roam search calculate_total
+roam --json uses billing/totals.py:calculate_total
+roam --json affected-tests billing/totals.py:calculate_total</code></pre>
+      <p>Read the caller, then open a suggested test. Find the assertion
+        that would fail if this calculation were wrong. Run it with the
+        project's own test runner. An indexed link alone cannot tell you
+        what the test asserts.</p>
+
+      <h3>When the change is a type</h3>
+      <p>A component can depend on <code>Item</code> through a field in
+        <code>Packet</code> and an alias for that interface. If
+        <code>roam uses --help</code> lists <code>--type-paths</code>,
+        try an exact TypeScript definition.</p>
+<pre><code>roam --json uses src/models.ts:Item --type-paths --full</code></pre>
+      <p>Follow the reported steps to the consuming declaration.
+        <code>member_of</code> connects a field to its enclosing type.
+        Direct consumer counts stay separate. For MCP, set
+        <code>type_paths=true</code> on <code>roam_uses</code> when the
+        connected tool supports it. Run the project's type checker after editing.</p>
+
+      <h3>When a test reads a file without importing it</h3>
+      <p>For a configuration or fixture change, replace the example path
+        with an indexed file in your project. To review the whole staged
+        change, use the second command.</p>
+<pre><code>roam --json affected-tests .github/workflows/release.yml
+roam --json affected-tests --staged</code></pre>
+      <p>A <code>FILE_INPUT</code> candidate includes a path in <code>via</code>.
+        Confirm that the test reads that file. Computed paths can escape the
+        scan, and a file passed to a subprocess can be an output. Check
+        <code>unverified_config_paths</code> and <code>uninspected_test_paths</code>
+        when present. Keep the project's required checks.</p>
+    </section>
+
     <section id="evidence-limits">
       <h2>Interpret evidence before acting</h2>
       <p>Read the verdict together with scope, resolution, metric definitions,
@@ -283,6 +328,111 @@
         discovery exclusions, and includes monorepo workspaces. Relative
         JavaScript imports can resolve to TypeScript source through extension
         substitution; this is not a complete compiler or bundler resolver.</p>
+    </section>
+
+    <section id="compare-behavior">
+      <h2>Compare behavior across a migration</h2>
+      <p>Two carts both show a zero balance. One is new, the other has five
+        cents of credit from an earlier order. A rewrite can pass every
+        balance check and still lose the credit when the customer saves.
+        Which action and field would make a useful regression test?</p>
+      <p>Run <code>roam case-table --help</code> and check for <code>--cases</code>.
+        This CLI workflow reads results you supply. Your own test harness
+        runs the code. Keep the case file and detailed reports local.</p>
+
+      <details>
+        <summary>Run the four-case checkout example with Python and Git</summary>
+        <p>Use a new empty folder outside any existing repository. Create
+          a subfolder called <code>shop</code>, enter it and save this as
+          <code>cart.py</code>. The function intentionally drops credit on
+          save. The reference is the exercise's rule that both actions must
+          preserve the credit.</p>
+<pre id="cart-example-source"><code>import hashlib
+import json
+from pathlib import Path
+
+
+def checkout(credit, action):
+    kept = 0 if action == "save" else credit
+    return {"total": 0, "credit": kept}
+
+
+cases = []
+for past, credit in [("new", 0), ("restored", 5)]:
+    for action in ["view", "save"]:
+        cases.append({
+            "id": f"{past}-{action}",
+            "inputs": {"past": past, "action": action},
+            "reference": {"total": 0, "credit": credit},
+            "observed": checkout(credit, action),
+        })
+
+document = {
+    "target": "cart.py:checkout",
+    "sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+    "task": "accumulation",
+    "reference_kind": "agreed",
+    "reference": "Both view and save preserve the credit in cents",
+    "checks": ["total"],
+    "followups": {"history": "past", "action": "action", "consider": ["credit"]},
+    "cases": cases,
+}
+with open("../cart-cases.json", "x", encoding="utf-8") as output:
+    json.dump(document, output)</code></pre>
+        <p>From <code>shop</code>, commit the example locally, build the index
+          and collect the observations. The script creates
+          <code>cart-cases.json</code> in the parent folder and refuses to
+          overwrite an existing file.</p>
+<pre id="cart-example-commands"><code>git init --quiet
+git add -- cart.py
+git -c user.name=Example -c user.email=example@example.invalid commit --no-gpg-sign -qm Example -- cart.py
+roam index
+python cart.py
+roam --json case-table cart.py:checkout --cases ../cart-cases.json</code></pre>
+        <ol>
+          <li><strong>Find the missed check.</strong> The full comparison shows
+            one difference in <code>restored-save</code>. Checking only
+            <code>total</code> misses it. Look for <code>observe</code> in
+            <code>followup_report.next.kind</code> and <code>credit</code>
+            in <code>followup_report.field_review.add</code>.</li>
+          <li><strong>Test the proposed assertion.</strong> In the JSON file,
+            change <code>"checks": ["total"]</code> to
+            <code>"checks": ["total", "credit"]</code> and remove
+            <code>, "consider": ["credit"]</code>. Repeat only the last
+            command. The next step is <code>inspect</code>. Compare
+            <code>new-save</code> with <code>restored-save</code>. The plan
+            keeps both actions. Saving exposes the lost credit, while viewing
+            confirms that the two carts still differed before saving.</li>
+          <li><strong>Check the repair.</strong> In the Python function, set
+            <code>kept = credit</code>. Make the same changes to
+            <code>checks</code> and <code>followups</code> in the script
+            and give the output a fresh name such as <code>../fixed.json</code>.
+            Run <code>roam index</code>, then <code>python cart.py</code>.
+            Compare all four new results with the command below.</li>
+        </ol>
+<pre><code>roam --json case-table cart.py:checkout --cases ../fixed.json</code></pre>
+        <p>Expect four comparisons, zero missing answers and zero differences.
+          That conclusion covers only the supplied cases. A new source digest
+          alone cannot update old observations.</p>
+      </details>
+
+      <h3>Use the result in your own workflow</h3>
+      <p>Choose an exact indexed <code>path:symbol</code>. Record the source
+        digest and relevant dependencies for each run. Reset the starting
+        state before each action. If you cannot observe an answer, omit that
+        result from the row. JSON <code>null</code> is a measured value.</p>
+      <p>Read <code>summary.differences</code>, <code>summary.missing</code>
+        and <code>summary.partial_success</code>. A successful exit can still
+        report differences. If repeated runs disagree, investigate those
+        cases before interpreting the proposed replay.</p>
+      <p>After the repair, try these two views of the updated cases.
+        For your own project, substitute the file for the indexed revision.</p>
+<pre><code>roam --json algo --cases ../fixed.json
+roam --json fingerprint --cases ../fixed.json --counts-only</code></pre>
+      <p>The first relates the cases to the chosen algorithm task. The second reports
+        counts without paths, identifiers or result digests. Even small
+        counts can be sensitive. See the
+        <a href="https://github.com/Cranot/roam-code/blob/main/docs/concepts/detector-evidence.md#choose-actions-and-fields-for-the-next-replay">case format and replay limits</a>.</p>
     </section>
 
     <section id="algorithm-choices">
@@ -365,6 +515,20 @@ roam --json algo --task loop-lookup --path lookup.js</code></pre>
           returns <code>1</code>. Test the real input contract, mutation and
           callers before replacing a lookup. <strong>No speedup was measured.</strong></p>
       </details>
+      <h3>When duplicate keys matter</h3>
+      <p>What should happen if two rows carry the same discount code?
+        A lookup that keeps the last row can change the charge when the
+        original loop stopped at the first one. Check that
+        <code>repeated-lookup</code> appears in your installation's
+        <code>roam algo --list-tasks</code>. The first command below
+        asks the catalog for examples without indexing a project. The
+        second checks an indexed project for repeated searches.</p>
+<pre><code>roam --json algo --list-tasks --task repeated-lookup
+roam --json algo --task repeated-lookup</code></pre>
+      <p>Try a missing key and two matching
+        rows in both orders. Inspect whether callers need one value, every
+        match or the original position. Measure construction cost as well as
+        lookup time.</p>
       <p>The CLI command is <code>algo</code>; <code>math</code> remains a legacy
         alias. For MCP, select the <code>review</code> preset and restart the server;
         <code>roam_algo</code> is not in the default <code>core</code> preset.
@@ -394,19 +558,20 @@ roam --json algo --task loop-lookup --path lookup.js</code></pre>
       <p>Example: compare the graph before and after a proposed move. Replace
         this example symbol and path with your own.</p>
       <pre><code>roam --json simulate move handle_login src/auth/login.py</code></pre>
-      <p>Use the result to investigate a proposal, not to approve an edit.
-        A move changes file placement in the model while keeping its edges,
+      <p>A move changes file placement in the model while keeping its edges,
         so topology-based metrics can stay unchanged. These metrics do not
-        establish runtime performance or behavior after an actual refactor.</p>
+        establish runtime performance or behavior after an actual refactor.
+        Check for a skipped propagation comparison on large graphs. A missing
+        delta leaves the change in reachability unknown.</p>
     </section>
 
     <section>
       <h2>Where to find more</h2>
       <ul>
-        <li><strong>Every command</strong>: run <code>roam --help-all</code> in a terminal. The surface is large; pick by question, not by reading top-to-bottom — see <a href="/docs/how-roam-thinks">How Roam thinks</a> for the nine-moment decision tree.</li>
-        <li><strong>Per-command flags</strong>: <code>roam &lt;cmd&gt; --help</code>.</li>
-        <li><strong>Recipes</strong>: <code>roam ask --list</code> shows every dispatchable recipe; <code>roam ask "&lt;intent&gt;"</code> runs the closest match.</li>
-        <li><strong>Source</strong>: each command lives in <code>src/roam/commands/cmd_*.py</code>. Apache 2.0.</li>
+        <li>Browse the <a href="#complete-reference">full command list</a> or run <code>roam --help-all</code> in a terminal.</li>
+        <li>Use <code>roam &lt;cmd&gt; --help</code> to check flags and prerequisites in your installation.</li>
+        <li>List recipes with <code>roam ask --list</code>. A query such as <code>roam ask "what is the most coupled module?"</code> can run a matching recipe or suggest candidates when the match is uncertain.</li>
+        <li>Read <a href="/docs/how-roam-thinks">How Roam thinks</a> or inspect the <a href="https://github.com/Cranot/roam-code/tree/main/src/roam/commands">command source</a>.</li>
         <li><strong>Something broken?</strong> See <a href="/docs/troubleshooting">Troubleshooting</a> for index errors, missing flags, MCP setup issues, and rebuild guidance.</li>
       </ul>
       <p><strong>See a complete workflow:</strong> <a href="/docs/canonical-demo">the worked verification example</a> shows how to bind a run, collect checks, review a change and verify its evidence bundle.</p>

@@ -132,12 +132,12 @@ roam --version</code></pre>
           <h3>Step 3: Find your function</h3>
           <p>Replace <code>calculate_total</code> with a name in your code.</p>
 <pre><code>roam search calculate_total</code></pre>
-          <p>Open the matching file and check the definition. For this first exercise choose a name that points to just one function.</p>
+          <p>Open the matching file and check the definition. If several functions share a name, keep the repository path too. You can use it to <a href="#choose-a-test">narrow the search for tests</a>.</p>
         </article>
 
         <article class="step">
           <h3>Step 4: Check before the next change</h3>
-          <p>Replace <code>&lt;symbol&gt;</code>, including both brackets, with that name.</p>
+          <p>Choose an unambiguous name for this first check. Replace <code>&lt;symbol&gt;</code>, including both brackets, with that name.</p>
 <pre><code>roam preflight &lt;symbol&gt;</code></pre>
           <p>Inspect the reported callers, test candidates and any incomplete checks. Preflight reports risk. It does not block an edit or pull request by itself. Suggested tests still need to run.</p>
         </article>
@@ -168,12 +168,23 @@ roam --version</code></pre>
         <p>Give the next reader the source location, revision, expected and observed totals, and the exact test command. If the order could not be reloaded, say the saved total is unknown. A passing preview check alone leaves that question open.</p>
         <a href="/docs/agent-contract#handoff">See a short review handoff</a>
       </div>
-      <p>
-        In your repository, inspect the matched source and any warnings or
-        limits. If several definitions share a name, verify the path and
-        declaration independently. A file hint can fall back to another
-        match on some versions. An empty list cannot rule out external callers.
-      </p>
+      <h3 id="choose-a-test">Find a test in your own project</h3>
+      <p>Suppose the function you found lives in <code>billing/totals.py</code>.
+        Replace the path and function together in these queries.</p>
+<pre><code>roam --json uses billing/totals.py:calculate_total
+roam --json affected-tests billing/totals.py:calculate_total</code></pre>
+      <p>Check that the reported definition is the one you opened. Some
+        versions can fall back to another match. Open a suggested test and
+        look for the assertion on the saved total. If the test stops at
+        preview, you have found a gap to cover. Run the test with your
+        project's usual runner. An empty list cannot rule out external callers.</p>
+      <div class="callout">
+        <strong>What if both totals look right?</strong>
+        <p>Two carts can show the same balance while one silently loses a
+          credit. Try the <a href="/docs/command-reference#compare-behavior">four-case checkout exercise</a>
+          to see how to choose a field and an action that expose the difference.
+          Check for <code>--cases</code> in <code>roam case-table --help</code> first.</p>
+      </div>
     </section>
 
     <section id="keep-index-current">
@@ -184,20 +195,22 @@ roam health --explain         # inspect architectural score contributions</code>
       <p>
         Run <code>roam index</code> after an edit, pull, branch switch or commit.
         Unchanged files reuse existing source data, while Git history is checked
-        even when a commit leaves file contents unchanged. For a full rebuild,
-        use <code>roam index --force</code>. Preserve <code>.roam/</code> project
-        state and let an active writer finish before recovery; see
+        even when a commit leaves file contents unchanged. After upgrading to
+        a release with new language extractors, run <code>roam index --force</code>
+        once to rebuild existing call and type references. Preserve
+        <code>.roam/</code> project state and let an active writer finish
+        before recovery. See
         <a href="/docs/troubleshooting#index-stale">index troubleshooting</a>.
       </p>
     </section>
 
     <section id="whats-next">
       <h2>What's next</h2>
-      <p>Pick the path that matches your role:</p>
+      <p>Choose what you want to do next.</p>
       <ul>
         <li><strong>Follow a worked example:</strong> <a href="/docs/canonical-demo">From a first scan to a saved review record</a> &mdash; install &rarr; health &rarr; preflight &rarr; critique &rarr; a configured <code>ChangeEvidence</code> packet. Setup time varies by project.</li>
         <li><strong>Agent integration:</strong> <a href="/docs/integration-tutorials#mcp-host-tutorial">Follow your client's setup guide</a> — preview and apply the configuration, restart the connection, then check a result in your project.</li>
-        <li><a href="/docs/command-reference">Browse commands by task</a>. Use <code>roam &lt;command&gt; --help</code> for exact flags and <code>roam --json surface</code> for your installed inventory.</li>
+        <li><a href="/docs/command-reference#trace-a-change">Trace a type or a changed configuration file</a> to code and tests that depend on it. Use <code>roam &lt;command&gt; --help</code> for exact flags and <code>roam --json surface</code> for your installed inventory.</li>
         <li><strong>Architecture deep-dive:</strong> <a href="/docs/architecture">Architecture</a> — how the <a href="/docs/architecture#pipeline">index pipeline</a>, <a href="/docs/architecture#findings-registry">findings registry</a>, <a href="/docs/architecture#agent-os-substrate">agent-OS substrate</a>, and <a href="/docs/architecture#evidence-compiler">evidence compiler</a> fit together.</li>
         <li><strong>Agent contract</strong> &middot; <a href="/docs/agent-contract">Choose a check for your change</a> and show your agent how to report incomplete evidence.</li>
         <li><strong>Try your own repository:</strong> <a href="/audit#sample">Free local sample</a> — <code>roam pr-replay --tier sample</code> checks the <code>HEAD~5..HEAD</code> commit range by default, not five PR identities. It does not rerun tests.<!-- replay-offer:paid:start-report --> New paid report requests are paused while we fix defects in the reports; see <a href="/audit#tiers">PR Replay</a> for what is open.<!-- /replay-offer --></li>
@@ -222,8 +235,17 @@ roam test-gaps --changed        # static test gaps for unstaged changes</code></
       <h3>3. Investigate a repeated lookup</h3>
 <pre><code>roam --json --budget 0 algo --list-tasks
 roam --json algo --task nested-lookup</code></pre>
-      <p>The first command lists available checks without scanning code. Find <code>nested-lookup</code> in the results and check its language list. The second command looks for that pattern in an indexed project.</p>
-      <p>Read the matched source before trying a lookup table. If two rows share a key, which one must the caller receive? <a href="/compare#lookup-example">Try a first-match example</a>, then test your own inputs and measure both versions. Keep the original if the replacement changes a required result or brings no useful gain.</p>
+      <p>The first command lists available checks without scanning code. Find <code>nested-lookup</code> and check its language list. The second command looks for that pattern in your indexed project.</p>
+      <p>Read the matched source. If two discounts share a code, which one
+        must the caller receive? <a href="/compare#lookup-example">Try a first-match example</a>.
+        Reverse the rows and check the answer again. A lookup table that
+        keeps only the last discount can change the charge.</p>
+      <p>If your catalog includes <code>repeated-lookup</code>, ask for its
+        examples without scanning a repository.</p>
+<pre><code>roam --json algo --list-tasks --task repeated-lookup</code></pre>
+      <p>Check the behavior on your own inputs and measure both versions.
+        Keep the original if the replacement changes a required result or
+        brings no useful gain.</p>
 
       <h3>4. Follow fixtures in a pytest project</h3>
       <p>
@@ -238,10 +260,18 @@ roam impact db                  # blast radius traverses fixture edges</code></p
 <pre><code>roam check-rules
 roam health --gate</code></pre>
       <p>These use the built-in checks and your configured quality gates.
-        To evaluate custom YAML rules, first place reviewed rules in your
-        project's <code>.roam/rules/</code>, then run <code>roam rules</code>.
-        The <code>rules/community</code> directory belongs to the Roam source
-        checkout; installing the package does not add it to your project.</p>
+        For custom YAML rules, put reviewed definitions in your project's
+        <code>.roam/rules/</code> and run <code>roam rules</code>.
+        The <code>rules/community</code> directory belongs to the Roam source checkout.</p>
+      <p>For a patch review, you might want a warning when a change imports
+        an old pricing module. If <code>roam rules-suggest --help</code> lists
+        <code>--review-import</code>, try a preview with your module name
+        and a Git range available locally.</p>
+<pre><code>roam --json rules-suggest --review-import legacy.prices --range HEAD~12..HEAD</code></pre>
+      <p>Inspect which commits added matching lines. A preview needs a complete
+        scan and matches in at least two commits. This preview leaves the
+        policy unchanged. The optional <code>--write</code> flag targets
+        <code>.roam/rules.yml</code>, the policy file for <code>roam pr-analyze</code>.</p>
 
       <h3 id="mcp-integration">6. Connect your agent</h3>
       <p>For Claude Code, preview the change and check which tools this installation exposes.</p>
