@@ -46,7 +46,7 @@ from tests._helpers.repo_root import repo_root
 # og.png pointing at deployed assets on roam-code.com). All 3
 # .well-known card path variants stay byte-identical per the W792
 # invariant.
-_EXPECTED_CARD_SHA256 = "8b04f00afce09ec5236902ac8f47ecbb8b27254e35cfd15c13f934b231eed841"
+_EXPECTED_CARD_SHA256 = "b213c9f53ae96a9ccf9252018b28d61048fa4be0e1853971f52db1da7cbd2750"
 
 
 def _card_path() -> Path:

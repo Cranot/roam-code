@@ -88,6 +88,7 @@
 <p>All notable changes to <a href="https://github.com/Cranot/roam-code">roam-code</a> will be documented in this file.</p>
 <p>The format is based on <a href="https://keepachangelog.com/">Keep a Changelog</a>, and this project adheres to <a href="https://semver.org/">Semantic Versioning</a>.</p>
 <h2>[Unreleased]</h2>
+<h2>[14.3.0] — 2026-12-17</h2>
 <p>When replacing a legacy workflow, two implementations can agree on the final total and still behave differently on the next action. Roam can now compare what happened after each step and help you choose which cases to run again.</p>
 <p><strong>After upgrading</strong>, run <code>roam index --force</code> once in each existing project to refresh definitions, call edges and type references.</p>
 <h3>Added</h3>
@@ -107,7 +108,7 @@
 <li><strong>Rule generation.</strong> If you use <code>roam rules-suggest --write</code>, choose a module with <code>--review-import MODULE</code> first. A warning rule requires matching additions in at least two distinct commits and a complete scan of the requested range. Detector counts alone no longer generate a policy.</li>
 <li><strong>Historical review.</strong> PR Replay reports the Git range and commit count across merges, preserves detector severity and withholds recommendations for incomplete scans. Multiple hits in one commit count once toward recurrence.</li>
 <li><strong>Runtime evidence.</strong> Trace ingestion uses file paths to distinguish same-named symbols. Runtime hotspots report unmatched observations separately so you can check what contributed to the ranking. Re-ingest existing traces to refresh their matches.</li>
-<li><strong>Website and guides.</strong> Explore an interactive code map, follow a release handover and check a saved Django field. PR Replay reports now link to current service availability and describe the existing agreement's credit window.</li>
+<li><strong>Website and guides.</strong> Explore Roam’s import map, trace a checkout change, compare two versions of a cart and verify a repair. The README, CLI guides and agent instructions show the commands and what to check in their results. PR Replay reports now link to current service availability and describe the existing agreement's credit window.</li>
 </ul>
 <h3>Fixed</h3>
 <ul>

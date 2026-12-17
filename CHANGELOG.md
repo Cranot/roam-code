@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [14.3.0] — 2026-12-17
+
 When replacing a legacy workflow, two implementations can agree on the final total and still behave differently on the next action. Roam can now compare what happened after each step and help you choose which cases to run again.
 
 **After upgrading**, run `roam index --force` once in each existing project to refresh definitions, call edges and type references.
@@ -28,7 +30,7 @@ When replacing a legacy workflow, two implementations can agree on the final tot
 - **Rule generation.** If you use `roam rules-suggest --write`, choose a module with `--review-import MODULE` first. A warning rule requires matching additions in at least two distinct commits and a complete scan of the requested range. Detector counts alone no longer generate a policy.
 - **Historical review.** PR Replay reports the Git range and commit count across merges, preserves detector severity and withholds recommendations for incomplete scans. Multiple hits in one commit count once toward recurrence.
 - **Runtime evidence.** Trace ingestion uses file paths to distinguish same-named symbols. Runtime hotspots report unmatched observations separately so you can check what contributed to the ranking. Re-ingest existing traces to refresh their matches.
-- **Website and guides.** Explore an interactive code map, follow a release handover and check a saved Django field. PR Replay reports now link to current service availability and describe the existing agreement's credit window.
+- **Website and guides.** Explore Roam’s import map, trace a checkout change, compare two versions of a cart and verify a repair. The README, CLI guides and agent instructions show the commands and what to check in their results. PR Replay reports now link to current service availability and describe the existing agreement's credit window.
 
 ### Fixed
 
