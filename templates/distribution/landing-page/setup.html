@@ -172,19 +172,30 @@
   <section class="whats-in" id="first-result">
     <div class="whats-in-inner whats-in-inner--prose">
       <h2>3. Check a result against code you know</h2>
-      <p class="lede">Pick a function in your project and give your agent a small first task:</p>
-      <blockquote>Use Roam to find this function's definition and references. Show me the source locations and name any incomplete results.</blockquote>
-      <p>Use the actual function name. Check that the result points into the intended
-        project and inspect a returned reference in the source. An empty or incomplete
-        result is something to investigate, not proof that the function has no callers.</p>
+      <p class="lede">Pick a function with a caller you know. Give your agent the file path and function name. Keep the caller to yourself until you check the result.</p>
+      <blockquote>Use Roam to find this function's definition and references. Show me the file, line and one place that calls it. Open both locations and explain what the caller does with the result. Tell me what you could not verify. Leave the code unchanged.</blockquote>
+      <p>Open the reported source locations in the intended project. Check the
+        definition, especially when two files share a function name.
+        A path hint can still lead to another definition. An empty or incomplete
+        result does not establish that the function has no callers.</p>
+      <details class="route-check">
+        <summary>What should I see in the terminal?</summary>
+        <p>From the indexed project root, replace <code>calculate_total</code> with a unique function name. Search for the definition, then inspect the returned callers.</p>
+        <pre><code>roam --json search calculate_total
+roam --json impact calculate_total</code></pre>
+        <p>Look at the matched file first. Check the names and locations under <code>direct_dependents.call</code> if present. A caller list helps you choose a test. It cannot tell you which rounding rule is correct.</p>
+        <a href="/#home-example-heading">See three callers in a small checkout example</a>
+      </details>
       <details class="route-check">
         <summary>What if my agent missed a caller?</summary>
         <p>Check which repository the agent opened. Refresh the index with <code>roam index</code> and repeat the query. If the caller is still missing, inspect the import or dynamic dispatch in the source and record the gap. Keep the relevant test in your plan.</p>
         <a href="/docs/agent-contract#canonical-envelope">Read the fields behind a result</a>
       </details>
-      <p>Follow the <a href="/docs/integration-tutorials#validate-connection">first-result checklist</a>
-        for connection checks and recovery steps. Then use Roam on your next code
-        question; refresh the index with <code>roam index</code> after changes.</p>
+      <p>Use the <a href="/docs/integration-tutorials#validate-connection">first-result checklist</a>
+        if a command works in your terminal but the agent cannot call it. Refresh
+        the index with <code>roam index</code> after changes.</p>
+      <p>Ready to compare implementations? <a href="/compare#lookup-example">Test a discount lookup</a>
+        and <a href="/docs/agent-contract#handoff">leave a check another reviewer can repeat</a>.</p>
     </div>
   </section>
 

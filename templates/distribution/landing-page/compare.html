@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>Compare Roam — Context alongside your coding tools</title>
-  <meta name="description" content="Compare the jobs of coding agents, review tools, local code-graph tools, and Roam. Inspect concrete capabilities, dated vendor sources, and the limits of the evidence.">
+  <meta name="description" content="Compare Roam with your current tools on a real change. Trace a caller, check a saved field and try a discount lookup where a rewrite changes the answer.">
   <link rel="canonical" href="https://roam-code.com/compare">
   <link rel="icon" type="image/svg+xml" href="/favicon.svg">
   <meta name="theme-color" content="#0049b7">
@@ -18,7 +18,7 @@
   <link rel="stylesheet" href="./landing.css">
   <meta name="robots" content="index,follow">
   <meta property="og:title" content="Compare Roam — Context alongside your coding tools">
-  <meta property="og:description" content="Compare the jobs of coding agents, review tools, local code-graph tools, and Roam. Inspect concrete capabilities, dated vendor sources, and the limits of the evidence.">
+  <meta property="og:description" content="Compare Roam with your current tools on a real change. Trace a caller, check a saved field and try a discount lookup where a rewrite changes the answer.">
   <meta property="og:url" content="https://roam-code.com/compare">
   <meta property="og:image" content="https://roam-code.com/og-code-analysis.png">
   <meta property="og:image:width" content="1731">
@@ -81,10 +81,11 @@
         <strong>Add code connections and local checks.</strong>
       </h1>
       <p class="hero-subhead">
-        Roam gives your agent a local code index and free static checks.
-        It can query callers, investigate algorithm choices, and check a patch's
-        connections without building each analysis from scratch. Refresh the index
-        as code changes. Use the results alongside your reviewer and tests.
+        Ask your agent which callers a change could affect. Repeat with
+        Roam’s local code index and free static checks. Did you find a
+        missed caller or choose a different test?
+        Try the <a href="#saved-field">saved field</a> and <a href="#lookup-example">discount lookup</a>
+        examples without installing anything.
         Vendor tables were last checked <time datetime="2026-06-12">June 12, 2026</time>:
         not a current buying guide. See the <a href="#methodology">sources and limits</a>.
       </p>
@@ -99,8 +100,9 @@
       <aside class="route-panel" aria-label="Make your own comparison">
           <p>Make your own comparison</p>
           <a href="#field-test"><span>01</span><div><strong>Test a real change</strong><small>Compare two investigations on the same commit.</small></div><b aria-hidden="true">→</b></a>
-          <a href="#categories"><span>02</span><div><strong>Find the overlap</strong><small>See what your existing tools already cover.</small></div><b aria-hidden="true">→</b></a>
-          <a href="#methodology"><span>03</span><div><strong>Check the sources</strong><small>Read the dates and limits of the vendor tables.</small></div><b aria-hidden="true">→</b></a>
+          <a href="#lookup-example"><span>02</span><div><strong>Try an optimization</strong><small>See which discount changes with a new lookup.</small></div><b aria-hidden="true">→</b></a>
+          <a href="#categories"><span>03</span><div><strong>Find the overlap</strong><small>See what your existing tools already cover.</small></div><b aria-hidden="true">→</b></a>
+          <a href="#methodology"><span>04</span><div><strong>Check the sources</strong><small>Read the dates and limits of the vendor tables.</small></div><b aria-hidden="true">→</b></a>
         </aside>
     </div>
   </header>
@@ -170,6 +172,120 @@
           values and what you observed. If you could not run a check, mark it unverified.</p>
       </details>
       <p>Preparing a handover? <a href="/pricing#handover">Tell us which rule the next team needs to check.</a></p>
+    </div>
+  </section>
+
+  <section class="lookup-lab" id="lookup-example" aria-labelledby="lookup-heading">
+    <div class="lookup-layout">
+      <div class="lookup-story">
+        <p class="eyebrow">Roam Math · Try a code change</p>
+        <h2 id="lookup-heading">Why did 10%<br>become 25%?</h2>
+        <p>Checkout looks up a discount for every order. Use the <strong>first matching rate</strong>, or 0% if no rate matches the code.</p>
+        <p>In this example <code>roam algo</code> spots a loop inside a loop and suggests a lookup table. Assigning each rate to the same dictionary key keeps the <strong>last</strong> value. When does that matter?</p>
+        <p class="lookup-guide">Select a case to compare the results. These are worked examples. No Python runs in your browser.</p>
+        <a class="lookup-link" href="#lookup-replay">Run the Python example below <span aria-hidden="true">↓</span></a>
+      </div>
+      <div class="lookup-console">
+        <fieldset>
+          <legend>Rates in checkout order</legend>
+          <div class="lookup-picker">
+            <label><input type="radio" name="rates" value="single">One rate</label>
+            <label><input type="radio" name="rates" value="duplicate" checked>Two rates</label>
+            <label><input type="radio" name="rates" value="reverse">Reversed</label>
+            <label><input type="radio" name="rates" value="absent">No match</label>
+          </div>
+        </fieldset>
+        <div class="lookup-readout" aria-live="polite" aria-atomic="true">
+          <div data-lookup="single">
+            <p class="lookup-input">SAVE · 10%</p>
+            <dl>
+              <div><dt>Original search</dt><dd>10%</dd></div>
+              <div><dt>Last value wins</dt><dd>10%</dd></div>
+              <div><dt>Keep the first value</dt><dd>10%</dd></div>
+            </dl>
+            <p class="lookup-result"><strong>Same result</strong> A single match lets both implementations pass. Try adding a second rate.</p>
+          </div>
+          <div data-lookup="duplicate">
+            <p class="lookup-input">SAVE · 10% &nbsp; → &nbsp; SAVE · 25%</p>
+            <dl>
+              <div><dt>Original search</dt><dd>10%</dd></div>
+              <div class="lookup-wrong"><dt>Last value wins</dt><dd>25%</dd></div>
+              <div><dt>Keep the first value</dt><dd>10%</dd></div>
+            </dl>
+            <p class="lookup-result"><strong>Wrong discount</strong> The dictionary overwrites the first entry. The customer gets 25% off instead of the agreed 10%.</p>
+          </div>
+          <div data-lookup="reverse">
+            <p class="lookup-input">SAVE · 25% &nbsp; → &nbsp; SAVE · 10%</p>
+            <dl>
+              <div><dt>Original search</dt><dd>25%</dd></div>
+              <div class="lookup-wrong"><dt>Last value wins</dt><dd>10%</dd></div>
+              <div><dt>Keep the first value</dt><dd>25%</dd></div>
+            </dl>
+            <p class="lookup-result"><strong>Wrong discount</strong> Now the customer gets too little. Choosing the smaller rate would also fail. Order matters.</p>
+          </div>
+          <div data-lookup="absent">
+            <p class="lookup-input">NONE · no matching code</p>
+            <dl>
+              <div><dt>Original search</dt><dd>0%</dd></div>
+              <div><dt>Last value wins</dt><dd>0%</dd></div>
+              <div><dt>Keep the first value</dt><dd>0%</dd></div>
+            </dl>
+            <p class="lookup-result"><strong>Same result</strong> All three return the agreed fallback. A missing code needs its own test.</p>
+          </div>
+        </div>
+      </div>
+      <div class="lookup-replay" id="lookup-replay">
+        <p><strong>What the check tells you.</strong> In this example Roam points to the search in <code>discounts.py</code>. You supply the rule about order. A test can reject the wrong discount. Time both versions with typical orders and include the cost of building the table before choosing one.</p>
+        <details>
+          <summary>Reproduce the finding and test the alternative</summary>
+          <p>Use an empty folder with Python 3.11+, Git and the <a href="/docs/getting-started">Roam CLI</a>. Save the complete example as <code>discounts.py</code>. The inputs are lists of records with string codes and integer percentages. The rates stay fixed for the batch.</p>
+          <pre id="lookup-source"><code>def discounts(orders, rates):
+    result = []
+    for order in orders:
+        for rate in rates:
+            if order["code"] == rate["code"]:
+                result.append(rate["percent"])
+                break
+        else:
+            result.append(0)
+    return result
+
+def indexed_discounts(orders, rates):
+    first = {}
+    for rate in rates:
+        first.setdefault(rate["code"], rate["percent"])
+    return [first.get(order["code"], 0) for order in orders]
+
+orders = [{"code": "SAVE"}, {"code": "NONE"}]
+a = {"code": "SAVE", "percent": 10}
+b = {"code": "SAVE", "percent": 25}
+for rates, expected in [([a], [10, 0]), ([a, b], [10, 0]), ([b, a], [25, 0])]:
+    assert discounts(orders, rates) == expected
+    assert indexed_discounts(orders, rates) == expected
+
+last = {r["code"]: r["percent"] for r in [a, b]}
+assert last["SAVE"] == 25</code></pre>
+          <p>Run the checks with assertions enabled. Python finishes silently when all assertions pass. The last assertion reproduces the wrong result from the shorter rewrite.</p>
+          <p>Use a disposable folder outside any existing repository. The Git commands commit just this example locally so Roam has a revision to check for freshness.</p>
+          <pre id="lookup-commands"><code>python discounts.py
+git init --quiet
+git add -- discounts.py
+git -c user.name=Example -c user.email=example@example.invalid commit --no-gpg-sign -qm Example -- discounts.py
+roam --json index
+roam --json algo --task nested-lookup --path discounts.py</code></pre>
+          <p>Selected fields from the finding for this example with <a href="https://pypi.org/project/roam-code/14.2.3/">Roam 14.2.3</a></p>
+          <pre id="lookup-finding"><code>{
+  "symbol_name": "discounts",
+  "location": "discounts.py:1",
+  "task_id": "nested-lookup",
+  "suggested_way": "hash-join",
+  "confidence": "low"
+}</code></pre>
+          <p>The catalog suggests indexing one collection. We wrote the <code>setdefault</code> example and assertions to check that suggestion. Confidence can vary by version. The label describes the pattern match. It cannot tell you which discount should win.</p>
+          <p>Check <code>summary.scoped_paths</code> for <code>discounts.py</code>. If <code>summary.partial_success</code> or <code>summary.truncated</code> is true, inspect the gaps. If the finding is missing, check your version and index. You can still run the Python comparison on its own.</p>
+          <p><a href="/docs/command-reference#algorithm-choices">Try the JavaScript membership example</a> or <a href="/docs/agent-contract#handoff">hand the result to your agent</a>.</p>
+        </details>
+      </div>
     </div>
   </section>
 

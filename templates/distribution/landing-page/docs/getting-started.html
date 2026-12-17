@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>Get started — Roam Docs · Install and try your first checks</title>
-  <meta name="description" content="Install Roam, build a local map of your project, and try the first checks. Connect your coding agent and keep test and review decisions explicit.">
+  <meta name="description" content="Install Roam, inspect a function and its callers, then turn one code connection into a test your agent and reviewer can repeat.">
   <link rel="canonical" href="https://roam-code.com/docs/getting-started">
   <link rel="icon" type="image/svg+xml" href="/favicon.svg">
   <meta name="theme-color" content="#0049b7">
@@ -17,7 +17,7 @@
   <link rel="stylesheet" href="/landing.css">
   <meta name="robots" content="index,follow">
   <meta property="og:title" content="Get started — Roam Docs · Install and try your first checks">
-  <meta property="og:description" content="Install Roam, build a local map of your project, and try the first checks. Connect your coding agent and keep test and review decisions explicit.">
+  <meta property="og:description" content="Install Roam, inspect a function and its callers, then turn one code connection into a test your agent and reviewer can repeat.">
   <meta property="og:url" content="https://roam-code.com/docs/getting-started">
   <meta property="og:image" content="https://roam-code.com/og-code-analysis.png">
   <meta property="og:image:width" content="1731">
@@ -85,34 +85,29 @@
     <p class="eyebrow">Tutorial</p>
     <h1>Get started with Roam</h1>
     <p class="subtitle">
-      Install the tools, map your project, and try your first checks.
-      Setup time varies with the project and your machine.
+      Pick a function you know. Find one place that calls it and a test
+      that would tell you if a change broke the behavior you care about.
     </p>
-    <nav class="route-jumps" aria-label="On this page"><a href="#install">Install</a><a href="#hands-on">Try a change</a><a href="#keep-index-current">Refresh the index</a><a href="#troubleshooting">Fix setup issues</a></nav>
+    <nav class="route-jumps" aria-label="On this page"><a href="#install">Install</a><a href="#first-check">Trace a caller</a><a href="#keep-index-current">Refresh the index</a><a href="#hands-on">Try another task</a><a href="#troubleshooting">Fix setup issues</a></nav>
     <div class="callout">
-      Roam helps your agent understand connected code and investigate changes.
-      Static findings are leads, not permission to ship; keep tests and review
-      in the workflow. Installation and the first parser download need network
-      access. See the <a href="/security#network-boundary">network boundaries</a>
-      before setting up an offline environment.
+      <strong>Want to see the result first?</strong>
+      Open the <a href="#first-check">checkout example</a> without installing
+      anything. If you already have Roam,
+      <a href="/docs/integration-tutorials#mcp-host-tutorial">connect your agent</a>
+      or follow the command-line steps below.
     </div>
 
     <section id="why-roam">
-      <h2>Why Roam is different</h2>
+      <h2>What you’ll need</h2>
       <p>
-        Roam adds a local map and static checks to the tools your agent
-        already uses. Three useful parts of that workflow:
+        Roam builds a local index of definitions, calls, imports and Git history.
+        Your agent can query those connections and run static checks without
+        rebuilding each analysis. Choose a repository you can index locally.
       </p>
       <ul>
-        <li><strong>Credential-free.</strong> No account, no API key, no cloud login. <code>pip install</code> and run.</li>
-        <li><strong>Local analysis by default.</strong> Source parsing and analysis stay on the machine with no automatic telemetry or upload. Run <code>roam index --force</code> once while connected to prewarm parser binaries before air-gap use; avoid the explicit network triggers listed on the <a href="/security#network-boundary">security page</a>.</li>
-        <li><strong>Optional records of checks.</strong> The run ledger and proof-bundle workflow, when configured, can save a portable <code>ChangeEvidence</code> packet. Read <a href="/docs/architecture#eight-evidence-questions">what the record contains</a> and which checks are missing. A signed record does not prove who acted, complete coverage, or permission to ship.</li>
+        <li><strong>For local analysis</strong> you need Python 3.11+ and disk space for the index. Static checks use no account, API key or model calls. Your agent’s model usage is separate.</li>
+        <li><strong>For offline work</strong> install the package and download the parsers while connected. Run <code>roam index --force</code> once on a supported project to warm the parser cache. Review <a href="/security#network-boundary">optional network features and connected agents</a>. Ordinary analysis does not automatically upload source or telemetry.</li>
       </ul>
-      <p>
-        Underneath sits a SQLite-backed graph of symbols, calls, imports, architecture layers,
-        git history, smells, clones, and algorithmic patterns across 28 languages. Side-by-side
-        vendor research on <a href="/compare">/compare</a>.
-      </p>
     </section>
 
     <section id="install">
@@ -121,32 +116,64 @@
 
         <article class="step">
           <h3>Step 1: Install</h3>
-<pre><code>pip install "roam-code[mcp]"</code></pre>
-          <p>Requires Python 3.11+. <code>pipx install "roam-code[mcp]"</code> and <code>uv tool install "roam-code[mcp]"</code> work too. Drop <code>[mcp]</code> if you only want the CLI.</p>
+<pre><code>pip install "roam-code[mcp]"
+roam --version</code></pre>
+          <p>Run this in your Python environment for the command line and Model Context Protocol (MCP) server. Alternatives include <code>pipx install "roam-code[mcp]"</code> and <code>uv tool install "roam-code[mcp]"</code>. Use <code>pip install roam-code</code> for the CLI alone.</p>
         </article>
 
         <article class="step">
           <h3>Step 2: Index the repo</h3>
-<pre><code>cd /path/to/your/repo
-roam init</code></pre>
-          <p>Creates <code>.roam/index.db</code>, fitness rules, and a starter ignore file when absent. Initial runtime depends on repository size, history, and the parser cache. Add <code>--with-ci=github</code> or run <code>roam ci-setup --platform github --write</code> to generate CI explicitly.</p>
+          <p>Open your project’s root directory and run</p>
+<pre><code>roam index</code></pre>
+          <p>This builds or refreshes <code>.roam/index.db</code>. Keep the local index out of version control. Check which files Roam indexed and any parser warnings. Time varies with repository size, history and the parser cache.</p>
         </article>
 
         <article class="step">
-          <h3>Step 3: Check repo health</h3>
-<pre><code>roam health</code></pre>
-          <p>Architectural score with cycle, component, and coupling findings. Run <code>roam health --explain</code> for score contributions and <code>roam doctor</code> for installation and index checks. Use <code>roam --sarif health</code> for GitHub Code Scanning or <code>roam health --gate</code> to enforce configured quality checks. These commands do not run your test suite.</p>
+          <h3>Step 3: Find your function</h3>
+          <p>Replace <code>calculate_total</code> with a name in your code.</p>
+<pre><code>roam search calculate_total</code></pre>
+          <p>Open the matching file and check the definition. For this first exercise choose a name that points to just one function.</p>
         </article>
 
         <article class="step">
           <h3>Step 4: Check before the next change</h3>
+          <p>Replace <code>&lt;symbol&gt;</code>, including both brackets, with that name.</p>
 <pre><code>roam preflight &lt;symbol&gt;</code></pre>
-          <p>Inspect callers, related tests, complexity, and architecture findings before editing. Your agent can use the results to plan what else to read and check. Missing connections remain unknown; suggested tests still need to run.</p>
-          <p>Preflight reports risk; it does not block an edit or pull request by itself.</p>
+          <p>Inspect the reported callers, test candidates and any incomplete checks. Preflight reports risk. It does not block an edit or pull request by itself. Suggested tests still need to run.</p>
         </article>
 
       </div>
+      <p>To create starter fitness rules and an ignore file when absent, use <code>roam init</code>. To generate GitHub Actions configuration explicitly, run <code>roam ci-setup --platform github --write</code>. Review the files before committing.</p>
       <p><strong>Historical example.</strong> The <a href="https://github.com/Cranot/roam-code/blob/main/docs/fresh-install-smoke.md">v13.2 fresh-install smoke transcript, 18 May 2026</a> records commands run in a clean environment against a three-file synthetic project. It is a dated example, not a test of the current package or your installation.</p>
+    </section>
+
+    <section id="first-check">
+      <h2>From one caller to one test</h2>
+      <p>
+        Suppose a price calculation changes. Where could a customer see the
+        wrong total? In our <a href="/#home-example-heading">four-function checkout example</a>,
+        the following query found three direct callers. You can inspect the
+        <a href="/data/examples/checkout-impact-2026-09-13.json">captured JSON</a>
+        now, or <a href="#install">install and index</a> your project, then
+        substitute your own function name.
+      </p>
+<pre><code>roam --json impact calculate_total</code></pre>
+      <ol>
+        <li><strong>Inspect the connection.</strong> In the capture, <code>direct_dependents.call</code> lists <code>place_order</code>, <code>preview_order</code> and <code>apply_discount</code>. The first two give you a pair of outcomes to compare.</li>
+        <li><strong>State the rule.</strong> For this exercise the owner wants the preview and the saved order to agree for an unchanged basket. The index cannot supply that requirement.</li>
+        <li><strong>Test the rule.</strong> In a test environment, preview the basket, place the order and reload it. Compare the saved total with the preview. Try an ordinary basket and a discount that creates a rounding boundary. This is a proposed test. The capture records the lookup only.</li>
+      </ol>
+      <div class="callout">
+        <strong>What to leave for review</strong>
+        <p>Give the next reader the source location, revision, expected and observed totals, and the exact test command. If the order could not be reloaded, say the saved total is unknown. A passing preview check alone leaves that question open.</p>
+        <a href="/docs/agent-contract#handoff">See a short review handoff</a>
+      </div>
+      <p>
+        In your repository, inspect the matched source and any warnings or
+        limits. If several definitions share a name, verify the path and
+        declaration independently. A file hint can fall back to another
+        match on some versions. An empty list cannot rule out external callers.
+      </p>
     </section>
 
     <section id="keep-index-current">
@@ -155,7 +182,7 @@ roam init</code></pre>
 roam doctor                  # check environment and index readiness
 roam health --explain         # inspect architectural score contributions</code></pre>
       <p>
-        Run <code>roam index</code> after a pull, branch switch, or commit.
+        Run <code>roam index</code> after an edit, pull, branch switch or commit.
         Unchanged files reuse existing source data, while Git history is checked
         even when a commit leaves file contents unchanged. For a full rebuild,
         use <code>roam index --force</code>. Preserve <code>.roam/</code> project
@@ -170,17 +197,18 @@ roam health --explain         # inspect architectural score contributions</code>
       <ul>
         <li><strong>Follow a worked example:</strong> <a href="/docs/canonical-demo">From a first scan to a saved review record</a> &mdash; install &rarr; health &rarr; preflight &rarr; critique &rarr; a configured <code>ChangeEvidence</code> packet. Setup time varies by project.</li>
         <li><strong>Agent integration:</strong> <a href="/docs/integration-tutorials#mcp-host-tutorial">Follow your client's setup guide</a> — preview and apply the configuration, restart the connection, then check a result in your project.</li>
-        <li><strong>Command workflows:</strong> <a href="/docs/command-reference">Command Reference</a> — examples and command families. Use <code>roam &lt;command&gt; --help</code> for exact flags and <code>roam surface --json</code> for the complete inventory.</li>
+        <li><a href="/docs/command-reference">Browse commands by task</a>. Use <code>roam &lt;command&gt; --help</code> for exact flags and <code>roam --json surface</code> for your installed inventory.</li>
         <li><strong>Architecture deep-dive:</strong> <a href="/docs/architecture">Architecture</a> — how the <a href="/docs/architecture#pipeline">index pipeline</a>, <a href="/docs/architecture#findings-registry">findings registry</a>, <a href="/docs/architecture#agent-os-substrate">agent-OS substrate</a>, and <a href="/docs/architecture#evidence-compiler">evidence compiler</a> fit together.</li>
-        <li><strong>Agent contract:</strong> <a href="/docs/agent-contract">Agent Contract</a> — context before edit, impact before delete, critique before merge, simulate before refactor, math before optimise.</li>
+        <li><strong>Agent contract</strong> &middot; <a href="/docs/agent-contract">Choose a check for your change</a> and show your agent how to report incomplete evidence.</li>
         <li><strong>Try your own repository:</strong> <a href="/audit#sample">Free local sample</a> — <code>roam pr-replay --tier sample</code> checks the <code>HEAD~5..HEAD</code> commit range by default, not five PR identities. It does not rerun tests.<!-- replay-offer:paid:start-report --> New paid report requests are paused while we fix defects in the reports; see <a href="/audit#tiers">PR Replay</a> for what is open.<!-- /replay-offer --></li>
       </ul>
     </section>
 
     <section id="hands-on">
-      <h2>Hands-on Workflow</h2>
+      <h2>Try another task</h2>
 
       <h3>1. Explore the codebase</h3>
+      <p>These examples use an illustrative login function, path and fixture names. Substitute names from your project.</p>
 <pre><code>roam understand                 # high-level tour: layers, hot paths, frameworks
 roam search auth                # find symbols matching a pattern
 roam symbol auth_login          # callers + callees for one symbol
@@ -191,7 +219,13 @@ roam file src/auth/service.py   # file skeleton (symbols + line ranges)</code></
 roam preflight auth_login       # pre-edit report: callers, tests, complexity and fitness
 roam test-gaps --changed        # static test gaps for unstaged changes</code></pre>
 
-      <h3>3. Working in tests (pytest projects)</h3>
+      <h3>3. Investigate a repeated lookup</h3>
+<pre><code>roam --json --budget 0 algo --list-tasks
+roam --json algo --task nested-lookup</code></pre>
+      <p>The first command lists available checks without scanning code. Find <code>nested-lookup</code> in the results and check its language list. The second command looks for that pattern in an indexed project.</p>
+      <p>Read the matched source before trying a lookup table. If two rows share a key, which one must the caller receive? <a href="/compare#lookup-example">Try a first-match example</a>, then test your own inputs and measure both versions. Keep the original if the replacement changes a required result or brings no useful gain.</p>
+
+      <h3>4. Follow fixtures in a pytest project</h3>
       <p>
         pytest fixtures depend on each other through their parameter names. Indexing records those fixture dependencies, so your agent can trace the tests affected by a fixture change. <code>roam pytest-fixtures</code> shows the chain.
       </p>
@@ -200,7 +234,7 @@ roam pytest-fixtures user       # what depends on `user`
 roam pytest-fixtures --unused   # orphaned fixtures
 roam impact db                  # blast radius traverses fixture edges</code></pre>
 
-      <h3>4. Enforce quality and governance</h3>
+      <h3>5. Check project rules</h3>
 <pre><code>roam check-rules
 roam health --gate</code></pre>
       <p>These use the built-in checks and your configured quality gates.
@@ -209,10 +243,12 @@ roam health --gate</code></pre>
         The <code>rules/community</code> directory belongs to the Roam source
         checkout; installing the package does not add it to your project.</p>
 
-      <h3 id="mcp-integration">5. Integrate with your agent</h3>
+      <h3 id="mcp-integration">6. Connect your agent</h3>
+      <p>For Claude Code, preview the change and check which tools this installation exposes.</p>
 <pre><code>roam mcp-setup claude-code          # preview the configuration
-roam mcp-setup claude-code --write  # write or safely merge ./.mcp.json
 roam mcp --list-tools-json          # inspect this local process's inventory</code></pre>
+      <p>Only run the next command if you want to update the project’s <code>.mcp.json</code> file.</p>
+<pre><code>roam mcp-setup claude-code --write</code></pre>
       <p>Restart the client after changing its configuration or preset, then
         inspect the connected server's tools in that client. A local inventory
         does not establish which installation the client launched. See the
@@ -232,9 +268,9 @@ roam mcp --list-tools-json          # inspect this local process's inventory</co
     </section>
 
     <section id="ci-example">
-      <h2>CI Example (GitHub Actions)</h2>
-      <p>Whole-repository checks for an indexed CI checkout:</p>
-<pre><code>roam init
+      <h2>Run checks in GitHub Actions</h2>
+      <p>Run whole-repository checks in the CI checkout.</p>
+<pre><code>roam index
 roam check-rules --severity error
 roam --sarif health --gate</code></pre>
       <p>
@@ -247,7 +283,8 @@ roam --sarif health --gate</code></pre>
         normally has none. Confirm Git succeeded and the selected scope before
         interpreting an empty report. Static test mappings do not run tests;
         keep your project's test command in CI.</p>
-      <h3>Example: roam + CodeQL co-deploy</h3>
+      <p>The run ledger and bundle workflow, when configured, can save a portable <code>ChangeEvidence</code> record. Inspect <a href="/docs/architecture#eight-evidence-questions">which checks it contains</a> and which are missing. Keep the decision to ship with the reviewer.</p>
+      <h3>Use Roam alongside CodeQL</h3>
       <p>
         Run Roam alongside GitHub CodeQL and upload both SARIF streams to Code Scanning. Inspect the findings and their overlap; two reports do not establish complete coverage. See the sample workflow: <a href="https://github.com/Cranot/roam-code/blob/main/src/roam/templates/ci/roam-sarif-with-codeql.yml"><code>src/roam/templates/ci/roam-sarif-with-codeql.yml</code></a>.
       </p>
@@ -262,8 +299,8 @@ roam --sarif health --gate</code></pre>
         <tbody>
           <tr>
             <td>Command says index missing</td>
-            <td><code>roam init</code></td>
-            <td>Creates/refreshes <code>.roam/index.db</code></td>
+            <td><code>roam index</code></td>
+            <td>Builds or refreshes <code>.roam/index.db</code> in the intended repository</td>
           </tr>
           <tr>
             <td>Environment diagnostics unclear</td>
@@ -276,9 +313,9 @@ roam --sarif health --gate</code></pre>
             <td>Lists tools for this local process; separately inspect the client's connected server and preset</td>
           </tr>
           <tr>
-            <td>Tool hangs from MCP client</td>
-            <td><code>roam init</code></td>
-            <td>See <a href="/docs/mcp-usage#the-cold-start-envelope">Using Roam via MCP</a> — likely missing initial index; run <code>roam init</code> first</td>
+            <td>MCP tool cannot find the project index</td>
+            <td><code>roam doctor</code></td>
+            <td>Check the server’s working directory. For a <a href="/docs/mcp-usage#the-cold-start-envelope">missing index</a>, run <code>roam index</code> in the intended repository.</td>
           </tr>
           <tr>
             <td>Rule results too noisy</td>

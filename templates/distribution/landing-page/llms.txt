@@ -1,22 +1,28 @@
 # roam-code
 
-> Roam gives coding agents reusable local code analysis and checks through the CLI or MCP. Its index returns files, functions, and their connections; pattern checks can pair code with candidate alternatives from an algorithm catalog. Agents use the returned source locations, findings, and check results to decide what to inspect, try, or test instead of implementing each analysis themselves. Refresh the index as code changes. Static checks make no model calls. Alternatives require source inspection, behavior tests, and performance measurement before claiming an improvement. People set direction and decide what ships. Configured evidence workflows can save a record of checks and supplied decisions. Missing checks remain unknown, not proof of safety. A connected agent's own model usage and data handling are separate from Roam's local analysis.
+> Roam gives coding agents a reusable local index and checks they can run from the command line or through the Model Context Protocol (MCP). Query callers to choose where to read, compare code patterns with candidate algorithms and check the intended patch. People define the required behavior and decide what ships.
 
-roam-code (`pip install roam-code` for the CLI, `pip install "roam-code[mcp]"`
-for the MCP server, Python 3.11+) is a local code-analysis toolkit for coding agents. Run `roam index` to refresh the index as code changes.
-The local SQLite index holds symbols, dependencies, call graphs, architecture
-layers, and git history. Imported runtime traces are separate observations,
-not facts inferred from parsing source. Roam exposes analysis through 288 CLI commands and 259 MCP
-tools (17 in the default `core` preset) across 28 languages. AI agents
-(Claude Code, Cursor, Codex, Aider, your own) can call it before, during, and
-after a change when their workflow is configured to do so.
+## Check the available tools
+
+- Python 3.11+. Install the CLI with `pip install roam-code` or include the MCP server with `pip install "roam-code[mcp]"`. Static checks make no model calls. A connected agent's model usage and data handling are separate.
+- Run `roam --json surface` to inspect the installed inventory. The source snapshot lists 288 CLI commands and 259 MCP tools (17 in the default `core` preset) across 28 languages. Check `roam <command> --help` for flags on your installation.
+- In an MCP client, inspect the connected server's tools and parameter schemas. Start with `roam_search_symbol` and `roam_uses` in `core`. For direct access to `roam_impact` and `roam_algo`, use the `review` preset or run the corresponding CLI commands. See [connection checks](https://roam-code.com/docs/integration-tutorials#validate-connection).
+- Before indexing a project, run `roam --json --budget 0 algo --list-tasks`. Find `nested-lookup` in `tasks` and check its `languages`. This lists checks without scanning code.
 
 ## First task in a repository
 
-- Confirm the intended checkout and index freshness. If an index write is appropriate, run `roam index` in the repository root.
-- Pick a known function and substitute its name for SYMBOL in `roam --json impact SYMBOL`. Inspect the resolved definition and one reported caller in source. Treat partial, truncated, ambiguous or empty results as reasons to investigate further.
-- For a change that should preserve stored data, search for endpoint tests independently of the call graph. In a test environment, repeat the same edit from two different starting values and reload both records. Report the expected and observed values separately. Mark checks you could not run as unverified. See the [Django CRM example and our proposed second case](https://roam-code.com/compare#saved-field).
-- Use the [agent contract](https://roam-code.com/docs/agent-contract#canonical-envelope) to interpret the response. For a [captured example](https://roam-code.com/data/examples/checkout-impact-2026-09-13.json), compare the reported callers with the [illustrative checkout](https://roam-code.com/#home-example-heading).
+1. Name one behavior to preserve and its source, such as a ticket or an example supplied by the owner. If the requirement is unclear, record the missing decision. You can still locate relevant code.
+2. Confirm the checkout and revision. If local index writes are appropriate, run `roam index` at the repository root. Refresh after changes. The SQLite index holds symbols, dependencies, call graphs, architecture layers and Git history. Imported runtime traces are separate observations.
+3. Replace SYMBOL with a known function in `roam --json search SYMBOL`, then `roam --json impact SYMBOL`. Inspect its definition and a reported caller in source. Prefer a unique name. If names repeat, check the exact file and declaration independently. A file hint can fall back to another match on some versions.
+4. Inspect the [result state](https://roam-code.com/docs/agent-contract#canonical-envelope), resolution, scope, freshness and limits. In the [captured checkout example](https://roam-code.com/data/examples/checkout-impact-2026-09-13.json), `direct_dependents.call` identifies three caller locations. A completed zero means no calls found in the checked scope. Keep unavailable or ambiguous results open.
+
+## Check the behavior and hand it over
+
+- For a saved field, search for endpoint tests independently of the call graph. In a test environment, repeat the same edit from two different starting values and reload both records. See the [Django CRM example and our proposed second case](https://roam-code.com/compare#saved-field).
+- For an optimization, check the proposed implementation against a valid case and a case that a plausible alternative would get wrong. Try the [first-match example](https://roam-code.com/compare#lookup-example). Measure the original and candidate under a representative workload before claiming a speedup.
+- Report the exact target and revision, the required value and its source, the test command actually run, the observed result and unverified cases. A suggested test is still pending. Recheck if the requirement changes even when the code does not. Use the [review handoff](https://roam-code.com/docs/agent-contract#handoff).
+
+## Keep records in scope
 
 Configured evidence workflows can collect portable change evidence for review.
 Ordinary records, an HMAC-chained run ledger, preparation bundles and optional
@@ -28,30 +34,28 @@ were missing, and distinguish supplied decisions from observed execution.
 The packet does not authenticate who acted or by itself prove semantic
 correctness or merge approval.
 
-Questions your agent can ask Roam:
+## Choose commands by question
 
 - **Codebase overview**: "What does this repo do? What should I read?" -> understand, map, tour, describe, minimap
-- **Context retrieval**: "Pull the exact spans I need." -> retrieve, context, search-semantic, agent-context
+- **Context retrieval**: "Which source locations should I read first?" -> retrieve, context, search-semantic, agent-context
 - **Change impact**: "What could this change affect?" -> preflight, impact, affected-tests, diff, guard
 - **PR review**: "Did the AI miss a clone, a caller, a test?" -> critique, pr-analyze, pr-risk, pr-comment-render
 - **Performance investigation**: "Which patterns deserve a closer look?" -> algo, n1, missing-index, hotspots
 - **Code quality**: "Which functions are complex? Where is code repeated?" -> complexity, clones, smells, health
 - **Architecture checks**: "Is the architecture drifting?" -> layers, clusters, spectral, health, budget, fitness, dark-matter, architecture-drift
-- **Refactor safety**: "Can I simulate this first?" -> simulate, mutate, safe-delete, closure, plan-refactor
+- **Refactor planning**: "Can I simulate this first?" -> simulate, safe-delete, closure, plan-refactor
 - **Multi-agent coordination**: "Can agents work in parallel?" -> fleet, partition, orchestrate, agent-plan
-- **Review records**: "Which checks were recorded, and what is missing?" -> attest, cga, audit-trail-export, audit-trail-verify, --sarif
+- **Review records**: "Which checks were recorded, and what is missing?" -> attest, cga, audit-trail-export, audit-trail-verify
 
-roam algo (legacy alias: roam math) reports candidate algorithmic risks — O(n^2) nested-loop
-lookups, N+1 queries, regex compiled inside hot loops, repeated JSON
-parsing, quadratic string concatenation, branching recursion without
-memoisation, expensive work in request/render loops. Inspect the matched source,
-language context, loop inputs, receiver identity, and ordering requirements;
-run tests and measure before applying advice. Pattern matches are not proof
-that an optimization is correct or beneficial.
+roam algo (legacy alias: roam math) can flag patterns such as nested lookups,
+repeated parsing and possible N+1 queries. Check the language, loop inputs,
+receiver and ordering requirements in the matched source. Use `roam --json algo --task nested-lookup`
+to focus on one pattern. For runtime observations, `roam hotspots --runtime`
+requires imported traces. Check the workload and function before benchmarking.
 
-Use `roam algo` through the CLI. For direct MCP access to `roam_algo`, start
-the server with `ROAM_MCP_PRESET=review`; changing a running server's preset
-requires a restart. The default `core` preset does not expose this tool.
+For direct MCP access to `roam_algo`, start the server with
+`ROAM_MCP_PRESET=review`. Restart it after changing the preset, then
+confirm the connected client can see the tool.
 
 Evidence limits: safe-delete emits SAFE / REVIEW / UNSAFE; unresolved use needs
 review. Test mappings and path-coverage are static, not runtime coverage.
@@ -64,7 +68,7 @@ Roam complements linters, security scanners, and AI reviewers. Use its local
 code connections alongside their findings, tests, and review; neither a map
 nor a clean report establishes runtime safety.
 
-Evidence generation stays on your machine and hash-verifies offline. No automatic source-code or telemetry upload. A cold parser cache retrieves one checksum-verified grammar bundle and retains it locally; prewarm it before air-gap use. Explicit network features are inventoried in docs/network-boundary.md. Apache 2.0. 28 languages supported.
+Ordinary local analysis does not automatically upload source or telemetry. A cold parser cache retrieves a checksum-verified grammar bundle and retains it locally. Prewarm the cache before air-gap use. Check the [network boundary](https://roam-code.com/security#network-boundary) for optional connections and the effect of using a connected agent.
 
 ## Products
 

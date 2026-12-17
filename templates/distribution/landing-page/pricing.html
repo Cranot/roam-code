@@ -92,7 +92,8 @@
           <p>Find the right option</p>
           <a href="#available-heading"><span>01</span><div><strong>Use Roam on your machine</strong><small>Get the free CLI and agent tools.</small></div><b aria-hidden="true">→</b></a>
           <a href="#pr-replay"><span>02</span><div><strong>Evaluate recent changes</strong><small>Try the local sample on your Git history.</small></div><b aria-hidden="true">→</b></a>
-          <a href="#limits-heading"><span>03</span><div><strong>Planning a team budget?</strong><small>See proposed hosted pricing and assumptions.</small></div><b aria-hidden="true">→</b></a>
+          <a href="#handover"><span>03</span><div><strong>Hand over a project</strong><small>Try one check with the next engineer.</small></div><b aria-hidden="true">→</b></a>
+          <a href="#limits-heading"><span>04</span><div><strong>Planning a team budget?</strong><small>See proposed hosted pricing and assumptions.</small></div><b aria-hidden="true">→</b></a>
         </aside>
     </div>
   </header>
@@ -135,12 +136,25 @@
       <h2 id="fit-heading">Keep your agent. Keep your tests.</h2>
       <p class="lede">Roam supplies a local map and checks your existing workflow can use.
         It does not replace your coding agent, test suite, security tools, or shipping decision.</p>
-      <p id="handover"><strong>Handing a project to another team?</strong>
-        <a href="/compare#saved-field">Try two edits in the Django CRM example</a>.
-        Then pick one rule the next team needs to check without your help.</p>
-      <p>Want to discuss your case? Email <a href="mailto:hello@roam-code.com?subject=Roam%20handover%20question">hello@roam-code.com</a>
-        with the upcoming change, what must stay true and who will verify it.
-        Keep code and private data out of the email. This is an enquiry only.</p>
+      <div id="handover" class="handover-check">
+        <p class="eyebrow">Free handover exercise</p>
+        <h3>Can the next engineer check it without you?</h3>
+        <p>Pick one rule the next change must preserve. Try <a href="/compare#saved-field">two edits in the Django CRM example</a> or
+          <a href="/compare#lookup-example">a discount code with two rates</a>.</p>
+        <ol>
+          <li>Write down the required result and where the rule came from.</li>
+          <li>Give the next engineer a valid example and a plausible mistake.</li>
+          <li>Ask them to run the check and explain which result they would accept.</li>
+        </ol>
+        <p>If your existing tests and a clear instruction settle the question, keep them. The
+          <a href="/docs/agent-contract#handoff">handoff example</a> is free to reuse.</p>
+        <details class="route-check">
+          <summary>Still unsure what the next team can verify?</summary>
+          <p>Tell us the upcoming change, what must stay true, who will verify it and what your current check leaves open.
+            Keep code and private data out of the email. This is an enquiry only. We would agree any scope, fee and availability with you in writing before work begins.</p>
+          <p>Email <a href="mailto:hello@roam-code.com?subject=Roam%20handover%20question">hello@roam-code.com</a>. If the link is unavailable, address your message to <strong>hello</strong> at <strong>roam-code.com</strong>.</p>
+        </details>
+      </div>
       <p>A connected agent may send Roam results to its model provider. Package and
         parser downloads need network access; optional online features have their own
         boundaries. <a href="/security">Read what runs where</a>.</p>

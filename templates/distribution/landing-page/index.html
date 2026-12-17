@@ -115,7 +115,7 @@
       <div class="home-intro">
         <p class="home-eyebrow"><span class="signal" aria-hidden="true"></span> Local code intelligence</p>
         <h1>Give your agent<br><em>a code map.</em></h1>
-        <p class="home-lede">See what a change could affect. Roam indexes connections between files and functions so coding agents can query callers, compare patterns with alternatives from the algorithm catalog and rerun free static checks locally.</p>
+        <p class="home-lede">Changing how checkout rounds a price? Roam indexes connections between files and functions so coding agents can query the callers a change could affect. They can run free static checks locally and compare code patterns with alternatives from Roam’s algorithm catalog.</p>
         <div class="home-actions">
           <a class="home-button" href="#install">Set up your agent <span aria-hidden="true">↓</span></a>
           <a class="home-text-link" href="#home-example-heading">See a real example <span aria-hidden="true">↓</span></a>
@@ -158,6 +158,7 @@
           <details><summary>Preview <code>preview_order</code></summary><p>Preview the same basket, then place the order. Do the displayed and final totals agree?</p></details>
           <details><summary>Discounts <code>apply_discount</code></summary><p>Choose a discount that produces a fraction of a cent. Check when the agreed rule says to round.</p></details>
           <p>These are suggested tests. The captured result identifies callers. It cannot tell you the intended rounding rule.</p>
+          <p><a href="/compare#lookup-example">Try a discount rule where a shorter rewrite gives the wrong answer <span aria-hidden="true">↗</span></a></p>
         </div>
       </div>
       <figure class="home-map" aria-labelledby="map-title">
@@ -258,17 +259,17 @@
       <span id="fit" class="home-anchor" aria-hidden="true"></span>
       <div class="home-wrap home-agent-grid">
         <div>
-          <p class="home-eyebrow">A closer look at algorithm choices</p>
-          <h2 id="agent-heading">From a code pattern<br>to another approach.</h2>
-          <p>Roam pairs detected code patterns with alternatives from its algorithm catalog. Your agent gets a place to look and an approach to investigate.</p>
-          <p>The useful question is whether that approach fits the job. A lookup table can change how duplicates, ordering, or updates behave. If the alternative changes required behavior or offers no useful gain on your workload, keep the existing code.</p>
-          <a class="home-text-link" href="/docs/command-reference#algorithm-choices">Explore algorithm checks <span aria-hidden="true">↗</span></a>
+          <p class="home-eyebrow">Roam Math · Algorithm choices</p>
+          <h2 id="agent-heading">Would you give<br>10% off or 25%?</h2>
+          <p>Imagine the same discount code appears twice. Checkout takes the first match. A shorter rewrite keeps the last. Both pass a test with a single rate.</p>
+          <p>Roam points your agent to a repeated search and a lookup table worth trying. Check the rule for duplicates, then measure the cost on real orders. If the rewrite changes the discount or offers no useful gain, keep the existing code.</p>
+          <a class="home-text-link lookup-action" href="/compare#lookup-example">Change the rates and see what happens <span aria-hidden="true">↗</span></a>
         </div>
         <div class="home-agent-note">
           <p class="home-note-label">Illustrative algorithm example</p>
-          <h3>Searching the same list<br>over and over?</h3>
+          <h3>From a repeated search<br>to a test you can keep.</h3>
           <ol>
-            <li><strong>Pattern</strong><span>A list search inside a loop repeats work for each item.</span></li>
+            <li><strong>Pattern</strong><span>Checkout scans every discount rate until it finds a match for the order.</span></li>
             <li><strong>Option</strong><span>Roam’s catalog suggests building a set or lookup table once.</span></li>
             <li><strong>Check</strong><span>The agent checks value types, changes to the list, and whether order, duplicates, or the returned position matter. Then it tests behavior and measures performance.</span></li>
           </ol>
@@ -295,7 +296,7 @@
 
     <section class="home-start" id="install" aria-labelledby="install-heading">
       <div class="home-wrap">
-        <p class="home-eyebrow">Connect the tools. Add the routine.</p>
+        <p class="home-eyebrow">Get started · CLI or MCP</p>
         <div class="home-section-heading">
           <h2 id="install-heading">Start in your<br>own repository.</h2>
           <p>You’ll need Python 3.11+ and a Git repository. Install the tools, index your project, and connect your agent. Then check a result against code you know.</p>
@@ -306,7 +307,7 @@
 roam init</code></pre><p>Replace the path with your project. This builds the index and creates project configuration.</p></li>
           <li><span class="home-step-label">03 / Connect and try a task</span><a class="home-text-link" href="/setup#install-mcp">Choose your agent’s setup guide <span aria-hidden="true">↗</span></a><p>Add the workflow instructions, then ask your agent to find a function you know and show its references. <a href="/docs/integration-tutorials#validate-connection">Follow the first-result checklist</a> to check the project, source locations, and any missing results.</p></li>
         </ol>
-        <p class="home-agent-install">Connect through MCP — a standard way for agents to use tools — or let your agent call the CLI. Add Roam to its workflow so it knows when to use those tools and how to handle incomplete results.</p>
+        <p class="home-agent-install">Using a shell instead? Install <code>pip install roam-code</code> and run <code>roam index</code> in your repository. Then <a href="/docs/getting-started#first-check">check a result against the source</a>.</p>
         <p class="home-agent-install">Start small: <!-- product-fact:defaultMcpToolCount -->17<!-- /product-fact --> tools in
           the default MCP preset, with broader presets for specific work.
           Before an edit, investigate the code and run a preflight report.
@@ -317,7 +318,7 @@ roam init</code></pre><p>Replace the path with your project. This builds the ind
           <p>Want only the index, without project configuration? Use <code>roam index</code> instead of <code>roam init</code>.</p>
           <a class="home-text-link" href="/docs/getting-started">Walk through the getting-started guide <span aria-hidden="true">↗</span></a>
         </div>
-        <p class="home-agent-install">If your agent uses shell commands, <code>pip install roam-code</code> is enough for the CLI. You can inspect the same results yourself. <a href="/docs/mcp-usage">Learn about MCP</a>.</p>
+        <p class="home-agent-install">MCP is a standard way for agents to call tools. <a href="/docs/mcp-usage">Check your connection</a> and <a href="/docs/agent-contract#handoff">give your agent a review to repeat</a>.</p>
       </div>
     </section>
 

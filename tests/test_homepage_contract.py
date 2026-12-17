@@ -408,7 +408,7 @@ def test_homepage_walkthrough_and_connection_example_execute(tmp_path):
     callers = {"orders.py": "place_order", "preview.py": "preview_order", "discounts.py": "apply_discount"}
     for filename, name in callers.items():
         (checkout / filename).write_text(
-            f"from pricing import calculate_total\n\ndef {name}(items):\n    return calculate_total(items)\n",
+            f"from checkout.pricing import calculate_total\n\ndef {name}(items):\n    return calculate_total(items)\n",
             encoding="utf-8",
         )
     (tmp_path / ".gitignore").write_text(".roam/\n", encoding="utf-8")

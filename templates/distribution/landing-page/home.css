@@ -219,7 +219,9 @@
 .home-page .query-run code { color:#f0fff9; background:none; padding:0; overflow-wrap:anywhere; }
 .home-page .query-run p:first-child { margin-bottom:.45rem; }
 .home-page .query-run p:first-child code::before { content:"$ "; color:#b4ff80; }
-.home-page .query-run p:nth-child(3) code { display:inline-block; margin-right:.6rem; color:#87e8d7; }
+.home-page .query-run p:nth-child(3) { display:flex; flex-wrap:wrap; gap:.3rem .6rem; padding:.25rem 0; }
+.home-page .query-run p:nth-child(3) code { display:inline-flex; align-items:center; gap:.45rem; color:#9af7df; }
+.home-page .query-run p:nth-child(3) code::before { content:""; width:.36rem; height:.36rem; border:1px solid currentColor; border-radius:50%; }
 .home-page .query-run a { display:inline-block; margin-top:.5rem; }
 .home-page .home-hero-atlas { --atlas-panel:#102827; --atlas-bg:#0d2222; --atlas-ink:#effff9; --atlas-accent:#a8ff84; --atlas-muted:#b6d5cd; --atlas-line:#34524e; --accent-soft:#16473e; --accent-deep:#e5ffcb; --ink:#effff9; --bg:#102827; color-scheme:dark; border-radius:1rem; box-shadow:0 1.5rem 5rem #0003; }
 .home-page .home-hero-atlas .atlas-widget-title { border-radius:1rem 1rem 0 0; }
@@ -250,6 +252,8 @@
 .home-page .trial-options :focus-visible { outline-color:#b4ff80; }
 .home-page .home-agent { background:#0b2423; }
 .home-page .home-agent :is(.home-eyebrow,.home-note-label) { color:#b4ff80; }
+.home-page .home-agent .lookup-action { color:#b4ff80; border-bottom:1px solid currentColor; padding-bottom:.25rem; }
+.home-page .home-agent .lookup-action:focus-visible { outline-color:#b4ff80; }
 .home-page .home-install-steps pre { background:#102827; color:#c1ffa1; }
 .home-page .home-step-label { font-weight:600; }
 .home-page .home-start { background:#e1f4ec; }

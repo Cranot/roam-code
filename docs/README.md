@@ -12,6 +12,8 @@ the next website deployment; a Git push alone does not publish the site.
 | --- | --- |
 | Understand what Roam is, how to speak about it, and how an agent should trust its output | [Understanding roam-code](understanding-roam.md) |
 | Install and run the first analysis | [Getting started](../templates/distribution/landing-page/docs/getting-started.html) |
+| Reproduce the checkout example in a temporary project | [Run the Python example](../README.md#why-roam-is-different), [inspect the captured caller list](../templates/distribution/landing-page/data/examples/checkout-impact-2026-09-13.json) |
+| Check whether a rewrite keeps the first matching discount | [Compare four inputs](../templates/distribution/landing-page/compare.html#lookup-example), [give the result to a reviewer](../templates/distribution/landing-page/docs/agent-contract.html#handoff) |
 | Run Roam in Docker | [Containers, mount permissions and release evidence](containers.md) |
 | Find a command or workflow | [User command reference](../templates/distribution/landing-page/docs/command-reference.html), [complete command index](COMMANDS.md) |
 | Connect an MCP client | [MCP usage](../templates/distribution/landing-page/docs/mcp-usage.html), [tool inventory](mcp-tools.md) |

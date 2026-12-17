@@ -1,6 +1,9 @@
 """Keep the README's MCP onboarding runnable from the public CLI."""
 
+import json
 import re
+import subprocess
+import sys
 
 from click.testing import CliRunner
 
@@ -11,6 +14,23 @@ from tests._helpers.repo_root import repo_root
 def _first_use():
     readme = (repo_root() / "README.md").read_text(encoding="utf-8")
     return readme.split("## MCP Server", 1)[0]
+
+
+def test_readme_reproduces_the_checkout_callers(tmp_path):
+    """Run the README's temporary project with this checkout's interpreter."""
+    example = _first_use().split("```python\n", 1)[1].split("```", 1)[0]
+    assert example.count('["roam",') == 2
+    example = example.replace('["roam",', f'[{sys.executable!r}, "-m", "roam",')
+    run = subprocess.run([sys.executable, "-c", example], cwd=tmp_path, text=True, capture_output=True, timeout=120)
+    assert run.returncode == 0, run.stderr
+    impact = json.loads(run.stdout)
+    assert impact["partial_success"] is False
+    assert impact["truncated"] is False
+    assert sorted((caller["file"], caller["name"]) for caller in impact["direct_dependents"]["call"]) == [
+        ("checkout/discounts.py", "apply_discount"),
+        ("checkout/orders.py", "place_order"),
+        ("checkout/preview.py", "preview_order"),
+    ]
 
 
 def test_readme_connect_step():

@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>The Agent Contract — Roam Docs · How agents should call Roam</title>
-  <meta name="description" content="Choose useful Roam checks before edits, deletions, reviews, refactors, and optimization. Interpret findings, incomplete results, and saved evidence without overstating them.">
+  <meta name="description" content="Choose Roam checks for an edit, interpret missing evidence and hand off a test another reviewer can repeat. Includes CLI examples and MCP guidance.">
   <link rel="canonical" href="https://roam-code.com/docs/agent-contract">
   <link rel="icon" type="image/svg+xml" href="/favicon.svg">
   <meta name="theme-color" content="#0049b7">
@@ -16,8 +16,8 @@
   <link rel="dns-prefetch" href="//pypi.org">
   <link rel="stylesheet" href="/landing.css">
   <meta name="robots" content="index,follow">
-  <meta property="og:title" content="The Agent Contract — Roam Docs">
-  <meta property="og:description" content="Five rules an AI coding agent should follow when Roam is available — before edit / before delete / before merge / before refactor / before optimise.">
+  <meta property="og:title" content="The Agent Contract — Roam Docs · How agents should call Roam">
+  <meta property="og:description" content="Choose Roam checks for an edit, interpret missing evidence and hand off a test another reviewer can repeat. Includes CLI examples and MCP guidance.">
   <meta property="og:url" content="https://roam-code.com/docs/agent-contract">
   <meta property="og:image" content="https://roam-code.com/og-code-analysis.png">
   <meta property="og:image:width" content="1731">
@@ -82,30 +82,28 @@
   </nav>
 
   <main tabindex="-1" id="main" class="docs-page">
-    <p class="eyebrow">Discipline</p>
+    <p class="eyebrow">Working with an agent</p>
     <h1>The Agent Contract</h1>
-    <p class="subtitle">Five rules an AI coding agent should follow when Roam is available.</p>
-    <nav class="route-jumps" aria-label="On this page"><a href="#surface-at-a-glance">Choose a check</a><a href="#canonical-envelope">Read JSON</a><a href="#verdict-vocabulary">Interpret verdicts</a><a href="#eight-evidence-questions">Review evidence</a></nav>
+    <p class="subtitle">Give your agent a specific behavior to check. Ask it to show the code it inspected, the test it ran and the uncertainty that remains.</p>
+    <nav class="route-jumps" aria-label="On this page"><a href="#choose-check">Choose a check</a><a href="#handoff">Hand off the result</a><a href="#canonical-envelope">Read JSON</a><a href="#eight-evidence-questions">Review evidence</a><a href="#mcp-boundary-security">MCP details</a></nav>
 
     <article>
-      <p>
-        After indexing a repo, agents can query local symbols, calls,
-        dependencies, and Git history through the CLI or available MCP tools.
-        Runtime hot-path analysis additionally needs ingested traces. The
-        questions below help choose useful checks for a change.
-      </p>
-      <p>
-        These are investigation routines, not a guarantee against defects.
-        Read the reported source, refresh the index as code changes, and run
-        the project's required tests. Select the checks that answer the
-        current question instead of treating every change as the same task.
-      </p>
+      <div class="callout">
+        <strong>Try this instruction on an indexed project</strong>
+        <p>“Start with the function named in the ticket. Verify its definition and show me one caller in source. Which test would fail if the required behavior changed? Report whether you ran it. Leave the code unchanged.”</p>
+        <a href="/docs/getting-started#first-check">Follow a captured caller lookup</a>
+      </div>
 
-      <h2 id="surface-at-a-glance">Surface at a glance</h2>
+      <h2 id="surface-at-a-glance">Check what the agent can call</h2>
+      <p>Run this before indexing a project to check your installation.</p>
+      <pre class="terminal" aria-label="Inspect the installed commands and tools"><span class="t-prompt">$</span> <span class="t-cmd">roam --json surface</span></pre>
       <p>
-        Authoritative counts from <code>roam surface --json</code>
-        (v14.3.0rc2). The MCP server exposes a tunable preset surface so the
-        agent sees what it needs, not the entire registry.
+        Read <code>version</code> and <code>commands</code>. Roam can list
+        registered Model Context Protocol (MCP) tools even when the optional
+        server is unavailable. Check <code>summary.mcp_introspection_available</code>
+        and inspect the connected client’s tool list and argument schemas.
+        The table describes the source snapshot (v14.3.0rc2).
+        Your installation may differ.
       </p>
       <div class="table-wrap" tabindex="0" role="group" aria-label="Scrollable reference table"><table>
         <thead><tr><th>Surface</th><th>Count</th><th>Notes</th></tr></thead>
@@ -118,16 +116,32 @@
         </tbody>
       </table></div>
 
-      <h2>1. Before editing — ask for context</h2>
+      <p>
+        In the default <code>core</code> preset, start with
+        <code>roam_search_symbol</code> and <code>roam_uses</code>.
+        For direct access to <code>roam_impact</code> and <code>roam_algo</code>,
+        use the <code>review</code> preset or the corresponding CLI commands.
+        After changing the preset, restart the server and
+        <a href="/docs/integration-tutorials#validate-connection">verify the connection</a>.
+      </p>
+
+      <h2 id="choose-check">Choose a check for the change</h2>
+      <p>Confirm the checkout and refresh its local index with <code>roam index</code>
+        after code changes. Pick the routine that fits the question. In the CLI examples,
+        replace bracketed placeholders with names or paths from your project.</p>
+
+      <h3>1. Find context before editing</h3>
       <pre class="terminal" aria-label="Roam context command"><span class="t-prompt">$</span> <span class="t-cmd">roam context &lt;symbol-or-file&gt;</span></pre>
       <p>
         Returns ranked source locations and related code to inspect. Use
         callers, callees, and test candidates to guide reading; the ranking
         does not guarantee that every relevant file is present. Use full
         <code>--json</code> output when saving evidence or making a gate decision.
+        If names repeat, confirm the file and declaration in source. A file hint
+        can fall back to another match on some versions.
       </p>
 
-      <h2>2. Before deleting — ask for impact</h2>
+      <h3>2. Inspect callers before deleting</h3>
       <pre class="terminal" aria-label="Roam impact command"><span class="t-prompt">$</span> <span class="t-cmd">roam impact &lt;symbol&gt;</span></pre>
       <p>
         Inspect callers and transitive relationships visible in the index.
@@ -139,14 +153,14 @@
         does not prove that dynamic or external consumers do not exist.
       </p>
 
-      <h2>3. Before merging — ask for critique</h2>
+      <h3>3. Review the intended patch</h3>
       <pre class="terminal" aria-label="Roam critique command"><span class="t-prompt">$</span> <span class="t-cmd">roam --json critique --working-tree --intent "Describe the intended change"</span></pre>
       <p>
-        Patch-level structural review. Catches <strong>clones-not-edited</strong>
-        (the agent updated one of three near-identical implementations),
-        caller-impact spikes, and intent mismatch. Exits 5 when high-severity
-        findings are present. Inspect <code>check_status</code> and skipped-check
-        reasons: a partial critique is not merge approval. Clone comparison
+        Replace the quoted intent with the requested change. Roam can flag
+        untouched duplicate implementations, high caller impact and possible
+        intent mismatches. It exits 5 when high-severity findings are present.
+        Inspect <code>check_status</code> and reasons for skipped checks.
+        A partial critique leaves those questions open. Clone comparison
         requires a current <code>roam --json clones --persist</code> scan.
         The working-tree form selects tracked staged and unstaged changes
         against HEAD, not untracked files. For a different range, capture
@@ -154,7 +168,7 @@
         Inspect <code>summary.review_source</code>.
       </p>
 
-      <h2>4. Before refactoring — simulate first</h2>
+      <h3>4. Simulate a structural refactor</h3>
       <pre class="terminal" aria-label="Roam simulate command"><span class="t-prompt">$</span> <span class="t-cmd">roam simulate move &lt;symbol&gt; &lt;new-file&gt;</span>
 <span class="t-prompt">$</span> <span class="t-cmd">roam simulate extract &lt;symbol&gt; &lt;new-file&gt;</span>
 <span class="t-prompt">$</span> <span class="t-cmd">roam simulate delete &lt;symbol&gt;</span></pre>
@@ -166,46 +180,61 @@
         <code>roam split &lt;file&gt;</code> proposes file-level decomposition.
       </p>
 
-      <h2>5. Before optimising — ask for algorithmic risk</h2>
-      <pre class="terminal" aria-label="Roam math command"><span class="t-prompt">$</span> <span class="t-cmd">roam math</span>
-<span class="t-prompt">$</span> <span class="t-cmd">roam algo --confidence high</span></pre>
+      <h3>5. Compare an algorithm with an alternative</h3>
+      <pre class="terminal" aria-label="Roam algorithm commands"><span class="t-prompt">$</span> <span class="t-cmd">roam --json --budget 0 algo --list-tasks</span>
+<span class="t-prompt">$</span> <span class="t-cmd">roam --json algo --task nested-lookup</span></pre>
       <p>
-        Inspect <strong>candidate algorithmic risks</strong> that ordinary
-        syntax/style checks can miss: nested-loop
-        lookups becoming O(n²), N+1 queries, regex compiled inside hot
-        loops, repeated JSON parsing, quadratic string concatenation,
-        branching recursion without memoisation. Check the matched source,
-        varying loop inputs, receiver identity, call ordering, and measured cost
-        before applying advice; a matching pattern is not a performance proof.
+        In the first result, find <code>nested-lookup</code> under <code>tasks</code>
+        and check its <code>languages</code>. The second command looks for nested
+        lookup patterns in an indexed project. Read the matched loop and
+        its caller. Does the caller need every match, the first match or just
+        a yes or no? Try the <a href="/compare#lookup-example">duplicate-key example</a>
+        before replacing a search with a lookup table. Check input types,
+        ordering, updates and missing keys. Keep the existing code if a
+        required behavior changes or measurement shows no useful gain.
       </p>
       <p>
-        Pairs with <code>roam n1</code>, <code>roam missing-index</code>,
-        and <code>roam hotspots</code> for ingested runtime evidence.
-        <code>hotspots</code> requires runtime traces; static churn/complexity
-        rankings are a different metric. See the
+        For a broader scan, use <code>roam algo</code> (legacy alias
+        <code>roam math</code>). For runtime evidence, <code>roam hotspots --runtime</code>
+        requires imported traces. Check the observed workload and the exact
+        function before choosing what to benchmark. See the
         <a href="/docs/command-reference#evidence-limits">evidence limits</a>.
       </p>
 
-      <h2>The whole contract, in one block</h2>
-      <pre class="terminal" aria-label="The agent contract as a script"><span class="t-prompt">#</span> <span class="t-cmd">Before any edit</span>
-<span class="t-prompt">$</span> <span class="t-cmd">roam context &lt;target&gt;</span>
+      <h2 id="handoff">Leave a check the next person can repeat</h2>
+      <p>
+        Start with the requirement and its source. Give the exact revision,
+        definition, test command and case. Separate the expected value from
+        the observed one. Name any omitted inputs, missing checks or unresolved
+        matches. Repeat the check if the requirement or code changes.
+      </p>
+      <div class="callout">
+        <strong>Example handoff after the caller lookup</strong>
+        <p>“The reviewer asked whether the saved order matches the preview
+          for an unchanged basket. The <a href="/data/examples/checkout-impact-2026-09-13.json">captured lookup</a>
+          links both <code>preview_order</code> and <code>place_order</code>
+          to <code>calculate_total</code>. No checkout test was run.
+          Compare the preview with the reloaded order in the test environment.”</p>
+      </div>
+      <p>
+        Imagine a preview of 10.00. Here are three possible outcomes of that
+        follow-up test. These are illustrative values.
+      </p>
+      <div class="table-wrap" tabindex="0" role="group" aria-label="Checkout example outcomes"><table>
+        <thead><tr><th>Observation</th><th>Report to the reviewer</th></tr></thead>
+        <tbody>
+          <tr><td>Reloaded total is 10.00</td><td>The two values agree for this basket. Retain the working case.</td></tr>
+          <tr><td>Reloaded total is 10.01</td><td>The values differ by 0.01. Keep the failing input and investigate where they diverge.</td></tr>
+          <tr><td>Preview passed. Reload failed.</td><td>The saved value is unknown. Record the failure and rerun the missing check.</td></tr>
+        </tbody>
+      </table></div>
+      <p>
+        Matching values alone cannot establish that the price was calculated
+        correctly. For that question, obtain an independent expected price.
+        Keep the decision to ship with the reviewer.
+      </p>
 
-<span class="t-prompt">#</span> <span class="t-cmd">Before any deletion</span>
-<span class="t-prompt">$</span> <span class="t-cmd">roam impact &lt;target&gt;</span>
-<span class="t-prompt">$</span> <span class="t-cmd">roam safe-delete &lt;target&gt;</span>
-
-<span class="t-prompt">#</span> <span class="t-cmd">Before any merge</span>
-<span class="t-prompt">$</span> <span class="t-cmd">roam --json critique --working-tree --intent "Describe the intended change"</span>
-
-<span class="t-prompt">#</span> <span class="t-cmd">Before any refactor</span>
-<span class="t-prompt">$</span> <span class="t-cmd">roam --json simulate move &lt;symbol&gt; &lt;new-file&gt;</span>
-<span class="t-prompt">$</span> <span class="t-cmd">roam plan-refactor &lt;target&gt;</span>
-
-<span class="t-prompt">#</span> <span class="t-cmd">Before any optimisation pass</span>
-<span class="t-prompt">$</span> <span class="t-cmd">roam math</span>
-<span class="t-prompt">$</span> <span class="t-cmd">roam hotspots --danger</span></pre>
-
-      <h2 id="canonical-envelope">The canonical JSON envelope</h2>
+      <h2 id="canonical-envelope">Read the JSON result</h2>
       <p>
         Analysis commands share envelope conventions, but command data,
         MCP error results, metadata tools, and response handles have different
@@ -235,7 +264,7 @@
   "_meta": { "timestamp": "...", "index_age_s": 42 }
 }</span></pre>
       <p>
-        Result-reading rules:
+        Read the fields relevant to the question.
       </p>
       <ul>
         <li><code>isError: true</code> sits <em>inside</em> a successful
@@ -310,32 +339,28 @@
 
       <h2 id="eight-evidence-questions">The eight evidence questions</h2>
       <p>
-        Roam can collect supported command evidence into a
-        <code>ChangeEvidence</code> packet organized around these eight
-        questions. Missing or incomplete evidence remains a gap; a packet
-        does not establish that every AI-assisted change was observed.
-        Each question maps to commands the agent already
-        runs as part of the contract above — the packet just makes the
-        answers portable for a reviewer.
+        When configured, Roam can collect records from supported commands into
+        a <code>ChangeEvidence</code> packet. Use these questions to read it.
+        A packet may cover only part of the work. Label anything missing and
+        distinguish a recorded name or decision from independent confirmation.
       </p>
       <div class="table-wrap" tabindex="0" role="group" aria-label="Scrollable reference table"><table>
-        <thead><tr><th>Question</th><th>Primitives</th></tr></thead>
+        <thead><tr><th>Question</th><th>Where to look</th></tr></thead>
         <tbody>
-          <tr><td>Who acted?</td><td><code>roam runs</code>, <code>roam replay</code>, MCP receipt</td></tr>
-          <tr><td>What authority existed?</td><td><code>roam mode</code>, <code>roam permit</code>, <code>roam lease</code>, <code>roam constitution</code></td></tr>
-          <tr><td>What context was read?</td><td><code>roam context</code>, <code>roam retrieve</code>, pr-bundle</td></tr>
+          <tr><td>Which actor was recorded?</td><td><code>roam runs</code>, <code>roam replay</code>, MCP receipt</td></tr>
+          <tr><td>Which permissions were in place?</td><td><code>roam mode</code>, <code>roam permit</code>, <code>roam lease</code>, <code>roam constitution</code></td></tr>
+          <tr><td>What context was returned?</td><td><code>roam context</code>, <code>roam retrieve</code>, <code>roam pr-bundle</code></td></tr>
           <tr><td>What changed?</td><td><code>roam diff</code>, <code>roam pr-analyze</code>, <code>roam graph-diff</code></td></tr>
           <tr><td>What could break?</td><td><code>roam impact</code>, <code>roam preflight</code>, <code>roam test-impact</code>, <code>roam vuln-reach</code></td></tr>
           <tr><td>What policy applied?</td><td><code>roam rules</code>, <code>roam laws</code>, <code>roam check-rules</code></td></tr>
-          <tr><td>What verified it?</td><td><code>roam test-impact</code>, <code>roam critique</code>, <code>roam pr-bundle</code>, <code>roam runs verify</code></td></tr>
-          <tr><td>Who accepted risk?</td><td><code>roam permit</code>, <code>roam pr-bundle</code>, audit trail</td></tr>
+          <tr><td>Which checks ran?</td><td>Compare <code>roam test-impact</code> candidates with the test runner’s output. Check <code>roam critique</code> for skipped checks. <code>roam runs verify</code> checks the ledger.</td></tr>
+          <tr><td>Whose decision was recorded?</td><td><code>roam permit</code>, <code>roam pr-bundle</code>, audit trail and the reviewer’s own decision record</td></tr>
         </tbody>
       </table></div>
       <p>
-        Roam <em>maps to</em> and <em>supports evidence for</em>
-        governance controls; it does not <em>certify</em> or
-        <em>make compliant</em>. The evidence packet is portable input
-        for the external GRC tool of your choice.
+        For a worked example, follow the <a href="/docs/canonical-demo">local
+        review demo</a>. A packet can support a governance review. It does
+        not certify compliance or establish approval to merge.
       </p>
 
       <h2 id="mcp-boundary-security">MCP boundary security</h2>
@@ -515,66 +540,20 @@
         generation alone does not prove the agent uses it correctly.
       </p>
 
-      <h2>The principle behind the contract</h2>
-      <p>
-        Every command in Roam should answer a real engineering question
-        that an agent or reviewer would ask. If a command doesn't map to
-        a clear question, it's hidden, marked experimental, or improved.
-        The goal isn't fewer commands — it's a clearer mental model.
-      </p>
-      <p>
-        Start with the uncertainty in the change. Choose a useful check,
-        inspect its evidence, and keep the remaining uncertainty visible.
-      </p>
-
       <h2>Where to next</h2>
       <p>
-        Ready to try Roam?
-        <a href="/" class="btn-primary">Install the free CLI</a> ·
-        or read the <a href="/docs/command-reference">command reference</a>
-        for the full surface.
-      </p>
-      <p>
-        <strong>Procurement and audit teams:</strong> the
-        <a href="/governance">Agent Governance Evidence Pack</a> turns
-        the contract into a tamper-evident deliverable with control
-        mapping to SOC 2 CC8.1, ISO/IEC 42001, NIST AI RMF, and EU AI
-        Act Article 12.
-      </p>
-      <p>
-        <strong>See it run:</strong>
-        <a href="/docs/canonical-demo">The worked change-review demo</a> &mdash;
-        local queries, patch review, a saved bundle, and run-ledger verification.
-      </p>
-      <p>
-        <strong>Agent onboarding companions:</strong>
+        <a href="/docs/getting-started#install" class="btn-primary">Install the free CLI</a>
+        or find a check in the <a href="/docs/command-reference">command reference</a>.
       </p>
       <ul>
-        <li><a href="/llms.txt">/llms.txt</a> &mdash;
-          the LLM-friendly index of every Roam doc page. Drop this
-          into your agent's bootstrap prompt to give it the full
-          surface in one fetch.</li>
-        <li><a href="/docs/getting-started">/docs/getting-started</a> &mdash;
-          installation and first checks for the person connecting the agent.</li>
-        <li><a href="/docs/mcp-usage">/docs/mcp-usage</a> &mdash;
-          the MCP-specific call patterns: cold-start envelope, slow-tool
-          handle pattern, typical agent flow, parameter aliases.</li>
-        <li><a href="/docs/mcp-usage#security-stance">/docs/mcp-usage#security-stance</a> &mdash;
-          the public inside-server-vs-gateway stance and which class of
-          defence Roam owns versus which class belongs to the host.</li>
-        <li><a href="/docs/architecture#eight-evidence-questions">/docs/architecture#eight-evidence-questions</a> &mdash;
-          the eight questions every <code>ChangeEvidence</code> packet
-          answers about an AI-assisted change.</li>
-        <li><a href="/governance">/governance</a> &mdash;
-          the buyer-facing Agent Governance Evidence Pack: the same
-          eight questions framed as audit deliverables, with SOC 2,
-          ISO/IEC 42001, NIST AI RMF, and EU AI Act Article 12 control
-          mapping.</li>
-        <li><a href="/audit#evidence">/audit#evidence</a> &mdash;
-          the paid report's evidence questions and stated limits.</li>
-        <li><a href="/docs/architecture">/docs/architecture</a> &mdash;
-          how the call graph, evidence layer, and detector registry fit
-          together. Read once; agents do not need it per call.</li>
+        <li>Give your agent the <a href="/llms.txt">plain-text guide</a>
+          to choosing a command and handing off a result.</li>
+        <li>Read about <a href="/docs/mcp-usage">MCP results and response handles</a>
+          and the <a href="/docs/mcp-usage#security-stance">host’s responsibilities</a>.</li>
+        <li>See how the <a href="/docs/architecture">call graph and detectors</a>
+          fit into the <a href="/docs/architecture#eight-evidence-questions">review record</a>.</li>
+        <li>Check the <a href="/governance">governance mappings</a> and the
+          <a href="/audit#evidence">scope of PR Replay evidence</a>.</li>
       </ul>
     </article>
 

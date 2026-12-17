@@ -589,6 +589,27 @@ checker covers internal destinations and fragments, not external availability.
 These checks do not certify the rendered layout, keyboard interactions, or
 screen-reader experience.
 
+### Keep the two checkout examples reproducible
+
+Run `tests/test_readme_first_use.py`, `tests/test_homepage_contract.py` and
+`tests/test_site_algorithm_example.py` together after changing the examples.
+The README builds a temporary project and commits its files so the index
+has a revision to compare. A staged-only project can return all three
+callers while reporting unknown freshness. The homepage test also checks
+a committed project against the dated JSON excerpt. Keep the
+package import `from checkout.pricing import calculate_total` in both.
+An unqualified import can resolve differently across versions.
+
+For the discount comparison, run the displayed Python and CLI commands on
+the release named beside the output. Check the original search, a table
+that overwrites duplicates and a table that keeps the first match. Reverse
+the order and try a missing code as well. If a later detector scores the
+same pattern differently, preserve the version on the excerpt. Review the
+returned function, location and suggestion separately from the confidence
+label. A timing claim would require its own measurement.
+
+### Check press facts
+
 The Press fact list is owned by `scripts/sync_surface_counts.py`, including
 its bold-number HTML and default-preset count. Test a changed count through the
 real check/write path, not just today's agreement between prose and source.

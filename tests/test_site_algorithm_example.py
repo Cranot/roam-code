@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
+import sys
 
 import pytest
 
@@ -12,6 +13,82 @@ from tests.conftest import invoke_cli
 from tests.test_homepage_contract import SITE, HomepageParser, normalized
 
 pytestmark = pytest.mark.usefixtures("pinned_index_freshness_budget")
+
+
+def _run_example(cli_runner, project, filename, source, commands):
+    """Exercise the displayed Git and index steps, including the first commit."""
+    (project / filename).write_text(source, encoding="utf-8")
+    assert commands[:4] == [
+        "git init --quiet",
+        f"git add -- {filename}",
+        f"git -c user.name=Example -c user.email=example@example.invalid commit --no-gpg-sign -qm Example -- {filename}",
+        "roam --json index",
+    ]
+    assert len(commands) == 5
+    for line in commands[:3]:
+        subprocess.run(line.split(), cwd=project, check=True, capture_output=True, timeout=30)
+    for line in commands[3:]:
+        result = invoke_cli(cli_runner, line.split()[1:], cwd=project)
+        assert result.exit_code == 0, result.output
+    return json.loads(result.stdout)
+
+
+def test_discount_example_matches_the_cli_and_every_displayed_case(tmp_path, cli_runner):
+    page = HomepageParser((SITE / "compare.html").read_text(encoding="utf-8"))
+    lab = next(node for node in page.root.find("section") if node.attrs.get("id") == "lookup-example")
+    snippets = {node.attrs["id"]: next(node.find("code")).text() for node in lab.find("pre")}
+    source = snippets["lookup-source"]
+    lines = snippets["lookup-commands"].splitlines()
+    assert lines[0] == "python discounts.py"
+    assert lines[-1] == "roam --json algo --task nested-lookup --path discounts.py"
+    # Execute both the assertions in the example and independent controls for the four UI choices.
+    cases = {
+        "single": ("SAVE", [10], 10),
+        "duplicate": ("SAVE", [10, 25], 10),
+        "reverse": ("SAVE", [25, 10], 25),
+        "absent": ("NONE", [10, 25], 0),
+    }
+    controls = """
+import json
+for key, (code, values, expected) in json.loads(input()).items():
+    orders = [{"code": code}]
+    rates = [{"code": "SAVE", "percent": v} for v in values]
+    original = discounts(orders, rates)
+    candidate = indexed_discounts(orders, rates)
+    last_value = {r["code"]: r["percent"] for r in rates}.get(code, 0)
+    assert original == candidate == [expected]
+    print(json.dumps([key, original[0], last_value, candidate[0]]))
+"""
+    run = subprocess.run(
+        [sys.executable, "-I", "-B", "-c", source + "\n" + controls],
+        input=json.dumps(cases),
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert run.returncode == 0, run.stderr
+    displayed = {
+        node.attrs["data-lookup"]: [normalized(value.text()) for value in node.find("dd")]
+        for node in lab.find("div")
+        if "data-lookup" in node.attrs
+    }
+    assert {node.attrs["value"] for node in lab.find("input")} == set(cases) == set(displayed)
+    for line in run.stdout.splitlines():
+        key, *values = json.loads(line)
+        assert displayed[key] == [f"{value}%" for value in values]
+    assert len(run.stdout.splitlines()) == len(cases)
+    data = _run_example(cli_runner, tmp_path, "discounts.py", source, lines[1:])
+    assert not data["summary"]["partial_success"] and data["summary"]["scoped_paths"] == ["discounts.py"]
+    assert data["summary"]["truncated"] is False and data["summary"]["detectors_failed"] == 0
+    (finding,) = data["findings"]
+    selected = json.loads(snippets["lookup-finding"])
+    assert set(selected) == {"symbol_name", "location", "task_id", "suggested_way", "confidence"}
+    # The published sample was captured on 14.2.3. Scoring can change even
+    # when the same function and alternative are identified.
+    assert any(link.attrs.get("href") == "https://pypi.org/project/roam-code/14.2.3/" for link in lab.find("a"))
+    assert selected.pop("confidence") == "low"
+    assert finding["confidence"] in {"low", "medium"}
+    assert selected == {key: finding[key] for key in selected}
 
 
 def _example():
@@ -22,21 +99,12 @@ def _example():
     return section, next(sources[0].find("code")).text()
 
 
-def test_published_algorithm_fixture_produces_the_selected_finding(project_factory, cli_runner, monkeypatch):
+def test_published_algorithm_fixture_produces_the_selected_finding(tmp_path, cli_runner):
     section, source = _example()
-    project = project_factory({"lookup.js": source})
-    monkeypatch.chdir(project)
     commands = next(node for node in section.find("pre") if node.attrs.get("id") == "algorithm-example-commands")
     lines = next(commands.find("code")).text().splitlines()
-    assert lines == [
-        "git init --quiet",
-        "git add -- lookup.js",
-        "roam --json index",
-        "roam --json algo --task loop-lookup --path lookup.js",
-    ]
-    result = invoke_cli(cli_runner, lines[-1].split()[2:], cwd=project, json_mode=True)
-    assert result.exit_code == 0, result.output
-    payload = json.loads(result.output)
+    assert lines[-1] == "roam --json algo --task loop-lookup --path lookup.js"
+    payload = _run_example(cli_runner, tmp_path, "lookup.js", source, lines)
     summary = payload["summary"]
     assert summary["partial_success"] is False
     assert summary["detectors_failed"] == 0
