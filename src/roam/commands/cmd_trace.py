@@ -776,12 +776,14 @@ def _reader_screens(conn, stages, scripts, missing_files, query, other_exports):
     """Use directed indexed call edges. File proximity only nominates an export."""
     from collections import deque
 
+    call_placeholders = ",".join("?" for _ in CALL_EDGE_KINDS)
+
     def callers(target):
         return conn.execute(
             "SELECT s.id,s.name,f.path,e.line FROM edges e JOIN symbols s ON s.id=e.source_id "
-            "JOIN files f ON f.id=s.file_id WHERE e.target_id=? AND e.kind IN ('call','calls') "
+            f"JOIN files f ON f.id=s.file_id WHERE e.target_id=? AND e.kind IN ({call_placeholders}) "
             "ORDER BY f.path,e.line,s.id",
-            (target,),
+            (target, *CALL_EDGE_KINDS),
         )
 
     for reader in stages["reader"]:
@@ -815,9 +817,10 @@ def _reader_screens(conn, stages, scripts, missing_files, query, other_exports):
         rows = conn.execute(
             "SELECT s.name,e.line,t.name,g.path,t.line_start FROM edges e JOIN symbols s ON s.id=e.source_id "
             "JOIN files f ON f.id=s.file_id JOIN symbols t ON t.id=e.target_id JOIN files g ON g.id=t.file_id "
-            "WHERE f.path=? AND e.kind IN ('call','calls') AND (t.name LIKE 'export%' OR t.name LIKE 'download%') "
+            f"WHERE f.path=? AND e.kind IN ({call_placeholders}) "
+            "AND (t.name LIKE 'export%' OR t.name LIKE 'download%') "
             "ORDER BY e.line,t.name,g.path",
-            (screen,),
+            (screen, *CALL_EDGE_KINDS),
         )
         for caller, line, symbol, path, definition in rows:
             if path in scripts and _imports(screen, *scripts[screen], symbol, path):
