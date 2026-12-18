@@ -235,8 +235,6 @@ _BUDGET_GAP_KNOWN: frozenset[str] = frozenset(
         "partition",  # nodes + files + dependencies
         # "debt" WIRED through envelope kwargs in both JSON exits.
         "alerts",  # alerts list
-        "algo",
-        "math",  # findings list (math is algo alias)
         "api-drift",  # findings + matches + unmatched
         "auth-gaps",  # controller_gaps + route_gaps
         "dogfood-aggregate",  # findings + parse_failures
@@ -329,7 +327,8 @@ assert not _OVERLAP, f"Commands in BOTH exempt and gap lists: {sorted(_OVERLAP)}
 # removing false positives such as uses/impact and exposing four gaps hidden by
 # the old slack. Invariants plus the identical plan-refactor and
 # suggest-refactoring seams were wired; the exact remaining census is 57.
-_REAL_GAP_THRESHOLD = 57
+# The shared algo/math implementation now forwards the budget for both names.
+_REAL_GAP_THRESHOLD = 55
 
 
 # ---------------------------------------------------------------------------

@@ -19,7 +19,7 @@ if TYPE_CHECKING:
 # _EXTENSION_MAP is kept as a module-level name for backward compatibility with
 # any internal code that references it directly, but it is now an alias.
 _EXTENSION_MAP: dict[str, str] = EXTENSION_MAP
-# File discovery includes secondary mappings outside the primary language set.
+# The discovery map has 75 extensions across 43 labels, including secondary mappings.
 # Some use a generic extractor. Named lookup (indexer) and path lookup
 # (change review) must route those files to the same extractor.
 _MAPPED_LANGUAGES = frozenset(EXTENSION_MAP.values())

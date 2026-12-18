@@ -1608,7 +1608,7 @@ def _precompute_standard_targets_for_precise_reuse(
     return hoisted_standard_targets
 
 
-# Extensions for which an import may resolve to a project path.
+# Normalize 10 project import suffixes (5 JS family, 1 Python, 4 FoxPro).
 _IMPORT_PATH_EXTENSIONS = (".ts", ".js", ".vue", ".tsx", ".jsx", ".py", ".prg", ".mpr", ".scx", ".vcx")
 
 
