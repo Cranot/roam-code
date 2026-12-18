@@ -144,14 +144,55 @@ def test_trailing_comma():
 
 
 # ---------------------------------------------------------------------------
-# Pinned quirks (regression guards on documented limitations)
+# Defaults / separators that used to corrupt the parameter list
 # ---------------------------------------------------------------------------
 
 
-def test_positional_only_slash_marker_survives():
-    # ``/`` is not stripped or ignored, so it leaks through as a "name".
-    # Pinned so a future cleanup that drops it is a deliberate change.
-    assert parse_param_names("foo(a, /, b)") == ["a", "/", "b"]
+def test_positional_only_slash_marker_is_dropped():
+    # ``/`` (PEP 570) separates positional-only params; it is not itself
+    # a parameter and must not leak through as a phantom name, exactly
+    # like the bare ``*`` keyword-only marker above.
+    assert parse_param_names("foo(a, /, b)") == ["a", "b"]
+    assert parse_param_names("def fetch(url, /, timeout=30)") == ["url", "timeout"]
+
+
+def test_tuple_default_does_not_hide_following_params():
+    # Regression: the parameter list used to end at the first ``)``, so
+    # ``opts=(1, 2)`` truncated the list and ``payload`` vanished.
+    assert parse_param_names("def handler(user_input, opts=(1, 2), payload=None)") == [
+        "user_input",
+        "opts",
+        "payload",
+    ]
+
+
+def test_call_default_does_not_hide_following_params():
+    assert parse_param_names("def f(a=make(1, 2), b)") == ["a", "b"]
+
+
+def test_comma_inside_string_default_invents_no_phantom_param():
+    # Regression: ``name="a,b"`` used to yield a phantom parameter ``b"``.
+    assert parse_param_names('def greet(name="a,b", greeting=None)') == ["name", "greeting"]
+    assert parse_param_names("def f(a='x,y', b)") == ["a", "b"]
+
+
+def test_paren_inside_string_default_does_not_truncate():
+    assert parse_param_names('def f(a=")", b)') == ["a", "b"]
+
+
+def test_comparison_and_shift_defaults_do_not_swallow_params():
+    # ``<`` / ``>`` in a default expression are operators, not generics;
+    # they must not unbalance the angle-depth tracking.
+    assert parse_param_names("def f(a=1>0, b)") == ["a", "b"]
+    assert parse_param_names("def f(a=1<2, b)") == ["a", "b"]
+    assert parse_param_names("def f(a=x>>1, b)") == ["a", "b"]
+    assert parse_param_names("def f(a=x<<1, b)") == ["a", "b"]
+
+
+def test_rest_and_optional_markers_are_stripped():
+    # TS/JS signatures as stored by the extractor: ``...rest`` and
+    # ``a?: string`` name the parameters ``rest`` and ``a``.
+    assert parse_param_names("function f(a?: string, ...rest: number[])") == ["a", "rest"]
 
 
 def test_paren_in_default_is_depth_tracked_not_split():
@@ -178,3 +219,34 @@ def test_returns_plain_list():
     result = parse_param_names("foo(a, b)")
     assert isinstance(result, list)
     assert all(isinstance(n, str) for n in result)
+
+
+def test_escaped_and_triple_quoted_string_defaults():
+    assert parse_param_names(r'def f(a="x\"y,z", b)') == ["a", "b"]
+    assert parse_param_names(r"def f(a='x\'y,z', b)") == ["a", "b"]
+    assert parse_param_names('def f(a="""x,y""", b)') == ["a", "b"]
+    assert parse_param_names("def f(a='''x,y''', b)") == ["a", "b"]
+
+
+def test_nested_brackets_and_generic_annotations():
+    assert parse_param_names("def f(a=(1, (2, 3)), b=[{1: 2}, (3,)], c)") == [
+        "a",
+        "b",
+        "c",
+    ]
+    assert parse_param_names("def f(a: dict[str, int], b: dict[str, list[int]])") == [
+        "a",
+        "b",
+    ]
+
+
+def test_args_kwargs_and_lambda_default():
+    assert parse_param_names("def f(a, *args, **kwargs)") == ["a", "args", "kwargs"]
+    # Commas in the lambda's own parameter list are not outer separators.
+    assert parse_param_names("def f(cb=lambda x, y=1: x + y, b=2)") == ["cb", "b"]
+    assert parse_param_names("def f(cb=lambda: 1, b=2)") == ["cb", "b"]
+
+
+def test_unterminated_string_default_does_not_hang_or_invent_params():
+    assert parse_param_names('def f(a="unterminated, b)') == ["a"]
+    assert parse_param_names("def f(a='unterminated, b)") == ["a"]
