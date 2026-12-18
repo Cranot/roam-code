@@ -294,7 +294,6 @@ def test_test_gaps_changed_excludes_committed_changes_in_clean_ci(tmp_path, monk
         if name in {
             "GIT_CONFIG",
             "GIT_CONFIG_PARAMETERS",
-            "GIT_CONFIG_COUNT",
             "GIT_DIR",
             "GIT_WORK_TREE",
             "GIT_COMMON_DIR",
@@ -302,8 +301,11 @@ def test_test_gaps_changed_excludes_committed_changes_in_clean_ci(tmp_path, monk
             "GIT_OBJECT_DIRECTORY",
             "GIT_ALTERNATE_OBJECT_DIRECTORIES",
             "GIT_TEMPLATE_DIR",
-        } or name.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_")):
+        }:
             monkeypatch.delenv(name, raising=False)
+    # Ignore inherited entries without deleting them. Restoring an empty
+    # value on Windows can leave subsequent Git processes with a missing key.
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "0")
 
     def git(*args):
         return subprocess.run(
