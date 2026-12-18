@@ -18,7 +18,7 @@ class _Binding(NamedTuple):
 class JavaScriptExtractor(LanguageExtractor):
     """Full JavaScript symbol and reference extractor."""
 
-    VERSION = "2.1.1"
+    VERSION = "2.1.2"
 
     @property
     def language_name(self) -> str:
@@ -1693,12 +1693,35 @@ class JavaScriptExtractor(LanguageExtractor):
 
     def _extract_call(self, node, source, refs, scope_name):
         func_node = node.child_by_field_name("function")
+        # Some TS grammars attach await to the callee in await api.get<T>().
+        # Only unwrap that direct shape. (await promise)() calls a result.
+        if (
+            func_node is not None
+            and func_node.type == "await_expression"
+            and node.child_by_field_name("type_arguments")
+        ):
+            func_node = next((c for c in func_node.named_children if c.type != "comment"), None)
+        while func_node is not None and func_node.type in {"parenthesized_expression", "non_null_expression"}:
+            func_node = next((c for c in func_node.named_children if c.type != "comment"), None)
         if func_node is None:
             return
-        if func_node.type == "call_expression":
-            # factory(load())(save()): the returned callable is unknown, but
-            # the factory and both argument lists are observable calls.
-            self._extract_call(func_node, source, refs, scope_name)
+        if func_node.type in {
+            "call_expression",
+            "await_expression",
+            "subscript_expression",
+            "ternary_expression",
+            "binary_expression",
+            "sequence_expression",
+            "arrow_function",
+            "function_expression",
+            "generator_function",
+        }:
+            # Dynamic target or IIFE: visit the callee's code and all arguments
+            # once, without making the entire expression a symbol name.
+            if func_node.type == "call_expression":
+                self._extract_call(func_node, source, refs, scope_name)
+            else:
+                self._walk_refs(func_node, source, refs, scope_name)
             args = node.child_by_field_name("arguments")
             if args is not None:
                 self._walk_refs(args, source, refs, scope_name)

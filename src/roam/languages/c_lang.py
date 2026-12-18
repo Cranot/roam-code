@@ -6,6 +6,8 @@ from .base import LanguageExtractor
 class CExtractor(LanguageExtractor):
     """C/C++ symbol and reference extractor."""
 
+    VERSION = "1.1.0"
+
     @property
     def language_name(self) -> str:
         return "c"
@@ -16,7 +18,7 @@ class CExtractor(LanguageExtractor):
 
     def extract_symbols(self, tree, source: bytes, file_path: str) -> list[dict]:
         symbols = []
-        is_header = file_path.endswith(".h") or file_path.endswith(".hpp")
+        is_header = file_path.lower().endswith((".h", ".hh", ".hpp", ".hxx"))
         self._walk_symbols(tree.root_node, source, symbols, parent_name=None, is_header=is_header)
         return symbols
 
@@ -81,6 +83,22 @@ class CExtractor(LanguageExtractor):
         )
         return qualified
 
+    @staticmethod
+    def _is_include_guard(node) -> bool:
+        """Recognize clean #ifndef NAME / #define NAME guards without evaluating feature flags."""
+        if node.has_error or node.children[0].type != "#ifndef" or node.child_by_field_name("alternative"):
+            return False
+        name = node.child_by_field_name("name")
+        if name is None:
+            return False
+        definition = name.next_named_sibling
+        while definition is not None and definition.type == "comment":
+            definition = definition.next_named_sibling
+        if definition is None or definition.type != "preproc_def":
+            return False
+        macro = definition.child_by_field_name("name")
+        return macro is not None and macro.text == name.text
+
     def _walk_symbols(self, node, source, symbols, parent_name, is_header):
         for child in node.children:
             if child.type == "function_definition":
@@ -104,8 +122,15 @@ class CExtractor(LanguageExtractor):
             elif child.type == "template_declaration":
                 # Process template contents
                 self._walk_symbols(child, source, symbols, parent_name, is_header)
+            elif (
+                is_header
+                and node.type == "translation_unit"
+                and child.type == "preproc_ifdef"
+                and self._is_include_guard(child)
+            ):
+                self._walk_symbols(child, source, symbols, parent_name, is_header)
 
-    def _extract_function(self, node, source, symbols, parent_name, is_header):
+    def _extract_function(self, node, source, symbols, parent_name, is_header, *, kind="function"):
         declarator = node.child_by_field_name("declarator")
         if declarator is None:
             return
@@ -122,7 +147,7 @@ class CExtractor(LanguageExtractor):
             symbols,
             node,
             name,
-            "function",
+            kind,
             parent_name,
             signature=sig.strip(),
             docstring=self.get_docstring(node, source),
@@ -242,6 +267,13 @@ class CExtractor(LanguageExtractor):
             for child in body.children:
                 if child.type == "field_declaration":
                     self._extract_struct_field(child, source, symbols, qualified)
+                elif self.language_name == "cpp" and node.type == "struct_specifier":
+                    # A template wraps its own definition. Do not descend into
+                    # feature branches, friend declarations or local classes.
+                    if child.type == "template_declaration":
+                        child = next((c for c in child.named_children if c.type == "function_definition"), None)
+                    if child is not None and child.type == "function_definition" and not child.has_error:
+                        self._extract_function(child, source, symbols, qualified, is_header, kind="method")
 
     def _extract_struct_field(self, node, source, symbols, struct_name):
         type_node = node.child_by_field_name("type")
@@ -383,8 +415,11 @@ class CExtractor(LanguageExtractor):
                     if decl:
                         name, _ = self._parse_function_declarator(decl, source)
                         if name:
-                            new_scope = name
+                            new_scope = self._function_scope(child, name, source)
                 self._walk_refs(child, source, refs, new_scope)
+
+    def _function_scope(self, node, name, source):
+        return name
 
     def _extract_include(self, node, source, refs, scope_name):
         path_node = node.child_by_field_name("path")
@@ -435,6 +470,42 @@ class CExtractor(LanguageExtractor):
 
 class CppExtractor(CExtractor):
     """C++ extractor extending C with C++ specifics."""
+
+    VERSION = "1.3.0"
+
+    def _extract_call(self, node, source, refs, scope_name):
+        callee = node.child_by_field_name("function")
+        while callee is not None and callee.type == "parenthesized_expression":
+            parts = [part for part in callee.named_children if part.type != "comment"]
+            if len(parts) != 1:
+                break
+            callee = parts[0]
+        if callee is not None and callee.type == "lambda_expression":
+            # An immediately invoked lambda has no callable name. Visit its
+            # captures, body and arguments once in the enclosing scope.
+            self._walk_refs(node, source, refs, scope_name)
+            return
+        super()._extract_call(node, source, refs, scope_name)
+
+    def _function_scope(self, node, name, source):
+        # Two structs can define the same method on one physical line.
+        # Qualify the caller exactly as the symbol walk does.
+        owner = node.parent
+        if owner.type == "template_declaration":
+            owner = owner.parent
+        if owner.type != "field_declaration_list" or owner.parent.type != "struct_specifier":
+            return name
+        parts = [name]
+        while owner is not None:
+            if owner.type in {"struct_specifier", "class_specifier", "namespace_definition"}:
+                token = owner.child_by_field_name("name")
+                if token is None:
+                    return name
+                parts.append(self.node_text(token, source))
+                if owner.type == "namespace_definition":
+                    break
+            owner = owner.parent
+        return "::".join(reversed(parts))
 
     @property
     def language_name(self) -> str:

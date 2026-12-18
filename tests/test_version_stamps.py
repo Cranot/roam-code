@@ -281,3 +281,40 @@ def test_manifest_diff_surfaces_component_version_changes():
 
     diff = manifest_diff(base, bumped)
     assert "component_versions" in diff, "component_versions bump must surface in manifest_diff (drift signal)"
+
+
+def test_incremental_revisits_only_stale_extractor_and_new_mapping(fresh_conn, tmp_path):
+    """Same bytes do not imply the old declaration or edge set is current."""
+    from roam.index.incremental import file_hash, get_index_changed_files
+    from roam.index.manifest import latest_manifest, record_indexer_run
+
+    files = {
+        "m.sql": "sql",
+        "Main.java": "java",
+        "app.php": "php",
+        "a.dart": "dart",
+        "menu.mpr": None,
+        "actions.sh": "bash",
+        "theme.css": "css",
+    }
+    for path, lang in files.items():
+        dest = tmp_path / path
+        dest.write_text("unchanged", encoding="utf-8")
+        fresh_conn.execute(
+            "INSERT INTO files(path,language,hash,mtime) VALUES(?,?,?,?)",
+            (path, lang, file_hash(dest), dest.stat().st_mtime),
+        )
+    record_indexer_run(fresh_conn, tmp_path)
+    versions = latest_manifest(fresh_conn)["component_versions"]
+    versions["extractors"].pop("bash", None)
+    versions["extractors"].pop("css", None)
+    versions["extractors"].update({"sql": "old", "php": "old", "dart": "old"})
+    fresh_conn.execute("UPDATE index_manifest SET component_versions=?", (json.dumps(versions),))
+    assert get_index_changed_files(fresh_conn, list(files), tmp_path) == (
+        [],
+        ["a.dart", "actions.sh", "app.php", "m.sql", "menu.mpr", "theme.css"],
+        [],
+    )
+    fresh_conn.execute("UPDATE files SET language='foxpro' WHERE path='menu.mpr'")
+    record_indexer_run(fresh_conn, tmp_path)
+    assert get_index_changed_files(fresh_conn, list(files), tmp_path) == ([], [], [])

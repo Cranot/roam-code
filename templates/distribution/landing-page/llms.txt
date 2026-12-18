@@ -28,6 +28,12 @@ Check `roam case-table --help` for `--cases` and support for `followups`. If una
 
 For an aggregate on an indexed project, check support for `--counts-only` before adding it. Require `summary.mode=paired_counts`, inspect incomplete checks and review small counts before sharing. Keep raw cases, detailed reports and command logs local.
 
+## Recheck a rule after a migration
+
+1. Check for `--claims` in `roam evidence-diff --help`. In the repository with both commits, run `roam --json evidence-diff --claims ../claims.json` with a [manifest of base citations](https://roam-code.com/docs/agent-contract#review-claims). No index is required. Check each ID, including unknown citations within a review group.
+2. Follow `context_hints` to missing PHP methods. Include confirmed files in `context` and rerun. Read `summary.context_search_limited` and `summary.partial_success`. Even `unchanged_inputs` cannot establish behavior.
+3. For an [equal-count comparison](https://roam-code.com/docs/command-reference#review-claims), declare the full population and identity fields. Check `membership_report.different_members` and `membership_report.unknown`. If supported, `--emit-test` returns Python source for a complete keyed comparison. Review it before saving. Keep the original test and regenerate observations after a repair.
+
 ## Check the behavior and hand it over
 
 - For a saved field, search for endpoint tests independently of the call graph. In a test environment, repeat the same edit from two different starting values and reload both records. See the [Django CRM example and our proposed second case](https://roam-code.com/compare#saved-field).
@@ -129,7 +135,7 @@ have separate costs and data paths.
 ## Current product snapshot
 
 <!-- product-block:snapshot -->
-Source version: 14.3.0; 288 CLI commands; 259 MCP tools; 17 default core tools; 28 languages; Apache-2.0.
+Source version: 14.4.0; 288 CLI commands; 259 MCP tools; 17 default core tools; 28 languages; Apache-2.0.
 Product states: cli: AVAILABLE; mcp: AVAILABLE; prReplay: AVAILABLE; review: PLANNED; cloud: PLANNED.
 PR Replay tiers: sample: OPEN; team: PAUSED; deep: PAUSED.
 Local code analysis and mechanical checks for coding agents.

@@ -8,7 +8,7 @@ import click
 
 from roam.capability import roam_capability
 from roam.commands.resolve import _parse_file_hint, ensure_index, find_symbol, symbol_not_found
-from roam.db.connection import open_db
+from roam.db.connection import batched_in, open_db
 from roam.db.queries import SYMBOL_BY_NAME, SYMBOL_BY_QUALIFIED
 
 # W607-T -- hoisted from inside ``impact()`` so monkeypatch on
@@ -192,23 +192,35 @@ def _collect_dependents(
             path = node.get("file_path", "?")
             name = node.get("name", "?")
             qualified_name = node.get("qualified_name") or name
-            if kind in ("function", "method") and path.endswith((".py", ".pyi")) and "." in qualified_name:
+            if kind in ("function", "method") and (
+                (path.endswith((".py", ".pyi")) and "." in qualified_name)
+                or (path.lower().endswith(".php") and "\\" in qualified_name)
+            ):
                 name = qualified_name
             by_kind.setdefault(edge_kind, []).append([abbrev_kind(kind), name, loc(path, None)])
 
-    # Convention-based Salesforce test discovery
-    sf_test_files = set()
+    # Apex tests conventionally follow the owning type, not a method
+    # name shared by unrelated classes or languages. Batch the candidates.
+    test_names = set()
     for dep_id in dependents | {sym_id}:
-        dep_name = G.nodes.get(dep_id, {}).get("name", "")
-        if dep_name:
-            conv_tests = conn.execute(
-                "SELECT f.path FROM symbols s "
-                "JOIN files f ON s.file_id = f.id "
-                "WHERE (s.name = ? OR s.name = ?) AND s.kind = 'class'",
-                (f"{dep_name}Test", f"{dep_name}_Test"),
-            ).fetchall()
-            for ct in conv_tests:
-                sf_test_files.add(ct["path"])
+        node = G.nodes.get(dep_id, {})
+        if not (node.get("file_path") or "").lower().endswith((".cls", ".trigger")):
+            continue
+        if node.get("kind") in ("class", "interface", "trigger", "enum"):
+            owner = node.get("name")
+        else:
+            owner = (node.get("qualified_name") or "").rpartition(".")[0].split(".")[0]
+        if owner:
+            test_names.update((f"{owner}Test", f"{owner}_Test"))
+    sf_test_files = {
+        row["path"]
+        for row in batched_in(
+            conn,
+            "SELECT f.path FROM symbols s JOIN files f ON s.file_id = f.id "
+            "WHERE s.name IN ({ph}) AND s.kind = 'class' AND f.language = 'apex'",
+            sorted(test_names),
+        )
+    }
 
     return dependents, affected_files, direct_callers, by_kind, sf_test_files, state
 
@@ -815,7 +827,10 @@ def impact_cmd(ctx, name, hops, depth, max_callers, timeout):
                 click.echo(f"{verdict}\n  Tip: {tip}")
             return
 
-        RG = G.reverse()
+        # Traversal and PageRank only read the graph. The builder inserts nodes
+        # and incoming sources in ID order, so the view keeps the same first
+        # callers as a reversed copy even when the display cap fires.
+        RG = G.reverse(copy=False)
         # W607-T -- _collect_dependents composes BFS + sf-test SQL lookups,
         # either of which can raise on a corrupted edge row or SQL-shape
         # regression. Floor to the same 6-tuple shape downstream consumers

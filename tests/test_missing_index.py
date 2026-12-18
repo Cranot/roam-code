@@ -99,6 +99,26 @@ class UserController extends Controller
 # ---------------------------------------------------------------------------
 
 
+def test_migration_without_application_queries_is_incomplete(tmp_path, cli_runner, monkeypatch):
+    root = tmp_path / "schema_only"
+    migrations = root / "database" / "migrations"
+    migrations.mkdir(parents=True)
+    (root / ".gitignore").write_text(".roam/\n")
+    (migrations / "2024_01_01_000000_create_users_table.php").write_text(_MIGRATION_PHP)
+    git_init(root)
+    out, rc = index_in_process(root)
+    assert rc == 0, out
+    monkeypatch.chdir(root)
+    result = invoke_cli(cli_runner, ["missing-index"], cwd=root, json_mode=True)
+    summary = parse_json_output(result, "missing-index")["summary"]
+    assert summary["migrations_scanned"] == 1 and summary["source_files_scanned"] == 0
+    assert summary["partial_success"] is True
+    assert summary["state"] == "no_source_files" and summary["run_state"] == "NO_SOURCE_FILES"
+    assert "0 PHP source files" in summary["verdict"]
+    text = invoke_cli(cli_runner, ["missing-index"], cwd=root, json_mode=False).output
+    assert "0 PHP source files" in text and "No missing indexes detected" not in text
+
+
 @pytest.fixture
 def php_project(tmp_path):
     """Create a PHP Laravel-style project with a migration and controller.

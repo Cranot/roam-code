@@ -4,9 +4,9 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>Roam — Give your agent a code map.</title>
-  <meta name="description" content="Give coding agents free local static checks. Trace callers, compare code patterns with alternatives from a curated catalog and review a patch.">
+  <meta name="description" content="Give coding agents free local static checks. Trace callers, compare code patterns with catalog alternatives and check a rewrite against saved results.">
   <meta property="og:title" content="Roam — Give your agent a code map.">
-  <meta property="og:description" content="Give coding agents free local static checks. Trace callers, compare code patterns with alternatives from a curated catalog and review a patch.">
+  <meta property="og:description" content="Give coding agents free local static checks. Trace callers, compare code patterns with catalog alternatives and check a rewrite against saved results.">
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="Roam">
   <meta property="og:url" content="https://roam-code.com/">
@@ -16,7 +16,7 @@
   <meta property="og:image:alt" content="Roam — Give your agent a code map.">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="Roam — Give your agent a code map.">
-  <meta name="twitter:description" content="Give coding agents free local static checks. Trace callers, compare code patterns with alternatives from a curated catalog and review a patch.">
+  <meta name="twitter:description" content="Give coding agents free local static checks. Trace callers, compare code patterns with catalog alternatives and check a rewrite against saved results.">
   <meta name="twitter:image" content="https://roam-code.com/og-code-analysis.png">
   <meta name="twitter:image:alt" content="Roam — Give your agent a code map.">
   <link rel="canonical" href="https://roam-code.com/">
@@ -48,12 +48,12 @@
     "applicationCategory": "DeveloperApplication",
     "applicationSubCategory": "CodeAnalysisApplication",
     "operatingSystem": "Linux, macOS, Windows",
-    "description": "Free local code analysis and static checks for coding agents. Roam supplies a reusable code index and built-in analyses through the CLI and MCP. Agents can query code connections, inspect code patterns alongside alternatives from Roam's algorithm catalog, and check changes using returned source locations and findings. Refresh the index as code changes. Findings and alternatives need investigation; static checks make no model calls, while the agent's model usage is separate.",
+    "description": "Free local code analysis and static checks for coding agents. Roam indexes connections between files and functions. Agents can inspect callers, compare code patterns with alternatives from Roam's algorithm catalog and review changes through the CLI or MCP. The CLI can also compare saved results from your tests. Refresh the index after edits. Static checks make no model calls. Agent model usage is separate.",
     "url": "https://roam-code.com/",
     "downloadUrl": "https://pypi.org/project/roam-code/",
     "installUrl": "https://pypi.org/project/roam-code/",
     "softwareHelp": {"@type": "CreativeWork", "url": "https://roam-code.com/docs/"},
-    "softwareVersion": "14.3.0",
+    "softwareVersion": "14.4.0",
     "softwareRequirements": "Python 3.11+",
     "image": "https://roam-code.com/og-code-analysis.png",
     "license": "https://www.apache.org/licenses/LICENSE-2.0",
@@ -115,21 +115,23 @@
       <div class="home-intro">
         <p class="home-eyebrow"><span class="signal" aria-hidden="true"></span> Local analysis · CLI + MCP</p>
         <h1>Give your agent<br><em>a code map.</em></h1>
-        <p class="home-lede">Roam indexes the connections between files and functions. Coding agents query that map to see which callers a change could affect. They can also compare patterns in a loop with alternatives from Roam’s algorithm catalog.</p>
+        <p class="home-lede">Roam indexes connections between files and functions. Coding agents query the index for callers a change could affect, compare loop patterns with alternatives from a curated catalog and check rewrites against your saved results.</p>
         <div class="home-actions">
           <a class="home-button" href="#install">Set up your agent <span aria-hidden="true">↓</span></a>
-          <a class="home-text-link" href="#home-example-heading">See a real example <span aria-hidden="true">↓</span></a>
+          <a class="home-text-link" href="#home-example-heading">Trace a checkout change <span aria-hidden="true">↓</span></a>
         </div>
         <p class="home-small">Free static checks run locally without model calls. Your agent’s model usage is separate.</p>
         <div class="query-run">
           <p><code>roam impact calculate_total</code></p>
-          <p>Three direct callers in a four-function fixture</p>
-          <ul aria-label="Indexed callers">
-            <li><code>place_order</code></li>
-            <li><code>preview_order</code></li>
-            <li><code>apply_discount</code></li>
-          </ul>
-          <a href="/data/examples/checkout-impact-2026-09-13.json">View the captured JSON <span aria-hidden="true">↗</span></a>
+          <div class="query-result">
+            <p>Three direct callers in a four-function fixture</p>
+            <ul aria-label="Indexed callers">
+              <li><code>place_order</code></li>
+              <li><code>preview_order</code></li>
+              <li><code>apply_discount</code></li>
+            </ul>
+            <a href="/data/examples/checkout-impact-2026-09-13.json">View the captured JSON <span aria-hidden="true">↗</span></a>
+          </div>
         </div>
       </div>
       <figure class="atlas-widget home-hero-atlas" data-atlas data-compact aria-labelledby="hero-atlas-title">
@@ -150,6 +152,7 @@
     <div class="home-basics">
       <ul class="home-wrap" aria-label="Roam at a glance">
         <li><a href="#compare-behavior">Compare two versions ↓</a></li>
+        <li><a href="/docs/command-reference#review-claims">Test a rewrite ↗</a></li>
         <li><a href="/docs/agent-contract">Agent guide ↗</a></li>
         <li>Windows, macOS &amp; Linux</li><li>28 languages</li><li>Apache 2.0</li>
       </ul>
@@ -219,12 +222,12 @@
         <p class="home-eyebrow">02 / Compare behavior</p>
         <h2 id="replay-title">Same total.<br>Different refund.</h2>
         <p>You’re replacing checkout. Both versions charge €90 for a €100 basket after a €10 store credit. Does the new version remember how the customer paid?</p>
-        <p>Your test harness runs both versions. Roam compares the saved results and flags differences in the fields you choose.</p>
-        <p><a class="home-text-link" href="/docs/command-reference#compare-behavior">Run the comparison locally <span aria-hidden="true">↗</span></a></p>
+        <p>Your test harness runs both versions. Roam compares the saved results. Check which fields changed and which accounts received a refund.</p>
+        <p><a class="home-text-link" href="/docs/command-reference#compare-behavior">Run the cart example locally <span aria-hidden="true">↗</span></a></p>
         <a class="home-text-link" href="/docs/agent-contract#compare-cases">Read the agent guide to <code>--cases</code> <span aria-hidden="true">↗</span></a>
       </div>
       <figure class="replay-sheet">
-        <figcaption>Illustrative checkout replay</figcaption>
+        <figcaption>Illustrative checkout replay <span>Order 01</span></figcaption>
         <table>
           <thead><tr><th scope="col">Step</th><th scope="col">Original</th><th scope="col">Rewrite</th></tr></thead>
           <tbody>
@@ -237,6 +240,16 @@
           <p><strong>€10 restored in the original. €0 in the rewrite.</strong> Checking only the card balance would have missed the difference.</p>
           <p>Keep this as a test if the agreed rule says a refund restores the credit. If either runner omits the balance, record a missing result and collect it again.</p>
         </details>
+        <details class="replay-recipients">
+          <summary>What if the refund goes to someone else?</summary>
+          <p>Try a second example. One account should get a refund. One does. Check which one.</p>
+          <dl class="recipient-pair">
+            <div><dt>Required</dt><dd>Account A</dd></div>
+            <div><dt>Observed</dt><dd>Account B</dd></div>
+          </dl>
+          <p><strong>Two differences.</strong> A missed a refund. B got one in error. Follow the change from an unchanged function to its helper and turn both cases into a regression test.</p>
+          <a class="home-text-link" href="/docs/command-reference#review-claims">Run the two-commit example <span aria-hidden="true">↗</span></a>
+        </details>
       </figure>
     </section>
 
@@ -245,7 +258,7 @@
       <span id="what-roam-catches" class="home-anchor" aria-hidden="true"></span>
       <p class="home-eyebrow">03 / More questions for your agent</p>
       <div class="home-section-heading">
-        <h2 id="questions-heading">What else can<br>the map tell you?</h2>
+        <h2 id="questions-heading">What should your<br>agent check next?</h2>
         <p>Run these commands in an indexed project. Each guide shows how to read the result and where to look next.</p>
       </div>
       <div class="home-question-list">
@@ -332,7 +345,7 @@
         <p class="home-eyebrow">Get started · CLI or MCP</p>
         <div class="home-section-heading">
           <h2 id="install-heading">Start in your<br>own repository.</h2>
-          <p>You’ll need Python 3.11+ and a Git repository. Install the tools, index your project, and connect your agent. Check the source locations against code you know. Your agent can reuse the index across edits.</p>
+          <p>You’ll need Python 3.11+ and a Git repository. Install the tools, index your project, and connect your agent. Check the source locations against code you know. Refresh the index after each edit.</p>
         </div>
         <ol class="home-install-steps">
           <li><span class="home-step-label">01 / Install the agent tools</span><pre><code>pip install "roam-code[mcp]"</code></pre><p>Prefer an isolated install? Use <code>pipx install "roam-code[mcp]"</code> or <code>uv tool install "roam-code[mcp]"</code>.</p></li>

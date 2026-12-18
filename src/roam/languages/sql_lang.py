@@ -1,6 +1,126 @@
 from __future__ import annotations
 
+import re
+
 from .base import LanguageExtractor
+
+# PostgreSQL dumps mix procedural bodies and DDL. A single recoverable
+# grammar error can turn the rest of the dump into one enormous ERROR node.
+_PG_SCRIPT = re.compile(rb"\b(?:plpgsql|check_function_bodies)\b", re.I)
+_COPY_END = re.compile(rb"(?m)^\\\.\r?$")
+_PG_BOUNDARY = re.compile(
+    rb"""(?i)\bset\s+check_function_bodies\s*=|\blanguage\s+plpgsql\b|\bcopy\b|\bfrom\s+stdin\b|--[^\n]*|/\*|(?<![\w$])\$(?:[a-zA-Z_]\w*)?\$|[;'"]"""
+)
+_COMMENT_EDGE = re.compile(rb"/\*|\*/")
+_MASK = bytes(c if c in (10, 13) else 32 for c in range(256))
+
+
+def _pg_statements(source: bytes):
+    """Yield byte-aligned chunks, skipping quoted text and nested comments.
+
+    Project opaque text to whitespace without dropping newlines. Original
+    bytes still supply names, positions and diagnostics.
+    Stop on an incomplete delimiter rather than treating body text as DDL.
+    """
+    data = bytearray(source)
+    start = pos = 0
+    copy_seen = copy_data = False
+    pg_identifiers = False
+    while match := _PG_BOUNDARY.search(source, pos):
+        token = match[0]
+        pos = match.end()
+        if token == b";":
+            if copy_data:
+                # COPY payloads are lines of data, including arbitrary quotes
+                # or SQL-looking text. Only a standalone \. ends the stream.
+                end = _COPY_END.search(source, pos)
+                if end is None:
+                    return
+                pos = end.end()
+                yield start, source[start:pos].translate(_MASK), pg_identifiers
+            else:
+                yield start, bytes(data[start:pos]), pg_identifiers
+            start = pos
+            copy_seen = copy_data = False
+        elif token[:3].lower() in (b"set", b"lan"):
+            # Only top-level dialect evidence, never string or comment text.
+            pg_identifiers = True
+        elif token.lower() == b"copy":
+            copy_seen = True
+        elif copy_seen and token[:4].lower() == b"from":
+            copy_data = True
+        elif token.startswith(b"$"):
+            close = source.find(token, pos)
+            if close < 0:
+                return
+            pos = close + len(token)
+            # Replace by a single quoted literal with the same byte/line layout.
+            data[match.start() : pos] = source[match.start() : pos].translate(_MASK)
+            data[match.start()] = data[pos - 1] = ord("'")
+        elif token == b"/*":
+            depth = 1
+            while depth:
+                edge = _COMMENT_EDGE.search(source, pos)
+                if edge is None:
+                    return
+                depth += 1 if edge[0] == b"/*" else -1
+                pos = edge.end()
+            if b"/*" in source[match.end() : pos]:
+                data[match.start() : pos] = source[match.start() : pos].translate(_MASK)
+        elif token in (b"'", b'"'):
+            escaped = token == b"'" and source[max(0, pos - 2) : pos - 1].lower() == b"e"
+            while pos < len(source):
+                if escaped and source[pos] == 92:
+                    pos += 2
+                elif source[pos] != token[0]:
+                    pos += 1
+                elif source[pos + 1 : pos + 2] == token:
+                    pos += 2
+                else:
+                    pos += 1
+                    break
+            else:
+                return
+    if start < len(source):
+        yield start, bytes(data[start:]), pg_identifiers
+
+
+def _pg_relation_key(name: str):
+    """Match simple PostgreSQL names without folding quoted case or losing the schema."""
+    parts = []
+    for part in name.split("."):
+        if re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_$]*", part):
+            parts.append(part.lower())
+        elif re.fullmatch(r'"[a-zA-Z_][a-zA-Z0-9_$]*"', part):
+            parts.append(part[1:-1])
+        else:
+            return None
+    return tuple(parts)
+
+
+def _bind_pg_relation_names(symbols, refs):
+    """Prefer the unique spelling actually declared in this dump, including quotes."""
+    local = {}
+    for symbol in symbols:
+        if symbol["kind"] == "class":
+            name = symbol["qualified_name"]
+            key = _pg_relation_key(name)
+            if key:
+                local[key] = name if key not in local else None
+    for ref in refs:
+        if ref["kind"] != "reference" or ref.get("sql_index"):
+            continue
+        for field in ("source_name", "target_name"):
+            name = ref.get(field)
+            if not name:
+                continue
+            key = _pg_relation_key(name)
+            if key in local:
+                if local[key] is None:
+                    # Even a verbatim match could choose the wrong declaration.
+                    ref["sql_ambiguous_relation"] = True
+                    break
+                ref[field] = local[key]
 
 
 class SqlExtractor(LanguageExtractor):
@@ -20,6 +140,8 @@ class SqlExtractor(LanguageExtractor):
     the canonical set.
     """
 
+    VERSION = "1.2.0"
+
     @property
     def language_name(self) -> str:
         return "sql"
@@ -31,7 +153,27 @@ class SqlExtractor(LanguageExtractor):
     def extract_symbols(self, tree, source: bytes, file_path: str) -> list[dict]:
         symbols: list[dict] = []
         self._pending_refs: list[dict] = []
-        self._walk_statements(tree.root_node, source, symbols)
+        # Some grammars accept a nested comment up to the first closing
+        # delimiter. A clean tree alone cannot rule out spurious declarations.
+        if _PG_SCRIPT.search(source) or re.search(rb"(?i)\bfrom\s+stdin\b", source):
+            from roam.parser_pack import get_parser
+
+            parser = get_parser("sql")
+            row = col = 0
+            pg_identifiers = False
+            for offset, chunk, pg_identifiers in _pg_statements(source):
+                if re.search(rb"(?i)\b(?:create|alter)\b", chunk):
+                    part = parser.parse(chunk)
+                    if part is not None:
+                        root = part.root_node_with_offset(offset, (row, col))
+                        self._walk_statements(root, source, symbols)
+                newlines = chunk.count(b"\n")
+                row += newlines
+                col = len(chunk) - chunk.rfind(b"\n") - 1 if newlines else col + len(chunk)
+            if pg_identifiers:
+                _bind_pg_relation_names(symbols, self._pending_refs)
+        else:
+            self._walk_statements(tree.root_node, source, symbols)
         return symbols
 
     def extract_references(self, tree, source: bytes, file_path: str) -> list[dict]:
@@ -137,11 +279,10 @@ class SqlExtractor(LanguageExtractor):
                 self._extract_column(child, source, symbols, table_name)
 
     def _extract_column(self, node, source, symbols, table_name) -> None:
-        col_name = None
-        for child in node.children:
-            if child.type == "identifier":
-                col_name = self.node_text(child, source)
-                break
+        # The SQL grammar labels quoted names as literals. Use the name
+        # field so a DEFAULT expression can never stand in for the column.
+        name = node.child_by_field_name("name")
+        col_name = self.node_text(name, source) if name is not None else None
         if not col_name:
             return
 
@@ -203,7 +344,7 @@ class SqlExtractor(LanguageExtractor):
         }
         found_name = False
         for child in col_node.children:
-            if child.type == "identifier" and not found_name:
+            if child == col_node.child_by_field_name("name") and not found_name:
                 found_name = True
                 continue
             if found_name and (child.type in type_node_types or child.type.startswith("keyword_")):
@@ -238,7 +379,7 @@ class SqlExtractor(LanguageExtractor):
         parts = []
         found_type = False
         for child in col_node.children:
-            if child.type == "identifier" and not found_type:
+            if child == col_node.child_by_field_name("name") and not found_type:
                 continue
             # Skip the type node itself
             if not found_type and child.type not in (
@@ -360,7 +501,7 @@ class SqlExtractor(LanguageExtractor):
                         self._pending_refs.append(
                             self._make_reference(
                                 target_name=table_name,
-                                kind="call",
+                                kind="reference",
                                 line=obj_ref.start_point[0] + 1,
                                 source_name=view_name,
                             )
@@ -480,7 +621,7 @@ class SqlExtractor(LanguageExtractor):
                     self._pending_refs.append(
                         self._make_reference(
                             target_name=table_name,
-                            kind="call",
+                            kind="reference",
                             line=child.start_point[0] + 1,
                             source_name=trigger_name,
                         )
@@ -609,6 +750,8 @@ class SqlExtractor(LanguageExtractor):
                             source_name=idx_name,
                         )
                     )
+                    # Index names do not own table-to-table dependency edges.
+                    self._pending_refs[-1]["sql_index"] = True
                 return
 
     # ---- ALTER TABLE ----
@@ -620,7 +763,11 @@ class SqlExtractor(LanguageExtractor):
             return
 
         for child in node.children:
-            if child.type == "add_column":
+            if child.type == "add_constraint":
+                for constraint in child.children:
+                    if constraint.type == "constraint":
+                        self._extract_single_constraint_ref(constraint, source, table_name)
+            elif child.type == "add_column":
                 col_def = self._find_child(child, "column_definition")
                 if col_def:
                     self._extract_column(col_def, source, symbols, table_name)

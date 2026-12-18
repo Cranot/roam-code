@@ -242,3 +242,82 @@ def git_history_shallow(root: Path) -> bool | None:
     except OSError:
         return None
     return None
+
+
+def read_revision_blobs(root: Path, base: str, head: str, paths: list[str]):
+    """Look up literal repository paths at two pinned commits without a checkout.
+
+    Preserve missing paths. Ask Git for sizes before reading unique blob bodies.
+    Protocol errors invalidate the pass, even if a prefix of results was useful.
+    """
+    import io
+    import re
+
+    def batch(option, keys):
+        process = subprocess.run(
+            ["git", "--no-replace-objects", "cat-file", option],
+            cwd=root,
+            env={**(worktree_git_env(root) or os.environ), "GIT_NO_LAZY_FETCH": "1"},
+            input="".join(k + "\n" for k in keys).encode("utf-8"),
+            capture_output=True,
+            timeout=30,
+            check=True,
+        )
+        if process.stderr.strip():
+            raise ValueError("Git returned diagnostics during the object read")
+        return process.stdout
+
+    if not all(isinstance(sha, str) and re.fullmatch(r"[a-f0-9]{40}(?:[a-f0-9]{24})?", sha) for sha in (base, head)):
+        raise ValueError("Supply full lowercase Git commit IDs for base and head")
+    if (
+        len(paths) > 512
+        or not paths
+        or any(
+            not isinstance(p, str)
+            or len(p) > 1024
+            or any(c in p for c in "\x00\n\r\\:")
+            or any(part in {"", ".", ".."} for part in p.split("/"))
+            for p in paths
+        )
+    ):
+        raise ValueError("Use 1 to 512 literal repository-relative paths with forward slashes")
+
+    keys = [base, head, *(f"{rev}:{p}" for rev in (base, head) for p in paths)]
+    lines = batch("--batch-check", keys).split(b"\n")
+    if len(lines) != len(keys) + 1 or lines[-1]:
+        raise ValueError("Incomplete Git object listing")
+    sizes = {}
+    versions = []
+    for i, (k, line) in enumerate(zip(keys, lines)):
+        if i >= 2 and line == k.encode("utf-8") + b" missing":
+            versions.append(None)
+            continue
+        parts = line.split()
+        if len(parts) != 3 or not parts[2].isdigit():
+            raise ValueError("Git could not resolve the supplied commit or file")
+        object_id, kind, size = parts[0].decode("ascii"), parts[1], int(parts[2])
+        if i < 2:
+            if object_id != k or kind != b"commit":
+                raise ValueError("Supply two local Git commits")
+            continue
+        if kind != b"blob" or not re.fullmatch(r"[a-f0-9]{40}(?:[a-f0-9]{24})?", object_id):
+            raise ValueError("Every supplied target must be a Git blob")
+        sizes[object_id] = size
+        versions.append(object_id)
+    # Git sends identical content once, but extraction depends on the path.
+    work_bytes = sum(sizes[oid] for _, oid in set(zip(paths * 2, versions)) if oid)
+    if work_bytes > 32 * 1024 * 1024 or any(size > 2 * 1024 * 1024 for size in sizes.values()):
+        raise ValueError("Reduce the comparison below 32 MiB total and 2 MiB per file")
+
+    data = io.BytesIO(batch("--batch", sizes))
+    blobs = {}
+    for oid, size in sizes.items():
+        if data.readline() != f"{oid} blob {size}\n".encode():
+            raise ValueError("Unexpected Git blob identity")
+        body = data.read(size)
+        if len(body) != size or data.read(1) != b"\n":
+            raise ValueError("Incomplete Git blob")
+        blobs[oid] = body
+    if data.read(1):
+        raise ValueError("Unexpected trailing Git data")
+    return dict(zip(paths, versions)), dict(zip(paths, versions[len(paths) :])), blobs

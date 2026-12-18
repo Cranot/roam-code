@@ -39,10 +39,12 @@ from roam.index.file_roles import classify_file
 from roam.index.incremental import get_index_changed_files
 from roam.index.manifest import GitSnapshot, capture_git_snapshot, record_indexer_run
 from roam.index.parser import (
+    FOXPRO_MEMO_SUFFIXES,
     active_parse_issues,
     detect_language,
     extract_vue_template,
     get_parse_error_summary,
+    memo_lookup_scope,
     parse_file,
     read_source,
     record_parse_issue,
@@ -1844,6 +1846,7 @@ class Indexer:
             sys.stderr.write(f"{msg}\n")
             sys.stderr.flush()
 
+    @memo_lookup_scope()
     def run(
         self,
         force: bool = False,
@@ -2039,11 +2042,18 @@ class Indexer:
             self._log(f"  Prefetched {len(cache)} source files in parallel")
 
     def _insert_file_record(
-        self, conn, rel_path: str, language: str | None, source: bytes, mtime: float | None
+        self,
+        conn,
+        rel_path: str,
+        language: str | None,
+        source: bytes,
+        mtime: float | None,
+        *,
+        hash_input: bytes | None = None,
     ) -> int | None:
         line_count = _count_lines(source)
         complexity = _compute_complexity(source)
-        fhash = hashlib.sha256(source).hexdigest()
+        fhash = hashlib.sha256(source if hash_input is None else hash_input).hexdigest()
         content_head = source[:2048].decode("utf-8", errors="replace") if source else None
         file_role = classify_file(rel_path, content_head)
 
@@ -2103,11 +2113,20 @@ class Indexer:
             return None
 
         source = snapshot.data
-        file_id = self._insert_file_record(conn, rel_path, language, source, snapshot.stable_mtime(full_path))
+        tree, parsed_source, lang = parse_file(full_path, language, source=source)
+        # A table's mtime alone says nothing about a method stored in its
+        # separate memo. Hash the exact pair parsed and require a content check.
+        paired = language == "foxpro" and full_path.suffix.lower() in FOXPRO_MEMO_SUFFIXES
+        file_id = self._insert_file_record(
+            conn,
+            rel_path,
+            language,
+            source,
+            None if paired else snapshot.stable_mtime(full_path),
+            hash_input=parsed_source if paired else None,
+        )
         if file_id is None:
             return None
-
-        tree, parsed_source, lang = parse_file(full_path, language, source=source)
         if tree is None and parsed_source is None:
             return file_id
 

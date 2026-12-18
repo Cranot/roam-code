@@ -1046,6 +1046,430 @@ class TestSCXReferences:
 # ── SCX integration tests ────────────────────────────────────────────
 
 
+class TestFoxProLogicalStatements:
+    def test_menu_uses_program_extractor(self):
+        from roam.languages.registry import get_language_for_file
+
+        assert get_language_for_file("menu.MPR") == "foxpro"
+        assert ".mpr" in FoxProExtractor().file_extensions
+        syms, refs = _extract_foxpro("DO BuildMenu\n", "menu.MPR")
+        assert [s["name"] for s in syms] == ["menu"]
+        assert [r["target_name"] for r in refs] == ["BuildMenu"]
+
+    def test_exact_program_paths_reach_the_cli(self, project_factory, cli_runner):
+        import json
+
+        from tests.conftest import invoke_cli
+
+        project = project_factory(
+            {
+                "ui/menu.MPR": "DO StartForm\nPROCEDURE RefreshView\nDO Repaint\nENDPROC\n",
+                "lib/helpers.prg": "PROCEDURE StartForm\nENDPROC\nPROCEDURE Repaint\nENDPROC\n",
+            }
+        )
+        for target, caller in [("StartForm", "menu"), ("Repaint", "RefreshView")]:
+            out = invoke_cli(cli_runner, ["uses", f"lib/helpers.prg:{target}"], cwd=project, json_mode=True)
+            assert out.exit_code == 0, out.stdout
+            data = json.loads(out.stdout)
+            assert data["summary"]["total_consumers"] == 1
+            assert caller in str(data["consumers"])
+        for name in ("ui/menu.MPR:StartForm", "missing.prg:StartForm", "lib/helpers.prg:Start"):
+            out = invoke_cli(cli_runner, ["uses", name], cwd=project, json_mode=True)
+            assert out.exit_code != 0
+            data = json.loads(out.stdout)
+            assert data["resolution"] == "unresolved"
+            assert data["summary"]["partial_success"] is True
+            assert data["consumers"] == {}
+
+    def test_program_entry_remains_a_caller_before_its_first_helper(self):
+        syms, refs = _extract_foxpro(
+            "#DEFINE FLAG 1\nDO ImportData\nRETURN\nPROCEDURE RefreshView\nDO Repaint\nENDPROC\n",
+            "batch.prg",
+        )
+        assert {(s["name"], s["line_start"], s["line_end"]) for s in syms} == {
+            ("batch", 1, 3),
+            ("RefreshView", 4, 6),
+            ("FLAG", 1, 1),
+        }
+        assert [(r["source_name"], r["target_name"]) for r in refs] == [
+            ("batch", "ImportData"),
+            ("RefreshView", "Repaint"),
+        ]
+        library, _ = _extract_foxpro("* just definitions\n#DEFINE FLAG 1\nPROCEDURE RefreshView\nENDPROC\n")
+        assert {s["name"] for s in library} == {"FLAG", "RefreshView"}
+
+    def test_dynamic_targets_do_not_turn_into_literal_filenames(self):
+        _, refs = _extract_foxpro(
+            "FUNCTION Run\n"
+            "DO FORM (screenName)\n"
+            "DO FORM &screenName\n"
+            "SET PROCEDURE TO (libraryName)\n"
+            "SET CLASSLIB TO &classes\n"
+            "DO FORM 'my forms/wizard.scx'\n"
+            "DO FORM dialog.scx WITH values\n"
+            "ENDFUNC\n"
+        )
+        assert [r["target_name"] for r in refs] == ["my forms/wizard", "dialog"]
+
+    def test_computed_library_and_subscript_are_not_literal_calls(self):
+        _, refs = _extract_foxpro(
+            "FUNCTION Run\n"
+            "SET PROCEDURE TO sys(16) ADDITIVE\n"
+            "SET PROCEDURE TO 'lib/shared (old).prg' ADDITIVE\n"
+            "LOCAL ARRAY rates(4)\n"
+            "old = m.rates(1)\n"
+            "new = calculator.Rates(1)\n"
+            "ENDFUNC\n"
+        )
+        assert [(r["kind"], r["target_name"]) for r in refs] == [("import", "shared (old)"), ("call", "Rates")]
+
+    def test_multiplication_after_continuation_does_not_consume_the_next_line(self):
+        syms, refs = _extract_foxpro(
+            "FUNCTION Price\nRETURN unitPrice ;\n   * qty\nENDFUNC\n\nPROCEDURE Ship\nDO SendBox\nENDPROC"
+        )
+        assert [(s["name"], s["line_end"]) for s in syms] == [("Price", 4), ("Ship", 8)]
+        assert [(r["source_name"], r["target_name"]) for r in refs] == [("Ship", "SendBox")]
+
+    def test_editor_comment_does_not_hide_the_next_routine(self):
+        syms, refs = _extract_foxpro(
+            "FUNCTION First\n*!* DO Disabled\nDO Visible\nENDFUNC\nPROCEDURE Second\nDO FinalStep\nENDPROC\n"
+        )
+        assert [(s["name"], s["line_start"], s["line_end"]) for s in syms] == [
+            ("First", 1, 4),
+            ("Second", 5, 7),
+        ]
+        assert [(r["source_name"], r["target_name"], r["line"]) for r in refs] == [
+            ("First", "Visible", 3),
+            ("Second", "FinalStep", 6),
+        ]
+
+    def test_continue_code_or_comment_according_to_the_semicolon(self):
+        syms, refs = _extract_foxpro(
+            "PROCEDURE ; && name on next line\r\n"
+            "    RunBatch\r\n"
+            "* disabled ;\r\n"
+            "    DO NotActive\r\n"
+            "NOTE\tignored ;\r\n"
+            "    DO AlsoIgnored\r\n"
+            "DO Active && comment ;\r\n"
+            "    DO StillIgnored\r\n"
+            "DO ; && real call\r\n"
+            "    Finished\r\n"
+            "ENDPROC"
+        )
+        assert [(s["name"], s["line_start"], s["line_end"]) for s in syms] == [("RunBatch", 1, 11)]
+        assert [(r["source_name"], r["target_name"], r["line"]) for r in refs] == [
+            ("RunBatch", "Active", 7),
+            ("RunBatch", "Finished", 9),
+        ]
+
+    def test_text_and_strings_cannot_invent_routines_or_calls(self):
+        syms, refs = _extract_foxpro(
+            "FUNCTION Render\n"
+            "TEXT TO snippet NOSHOW\n"
+            "PROCEDURE NeverRun\n"
+            "DO Example\n"
+            "ENDPROC\n"
+            "ENDTEXT\n"
+            "message = [a.Fake()] + 'b.Skip()' + \"CREATEOBJECT('Nope')\"\n"
+            'item = CREATEOBJECT("Actual") && item.Skip()\n'
+            "THIS.ShowPreview()\n"
+            "ENDFUNC\n"
+        )
+        assert [(s["name"], s["line_end"]) for s in syms] == [("Render", 10)]
+        assert [(r["source_name"], r["target_name"]) for r in refs] == [
+            ("Render", "Actual"),
+            ("Render", "ShowPreview"),
+        ]
+
+    def test_function_position_in_expressions_with_array_and_builtin_controls(self):
+        _, refs = _extract_foxpro(
+            "FUNCTION Reprice\n"
+            "LOCAL ARRAY rates(4)\n"
+            "DIMENSION slots[2]\n"
+            "value = rates(1)\n"
+            "value = slots(1)\n"
+            "value = round(0.125, 2)\n"
+            "value = NetOfTax(cost)\n"
+            "IF CanCommit(value)\n"
+            "  RETURN FinalValue(value)\n"
+            "ENDIF\n"
+            "RETURN .F.\n"
+            "ENDFUNC\n"
+            "FUNCTION Another\n"
+            "RETURN Rates(1)\n"
+            "ENDFUNC\n"
+        )
+        assert [(r["source_name"], r["target_name"], r["line"]) for r in refs] == [
+            ("Reprice", "NetOfTax", 7),
+            ("Reprice", "CanCommit", 8),
+            ("Reprice", "FinalValue", 9),
+            ("Another", "Rates", 14),
+        ]
+
+    def test_guarded_and_standalone_calls_exclude_subscripts_and_sql(self):
+        _, refs = _extract_foxpro(
+            "FUNCTION Run\n"
+            "LOCAL ARRAY slots(4)\n"
+            'IF !(Acquire("first") .AND. ;\n'
+            '    Acquire("second")) OR !CanRetry() && .OR. Hidden()\n'
+            "ReleaseAll()\n"
+            "ENDIF\n"
+            "ok = .NOT.IsBusy() .OR.(CanWrite() AND !EMPTY(label))\n"
+            "IF .T..AND.Ready() .OR. slots(1) .OR. m.slots(2)\n"
+            '    message = "Literal() OR Fake()"\n'
+            "ENDIF\n"
+            "slots(1) = ROUND(2, 0)\n"
+            "slots(2)\n"
+            "DO (dynamicName)\n"
+            "INSERT INTO inventory (label) VALUES (label)\n"
+            "SELECT SUM(price) FROM inventory WHERE label IN (SELECT id FROM old)\n"
+            "IF NOT (flag)\n"
+            "externalArray(1) = ROUND(2, 0)\n"
+            "ERASE(fileName)\n"
+            "AEVENTS(events, 0)\n"
+            "AddProperty(obj, 'Id', 1)\n"
+            "ok = !SQLEXEC(connection, statement)\n"
+            "ENDIF\n"
+            "RETURN Existing()\n"
+            "ENDFUNC\n"
+        )
+        assert [(r["source_name"], r["target_name"], r["line"]) for r in refs] == [
+            ("Run", "Acquire", 3),
+            ("Run", "Acquire", 3),
+            ("Run", "CanRetry", 3),
+            ("Run", "ReleaseAll", 5),
+            ("Run", "IsBusy", 7),
+            ("Run", "CanWrite", 7),
+            ("Run", "Ready", 8),
+            ("Run", "Existing", 23),
+        ]
+
+    def test_guarded_and_standalone_form_callers_reach_uses(self, tmp_path, cli_runner):
+        import json
+
+        from tests.conftest import git_init, index_in_process, invoke_cli
+
+        methods = (
+            "PROCEDURE Init\n"
+            'IF !Prepare() .OR. !Acquire("data")\n'
+            "ReleaseAll()\n"
+            "ENDIF\n"
+            "ENDPROC\n"
+            "PROCEDURE Click\n"
+            '* Acquire("inactive")\n'
+            'message = "ReleaseAll()"\n'
+            "ENDPROC\n"
+        )
+        table, memo = _build_synthetic_scx_sct([{"objname": "Panel"}, {"objname": "Button", "methods": methods}])
+        (tmp_path / "demo.scx").write_bytes(table)
+        (tmp_path / "demo.sct").write_bytes(memo)
+        (tmp_path / "helpers.prg").write_text("FUNCTION Acquire\nENDFUNC\nPROCEDURE ReleaseAll\nENDPROC\n")
+        git_init(tmp_path)
+        output, rc = index_in_process(tmp_path)
+        assert rc == 0, output
+        for target in ("Acquire", "ReleaseAll"):
+            out = invoke_cli(cli_runner, ["uses", f"helpers.prg:{target}"], cwd=tmp_path, json_mode=True)
+            assert out.exit_code == 0, out.stdout
+            data = json.loads(out.stdout)
+            assert data["summary"]["total_consumers"] == 1
+            assert data["summary"]["partial_success"] is False
+            assert [r["qualified_name"] for r in data["consumers"]["call"]] == ["demo.Button.Init"]
+
+    def test_abbreviated_routines_and_cr_line_endings(self):
+        syms, refs = _extract_foxpro("PROC Save\rDO Persist\rENDPROC\rFUNC Read\rRETURN FetchRow()\rENDFUNC")
+        assert [(s["name"], s["signature"], s["line_end"]) for s in syms] == [
+            ("Save", "PROCEDURE Save", 3),
+            ("Read", "FUNCTION Read", 6),
+        ]
+        assert [(r["source_name"], r["target_name"]) for r in refs] == [
+            ("Save", "Persist"),
+            ("Read", "FetchRow"),
+        ]
+
+    def test_form_methods_share_program_comment_and_text_rules(self):
+        methods = (
+            "PROCEDURE\tInit && startup\n"
+            "*!* ignored THIS.Hidden()\n"
+            "DO ; && continue\n"
+            "  Setup\n"
+            "TEXT TO textValue\n"
+            "PROCEDURE Imaginary\n"
+            "DO Example\n"
+            "ENDTEXT\n"
+            "ENDPROC\n"
+            "PROCEDURE Click\n"
+            "RETURN IsReady()\n"
+            "ENDPROC"
+        )
+        packed = _pack_for_extractor(*_build_synthetic_scx_sct([{"objname": "Panel", "methods": methods}]))
+        ext = FoxProExtractor()
+        syms = ext.extract_symbols(None, packed, "main.scx")
+        assert [s["qualified_name"] for s in syms if s["kind"] == "method"] == [
+            "main.Panel.Init",
+            "main.Panel.Click",
+        ]
+        refs = ext.extract_references(None, packed, "main.scx")
+        assert [(r["source_name"], r["target_name"]) for r in refs] == [
+            ("main.Panel.Init", "Setup"),
+            ("main.Panel.Click", "IsReady"),
+        ]
+
+
+class TestFoxProMethodIndex:
+    def test_exact_memo_bytes_preserve_control_and_synthetic_line(self):
+        from roam.languages.foxpro_lang import FoxProMethodIndex
+
+        first = "PROCEDURE Init\r\nTEXT\rPROCEDURE Fake\nENDTEXT\rENDPROC\n"
+        second = "  PROCEDURE Click\r\nRETURN ;\r\n  42 && comment\rENDPROC\r\n"
+        table, memo = _build_synthetic_scx_sct(
+            [
+                {"objname": "Gone", "methods": second, "deleted": True},
+                {"objname": "Notes", "methods": second, "platform": "COMMENT"},
+                {"objname": "Button", "parent": "Panel", "methods": first + second},
+                {"objname": "Other", "methods": "PROCEDURE Click\nRETURN 1"},
+            ]
+        )
+        index = FoxProMethodIndex(_pack_for_extractor(table, memo), "ui.panel.SCX")
+        raw = second.encode("ascii")
+        a = memo.rindex(raw)
+        b = a + len(raw)
+        method = index.locate(a, b)
+        assert method is not None and method == index.by_name("ui.panel.Panel.Button.Click")
+        assert (method.memo_byte_start, method.memo_byte_end_exclusive) == (a, b)
+        assert (method.record_index, method.procedure_index, method.synthetic_line) == (2, 1, 2001)
+        assert index.locate(a + 1, b - 1) == method
+        assert index.locate(b - 1, b) == method
+        assert index.locate(memo.index(raw), memo.index(raw) + 1) is None
+        assert index.by_name("Click") is None
+        assert index.by_name("ui.panel.Panel.Button.Fake") is None
+        assert index.by_name("ui.panel.Other.Click").memo_byte_end_exclusive == memo.index(b"RETURN 1") + 8
+        for start, end in [(a - 1, a + 1), (a, b + 1), (-1, b), (a, a), (b, a), (b, b + 1)]:
+            assert index.locate(start, end) is None
+
+    def test_byte_offsets_for_multibyte_text_and_implicit_procedure_end(self):
+        from roam.languages.foxpro_lang import FoxProMethodIndex
+
+        first = "* α😀\r\nPROCEDURE One\nRETURN 0\r"
+        last = "FUNCTION Two\r\nRETURN 2\nENDFUNC"
+        placeholder = "X" * 256
+        table, memo = _build_synthetic_scx_sct([{"objname": "Panel", "methods": placeholder}])
+        a = memo.index(placeholder.encode("ascii"))
+        for encoding in ("utf-8-sig", "utf-16"):
+            raw = (first + last).encode(encoding)
+            data = memo[: a - 4] + struct.pack(">I", len(raw)) + raw
+            index = FoxProMethodIndex(_pack_for_extractor(table, data), "forms.vcx")
+            start = a + len(first.encode(encoding))
+            stop = a + len(raw)
+            assert index.by_name("forms.Panel.One").memo_byte_end_exclusive == start
+            assert index.locate(start, stop).qualified_name == "forms.Panel.Two"
+            assert index.locate(start - 1, stop) is None
+
+    def test_ambiguous_names_shared_blocks_and_truncated_memos(self):
+        from roam.languages.foxpro_lang import FoxProMethodIndex
+
+        code = "PROCEDURE Click\nRETURN 7\nENDPROC"
+        table, memo = _build_synthetic_scx_sct([{"objname": n, "methods": code} for n in ("Panel", "panel")])
+        index = FoxProMethodIndex(_pack_for_extractor(table, memo), "forms.scx")
+        assert index.by_name("forms.Panel.Click") is None
+        start = memo.index(code.encode("ascii"))
+        assert index.locate(start, start + 1).record_index == 0
+        assert (
+            FoxProMethodIndex(_pack_for_extractor(table, memo[: start + 3]), "forms.scx").locate(start, start + 1)
+            is None
+        )
+        header, width = struct.unpack_from("<HH", table, 8)
+        shared = bytearray(table)
+        shared[header + width + 47 : header + width + 51] = table[header + 47 : header + 51]
+        index = FoxProMethodIndex(_pack_for_extractor(bytes(shared), memo), "forms.scx")
+        assert index.locate(start, start + 1) is None
+
+
+class TestFoxProFieldReferences:
+    def test_program_keeps_explicit_aliases_and_named_writes(self, tmp_path):
+        from roam.languages.foxpro_lang import iter_foxpro_field_refs
+
+        source = tmp_path / "batch.prg"
+        source.write_text(
+            "x = Ledger.Amount + ledger->amount\n"
+            "UPDATE ledger SET active = IIF(x, y, z), ;\n"
+            "  amount = 0, note = 'x,y' WHERE id = 4\n"
+            "PROCEDURE Refresh\n"
+            "REPLACE amount WITH '' IN ledger\n"
+            "REPLACE ALL ledger->amount WITH x\n"
+            "UPDATE other SET amount = ledger.amount\n"
+            "REPLACE amount WITH ledger.amount IN other\n"
+            "RETURN ledger -> Amount\n"
+            "ENDPROC\n"
+        )
+        hits = list(iter_foxpro_field_refs(source, "LEDGER", "amount"))
+        assert [(hit["qualified_name"], hit["line"], hit["kind"]) for hit in hits] == [
+            ("batch", 1, "reference"),
+            ("batch", 2, "write"),
+            ("Refresh", 5, "write"),
+            ("Refresh", 6, "write"),
+            ("Refresh", 7, "reference"),
+            ("Refresh", 8, "reference"),
+            ("Refresh", 9, "reference"),
+        ]
+        assert all(hit["line_kind"] == "physical" for hit in hits)
+
+    def test_field_evidence_rejects_text_unbound_names_and_conditions(self, tmp_path):
+        from roam.languages.foxpro_lang import iter_foxpro_field_refs
+
+        source = tmp_path / "menu.mpr"
+        source.write_text(
+            "SELECT ledger\nREPLACE amount WITH 0\n"
+            "REPLACE amount WITH 0 IN another\n"
+            "REPLACE other.amount WITH 0 IN ledger\n"
+            "UPDATE ledger SET flag = 1 WHERE amount = 0\n"
+            "UPDATE ledger SET flag = IIF(test, amount = 4, .F.)\n"
+            "UPDATE ledger SET note = 'x,amount=3'\n"
+            "msg = 'ledger.amount' + [ledger->amount] && ledger.amount\n"
+            "* UPDATE ledger SET amount = 4\n"
+            "TEXT TO stmt\nREPLACE amount WITH 0 IN ledger\nENDTEXT\n"
+            "x = ccledger.amount + ledger.amount_old + obj.ledger.amount\n"
+            "x = ledger.amount() + &ledger.amount\n"
+            "PROCEDURE ledger.amount\nENDPROC\n"
+        )
+        assert list(iter_foxpro_field_refs(source, "ledger", "amount")) == []
+
+    def test_field_evidence_binds_active_methods_and_original_byte_ranges(self, tmp_path):
+        import pytest
+
+        from roam.languages.foxpro_lang import FoxProMethodIndex, iter_foxpro_field_refs
+
+        first = "PROCEDURE Init\r\n* ledger.amount\r\nENDPROC\r\n"
+        second = "PROCEDURE Click\r\nREPLACE amount WITH ;\r\n  '' IN ledger\r\nx = ledger.amount\r\nENDPROC\r\n"
+        table, memo = _build_synthetic_scx_sct(
+            [
+                {"objname": "Gone", "methods": second, "deleted": True},
+                {"objname": "Panel", "methods": first + second},
+                {"objname": "Note", "methods": second, "platform": "COMMENT"},
+            ]
+        )
+        for form, companion in [("demo.scx", "demo.SCT"), ("demo.vcx", "demo.VCT")]:
+            source = tmp_path / form
+            source.write_bytes(table)
+            with pytest.raises(ValueError):
+                list(iter_foxpro_field_refs(source, "ledger", "amount"))
+            (tmp_path / companion).write_bytes(memo)
+            hits = list(iter_foxpro_field_refs(source, "ledger", "amount"))
+            assert [(hit["line"], hit["method_line"], hit["kind"]) for hit in hits] == [
+                (1001, 2, "write"),
+                (1001, 4, "reference"),
+            ]
+            method = FoxProMethodIndex(_pack_for_extractor(table, memo), form).by_name("demo.Panel.Click")
+            for hit in hits:
+                assert hit["line_kind"] == "synthetic" and hit["qualified_name"] == method.qualified_name
+                assert (hit["record_index"], hit["procedure_index"]) == (1, 1)
+                assert hit["logical_source_sha256"] == method.logical_source_sha256
+                assert memo[hit["memo_byte_start"] : hit["memo_byte_end_exclusive"]] == second.encode()
+            (tmp_path / companion).write_bytes(memo[: method.memo_byte_start + 2])
+            with pytest.raises(ValueError):
+                list(iter_foxpro_field_refs(source, "ledger", "amount"))
+
+
 class TestSCXIntegration:
     def test_full_pipeline_prg_to_scx(self, tmp_path):
         """Integration: .prg -> DO FORM -> .scx -> DO backup -> .prg"""
@@ -1152,3 +1576,160 @@ class TestSCXIntegration:
         meths = [s for s in syms if s["kind"] == "method"]
         assert len(meths) == 1
         assert meths[0]["name"] == "Init"
+
+
+class TestFoxProCompanions:
+    def test_class_library_exposes_distinct_top_level_classes(self):
+        controls = [
+            {"objname": "Ignored", "platform": "COMMENT"},
+            {"objname": "Hidden", "deleted": True},
+            {"objname": "Dialog", "baseclass": "Form", "methods": "PROCEDURE Init\nENDPROC"},
+            {"objname": "Button", "baseclass": "CommandButton", "parent": "Dialog"},
+            {"objname": "DIALOG", "baseclass": "Form"},
+            {"objname": "Theme", "class_name": "Palette"},
+            {"objname": ""},
+        ]
+        table, memo = _build_synthetic_scx_sct(controls)
+        ext = FoxProExtractor()
+        packed = _pack_for_extractor(table, memo)
+        syms = ext.extract_symbols(None, packed, "widgets.VCX")
+        classes = [s for s in syms if s["kind"] == "class"]
+        assert [s["name"] for s in classes] == ["widgets", "Dialog", "Theme"]
+        assert classes[1]["qualified_name"] == "widgets.Dialog"
+        assert classes[2]["signature"] == "DEFINE CLASS Theme AS Palette"
+        method = next(s for s in syms if s["kind"] == "method")
+        assert method["parent_name"] == classes[1]["qualified_name"]
+        assert [s["name"] for s in ext.extract_symbols(None, packed, "widgets.scx") if s["kind"] == "class"] == [
+            "widgets"
+        ]
+
+    def test_class_library_declared_name_can_match_the_file(self):
+        table, memo = _build_synthetic_scx_sct([{"objname": "Dialog", "baseclass": "Form"}])
+        ext = FoxProExtractor()
+        symbols = ext.extract_symbols(None, _pack_for_extractor(table, memo), "dialog.vcx")
+        assert [(s["name"], s["signature"]) for s in symbols] == [("Dialog", "DEFINE CLASS Dialog AS Form")]
+        assert ext.extract_symbols(None, _pack_for_extractor(table, b""), "dialog.vcx") == []
+
+    @staticmethod
+    def _pair(name):
+        return _build_synthetic_scx_sct(
+            [
+                {
+                    "platform": "WINDOWS",
+                    "objname": "Widget",
+                    "baseclass": "custom",
+                    "methods": f"PROCEDURE {name}\n  DO RefreshView\nENDPROC\n",
+                }
+            ]
+        )
+
+    def test_class_library_with_dotted_name_and_distinct_memo(self, tmp_path):
+        from roam.index.parser import parse_file
+
+        table, memo = self._pair("Repaint")
+        _, decoy = self._pair("WrongFn")
+        path = tmp_path / "view.base.VCX"
+        path.write_bytes(table)
+        (tmp_path / "view.base.VcT").write_bytes(memo)
+        (tmp_path / "view.base.sct").write_bytes(decoy)
+        (tmp_path / "view.vct").write_bytes(decoy)
+        tree, source, lang = parse_file(path)
+        assert lang == "foxpro"
+        extractor = FoxProExtractor()
+        syms = extractor.extract_symbols(tree, source, path.name)
+        assert [s["name"] for s in syms if s["kind"] == "method"] == ["Repaint"]
+        refs = extractor.extract_references(tree, source, path.name)
+        assert any(r["target_name"] == "RefreshView" and r["source_name"].endswith(".Repaint") for r in refs)
+
+    def test_form_only_memo_change_reindexes_even_with_same_times(self, tmp_path):
+        import os
+        import subprocess
+
+        from roam.db.connection import open_db
+        from roam.index.incremental import file_hash, get_index_changed_files
+        from roam.index.indexer import Indexer, _count_lines
+
+        table, old = self._pair("DrawA")
+        new_table, new = self._pair("DrawB")
+        assert table == new_table and len(old) == len(new)
+        path, memo = tmp_path / "view.scx", tmp_path / "view.sct"
+        path.write_bytes(table)
+        memo.write_bytes(old)
+        subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+        subprocess.run(["git", "add", "."], cwd=tmp_path, check=True)
+        Indexer(project_root=tmp_path).run(force=True)
+        with open_db(project_root=tmp_path, readonly=True) as conn:
+            assert conn.execute("SELECT count(*) FROM symbols WHERE name='DrawA'").fetchone()[0] == 1
+            assert get_index_changed_files(conn, [path.name], tmp_path) == ([], [], [])
+            # The memo participates in invalidation, not physical file metrics.
+            assert conn.execute("SELECT line_count FROM files WHERE path=?", (path.name,)).fetchone()[
+                0
+            ] == _count_lines(table)
+            digest = file_hash(path)
+            stamp = memo.stat()
+            memo.write_bytes(new)
+            os.utime(memo, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+            assert get_index_changed_files(conn, [path.name], tmp_path) == ([], [path.name], [])
+            assert file_hash(path) != digest
+        Indexer(project_root=tmp_path).run()
+        with open_db(project_root=tmp_path, readonly=True) as conn:
+            names = {row[0] for row in conn.execute("SELECT name FROM symbols")}
+            assert "DrawB" in names and "DrawA" not in names
+            memo.unlink()
+            assert get_index_changed_files(conn, [path.name], tmp_path) == ([], [path.name], [])
+
+    def test_absent_form_memo_is_incomplete(self, tmp_path):
+        from roam.index.parser import active_parse_issues, parse_file
+
+        table, _ = self._pair("Save")
+        path = tmp_path / "view.scx"
+        path.write_bytes(table)
+        issues = {}
+        token = active_parse_issues.set(issues)
+        try:
+            _, _, language = parse_file(path)
+        finally:
+            active_parse_issues.reset(token)
+        assert language == "foxpro"
+        assert issues.get(path) == "unreadable"
+
+
+def test_memo_pairing_does_not_choose_first_case_variant(tmp_path, monkeypatch):
+    from roam.index.parser import _find_sct_path
+
+    table = tmp_path / "list.view.vcx"
+    memo = tmp_path / "list.view.vct"
+    other = tmp_path / "LIST.VIEW.VCT"
+    memo.write_bytes(b"one")
+    # Simulate both names even on a case-insensitive Windows host.
+    monkeypatch.setattr(type(tmp_path), "iterdir", lambda self: iter((memo, other)))
+    assert _find_sct_path(table) is None
+
+
+def test_memo_lookup_scope_is_bounded_and_never_caches_method_bytes(tmp_path, monkeypatch):
+    from roam.index.incremental import file_hash
+    from roam.index.parser import memo_lookup_scope
+
+    table = tmp_path / "dialog.scx"
+    table.write_bytes(b"form")
+    memo = tmp_path / "dialog.sct"
+    memo.write_bytes(b"one")
+    scans = []
+    original = type(tmp_path).iterdir
+
+    def counted(folder):
+        scans.append(folder)
+        return original(folder)
+
+    monkeypatch.setattr(type(tmp_path), "iterdir", counted)
+    with memo_lookup_scope():
+        old = file_hash(table)
+        memo.write_bytes(b"two")
+        current = file_hash(table)
+        assert current != old
+        assert file_hash(table) == current
+    assert scans == [tmp_path]
+    memo.unlink()
+    with memo_lookup_scope():
+        assert file_hash(table) != current
+    assert scans == [tmp_path, tmp_path]

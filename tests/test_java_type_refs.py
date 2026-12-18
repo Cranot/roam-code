@@ -430,3 +430,58 @@ class A {
     calls = _call_targets(refs)
     assert {"Z", "go", "run", "use", "make"} <= calls, calls
     assert "Z" in _type_ref_targets(refs)
+
+
+def test_chain_extracts_receiver_and_argument_calls_once_at_own_lines():
+    _, refs = _parse(
+        "class Example {\n"
+        "  void install() {\n"
+        "    engine.plugins(makeConfig())\n"
+        "          .register(new Adapter());\n"
+        "    new Service().start();\n"
+        "  }\n"
+        "}\n"
+    )
+    calls = [r for r in refs if r["kind"] == "call"]
+    assert sorted((r["target_name"], r["line"]) for r in calls) == sorted(
+        [
+            ("engine.plugins", 3),
+            ("makeConfig", 3),
+            ("engine.plugins(makeConfig()).register", 4),
+            ("Adapter", 4),
+            ("Service", 5),
+            ("new Service().start", 5),
+        ]
+    )
+    assert {r["source_name"] for r in calls} == {"Example.install"}
+
+
+def test_chain_preserves_ordinary_receiver_and_argument():
+    _, refs = _parse("class Example { void send() { sink.write(build().value()); } }")
+    assert sorted(r["target_name"] for r in refs if r["kind"] == "call") == ["build", "build().value", "sink.write"]
+
+
+def test_java_direct_same_class_factory_qualifies_the_returned_method():
+    source = """class Stage {
+        static Stage create() { return new Stage(); }
+        void render() { create().draw(); }
+        void draw() {}
+    }"""
+    _, refs = _parse(source)
+    assert sorted(r["target_name"] for r in refs if r["source_name"] == "Stage.render" and r["kind"] == "call") == [
+        "Stage.draw",
+        "create",
+    ]
+
+
+def test_java_chain_retains_uncertain_foreign_or_overloaded_receivers():
+    for factory in (
+        "static Other create() { return null; }",
+        "static Stage create() { return null; } static Stage create(int i) { return null; }",
+        "static <Stage> Stage create() { return null; }",
+        "static Stage[] create() { return null; }",
+        "static Stage create() { return null; } void draw(String s) {}",
+    ):
+        _, refs = _parse("class Stage { " + factory + " void render() { create().draw(); } void draw() {} }")
+        assert "create().draw" in _call_targets(refs)
+        assert "Stage.draw" not in _call_targets(refs)

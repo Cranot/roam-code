@@ -18,14 +18,12 @@ import click
 from roam.capability import roam_capability
 from roam.commands.changed_files import is_test_file
 from roam.commands.context_helpers import (
+    CallerReach,
     batch_context,
     gather_annotations,
     gather_symbol_context,
-    get_affected_tests_bfs,
-    get_blast_radius,
     get_cluster_info,
     get_coupling,
-    get_entry_points_reaching,
     get_file_churn,
     get_file_context,
     get_graph_metrics,
@@ -233,13 +231,14 @@ def _gather_single(conn, sym, task, session_hint, recent_symbols, use_propagatio
     except Exception as _exc:  # noqa: BLE001 -- best-effort metric; degrade to []
         coupling = []
 
+    reach = CallerReach(conn, sym_id)
     try:
-        affected_tests = get_affected_tests_bfs(conn, sym_id)
+        affected_tests = reach.affected_tests()
     except Exception as _exc:  # noqa: BLE001 -- best-effort metric; degrade to []
         affected_tests = []
 
     try:
-        blast_radius = get_blast_radius(conn, sym_id)
+        blast_radius = reach.blast_radius()
     except Exception as _exc:  # noqa: BLE001 -- best-effort metric; degrade to None
         blast_radius = None
 
@@ -254,7 +253,7 @@ def _gather_single(conn, sym, task, session_hint, recent_symbols, use_propagatio
         similar_symbols = []
 
     try:
-        entry_points_reaching = get_entry_points_reaching(conn, sym_id, limit=5)
+        entry_points_reaching = reach.entry_points(limit=5)
     except Exception as _exc:  # noqa: BLE001 -- best-effort metric; degrade to []
         entry_points_reaching = []
 
@@ -466,6 +465,7 @@ def _gather_batch(conn, resolved, task, session_hint, recent_symbols, use_propag
         for sym in resolved
     ]
 
+    batch_warning = None
     try:
         shared_callers, shared_callees, scored_files = batch_context(
             conn,
@@ -475,14 +475,16 @@ def _gather_batch(conn, resolved, task, session_hint, recent_symbols, use_propag
             recent_symbols=recent_symbols,
             use_propagation=use_propagation,
         )
-    except Exception as _exc:  # noqa: BLE001 -- fail open to unscored file list
-        shared_callers, shared_callees, scored_files = [], [], []
-        for c in contexts:
-            for f in c["files_to_read"]:
-                scored_files.append(f)
+    except Exception as exc:  # noqa: BLE001 -- preserve completed per-symbol rankings
+        batch_warning = f"context_batch_ranking_failed:{type(exc).__name__}:using per-symbol rankings"
+        shared_callers, shared_callees = [], []
+        # Preserve order, scores and duplicate paths across independent rankings.
+        # Batch renderers consume plural reasons. No joint relevance was computed.
+        scored_files = [{**f, "reasons": [f["reason"]]} for c in contexts for f in c["files_to_read"]]
 
     return {
         "mode": "batch",
+        "batch_warning": batch_warning,
         "task": task,
         "contexts": contexts,
         "shared_callers": shared_callers,
@@ -1077,13 +1079,20 @@ def _render_file_json(data, budget=0):
 # ---------------------------------------------------------------------------
 
 
+def _batch_verdict(data):
+    verdict = f"{len(data['contexts'])} symbols, {len(data['files_to_read'])} files to read"
+    if data.get("batch_warning"):
+        verdict += " [partial: shared analysis failed, using per-symbol rankings]"
+    return verdict
+
+
 def _render_batch_text(data):
     contexts = data["contexts"]
     shared_callers = data["shared_callers"]
     shared_callees = data["shared_callees"]
     scored_files = data["files_to_read"]
 
-    click.echo(f"VERDICT: {len(contexts)} symbols, {len(scored_files)} files to read")
+    click.echo(f"VERDICT: {_batch_verdict(data)}")
     click.echo()
     click.echo(f"=== Batch Context ({len(contexts)} symbols) ===\n")
 
@@ -1139,7 +1148,8 @@ def _render_batch_json(data, budget=0):
     # inputs that converge on the same resolved symbol keep distinct
     # tier disclosures.
     resolutions = data.get("_resolutions") or []
-    any_degraded = any(r["tier"] != "symbol" for r in resolutions)
+    batch_failed = bool(data.get("batch_warning"))
+    any_degraded = batch_failed or any(r["tier"] != "symbol" for r in resolutions)
 
     def _entry_resolution(idx: int, c) -> dict:
         sym = c["sym"]
@@ -1154,10 +1164,11 @@ def _render_batch_json(data, budget=0):
                 "context",
                 budget=budget,
                 summary={
-                    "verdict": f"{len(contexts)} symbols, {len(scored_files)} files to read",
+                    "verdict": _batch_verdict(data),
+                    **({"state": "batch_context_failed"} if batch_failed else {}),
                     "symbols": len(contexts),
-                    "shared_callers": len(shared_callers),
-                    "shared_callees": len(shared_callees),
+                    "shared_callers": None if batch_failed else len(shared_callers),
+                    "shared_callees": None if batch_failed else len(shared_callees),
                     "files_to_read": len(scored_files),
                     "caller_metric_definition": CALLER_METRIC_RAW,
                     # W1245 Pattern-2 variant-D: top-level partial_success
@@ -1769,6 +1780,8 @@ def context(ctx, names, task, for_file, session_hint, recent_symbols, no_propaga
     # ``data`` so ``_render_single_json`` / ``_render_batch_json`` can
     # merge the per-call tier into the envelope shape uniformly.
     data["_resolutions"] = resolutions
+    if data.get("batch_warning"):
+        _w607bf_warnings_out.append(data["batch_warning"])
     _dispatch_render(
         data,
         json_mode=json_mode,

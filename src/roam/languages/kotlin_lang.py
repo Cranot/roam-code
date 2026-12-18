@@ -35,6 +35,8 @@ _CLASS_DECL_RE = re.compile(
 class KotlinExtractor(GenericExtractor):
     """Kotlin dedicated extractor (Tier 1)."""
 
+    VERSION = "1.1.0"
+
     def __init__(self):
         super().__init__(language="kotlin")
 
@@ -63,7 +65,22 @@ class KotlinExtractor(GenericExtractor):
 
         by_name = {s.get("name"): s for s in symbols if s.get("name")}
 
-        def _promote_or_add(name: str, kind: str, signature: str, line: int):
+        def _promote_or_add(match, kind: str, signature: str, line: int):
+            name = match.group(1)
+            # Anchored declarations can still be examples in a raw string or
+            # block comment. Probe the name before promoting a symbol.
+            offset = text.rfind("\n", 0, match.start()) + 1
+            column = match.start(1) - offset
+            point = (line - 1, column)
+            token = tree.root_node.named_descendant_for_point_range(point, point)
+            while token is not None:
+                if "comment" in token.type or token.type in {
+                    "string_literal",
+                    "multiline_string_literal",
+                    "string_content",
+                }:
+                    return
+                token = token.parent
             existing = by_name.get(name)
             if existing is not None:
                 # Promote kind for grammar-misclassified declarations.
@@ -87,17 +104,51 @@ class KotlinExtractor(GenericExtractor):
         # ``class`` matches, so process them first.
         for match in _ENUM_DECL_RE.finditer(text):
             line = text.count("\n", 0, match.start()) + 1
-            _promote_or_add(match.group(1), "enum", f"enum class {match.group(1)}", line)
+            _promote_or_add(match, "enum", f"enum class {match.group(1)}", line)
         for match in _INTERFACE_DECL_RE.finditer(text):
             line = text.count("\n", 0, match.start()) + 1
-            _promote_or_add(match.group(1), "interface", f"interface {match.group(1)}", line)
+            _promote_or_add(match, "interface", f"interface {match.group(1)}", line)
         for match in _OBJECT_DECL_RE.finditer(text):
             line = text.count("\n", 0, match.start()) + 1
-            _promote_or_add(match.group(1), "class", f"object {match.group(1)}", line)
+            _promote_or_add(match, "class", f"object {match.group(1)}", line)
         for match in _CLASS_DECL_RE.finditer(text):
             line = text.count("\n", 0, match.start()) + 1
-            _promote_or_add(match.group(1), "class", f"class {match.group(1)}", line)
+            _promote_or_add(match, "class", f"class {match.group(1)}", line)
         return symbols
+
+    def _walk_refs(self, node, source, refs, scope_name):
+        if node.type == "import_header":
+            if node.has_error or any(c.type == "wildcard_import" for c in node.children):
+                return
+            path = next((self.node_text(c, source) for c in node.named_children if c.type == "identifier"), "")
+            if path:
+                refs.append(
+                    self._make_reference(
+                        target_name=path.rsplit(".", 1)[-1],
+                        import_path=path,
+                        kind="import",
+                        line=node.start_point[0] + 1,
+                        source_name=None,
+                    )
+                )
+            return
+        super()._walk_refs(node, source, refs, scope_name)
+
+    def _walk_call(self, child, source, refs, scope_name):
+        callee = child.named_child(0) if child.named_child_count else None
+        if callee is not None and callee.type in ("simple_identifier", "identifier", "navigation_expression"):
+            name = self.node_text(callee, source)
+            # Do not shorten a receiver expression to a guessed local target.
+            if re.fullmatch(r"[^\W\d]\w*(?:\.[^\W\d]\w*)*", name):
+                refs.append(
+                    self._make_reference(
+                        target_name=name,
+                        kind="call",
+                        line=callee.start_point[0] + 1,
+                        source_name=scope_name,
+                    )
+                )
+        self._walk_refs(child, source, refs, scope_name)
 
     def _classify_node(self, node) -> str | None:
         # The Kotlin tree-sitter grammar shape varies across versions of
@@ -225,6 +276,11 @@ class KotlinExtractor(GenericExtractor):
 
     def _kotlin_delegation_target(self, spec_node, source: bytes) -> str | None:
         for child in self._iter_all_descendants(spec_node):
+            if child.type == "user_type":
+                # Keep the qualified path but leave out generic arguments.
+                names = [self.node_text(n, source) for n in child.named_children if n.type == "type_identifier"]
+                if names:
+                    return ".".join(names)
             if child.type in ("type_identifier", "simple_identifier"):
                 text = self.node_text(child, source).strip()
                 if text:

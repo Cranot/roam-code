@@ -173,9 +173,40 @@ class GenericExtractor(LanguageExtractor):
         return symbols
 
     def extract_references(self, tree, source: bytes, file_path: str) -> list[dict]:
+        if self._language == "bash":
+            return self._shell_function_calls(tree.root_node, source)
         refs = []
         self._walk_refs(tree.root_node, source, refs, scope_name=None)
         return refs
+
+    def _shell_function_calls(self, root, source):
+        """Only literal commands between unique top-level functions in this script.
+
+        A command argument, executable name or dynamic expansion alone is not
+        evidence of a shell function call. Nested and conditional declarations
+        can replace a definition, so withhold those names even outside the block.
+        """
+        definitions = {}
+        commands = []
+        stack = [(root, None)]
+        while stack:
+            node, owner = stack.pop()
+            if node.type == "function_definition":
+                name = self._get_name(node, source)
+                direct = node.parent == root and not node.has_error
+                owner = name if direct else None
+                if name:
+                    definitions[name] = direct and name not in definitions
+            elif owner and node.type == "command":
+                name = node.child_by_field_name("name")
+                if name is not None and name.named_child_count == 1 and name.named_children[0].type == "word":
+                    commands.append((owner, self.node_text(name, source), name.start_point[0] + 1))
+            stack.extend((child, owner) for child in reversed(node.named_children))
+        return [
+            self._make_reference(target_name=target, kind="call", line=line, source_name=caller)
+            for caller, target, line in commands
+            if definitions.get(caller) and definitions.get(target)
+        ]
 
     def get_docstring(self, node, source: bytes) -> str | None:
         prev = node.prev_sibling
@@ -223,10 +254,30 @@ class GenericExtractor(LanguageExtractor):
                 return sub
         return None
 
+    def _symbol_end_line(self, node) -> int:
+        return node.end_point[0] + 1
+
     def _walk_symbols(self, node, source, symbols, parent_name, _depth=0):
         if _depth > 50:
             return
         for child in node.children:
+            if self._language == "css" and child.type == "declaration":
+                # Preserve each case-sensitive definition, including overrides.
+                # A var() read does not identify a unique cascade winner.
+                if not child.has_error:
+                    prop = next((n for n in child.named_children if n.type == "property_name"), None)
+                    name = self.node_text(prop, source) if prop is not None else ""
+                    if name.startswith("--") and len(name) > 2:
+                        symbols.append(
+                            self._make_symbol(
+                                name=name,
+                                kind="property",
+                                line_start=prop.start_point[0] + 1,
+                                line_end=child.end_point[0] + 1,
+                                signature=name,
+                            )
+                        )
+                continue
             kind = self._classify_node(child)
             if kind:
                 name = self._get_name(child, source)
@@ -238,7 +289,7 @@ class GenericExtractor(LanguageExtractor):
                             name=name,
                             kind=kind,
                             line_start=child.start_point[0] + 1,
-                            line_end=child.end_point[0] + 1,
+                            line_end=self._symbol_end_line(child),
                             qualified_name=qualified,
                             signature=sig,
                             docstring=self.get_docstring(child, source),
@@ -469,32 +520,35 @@ class GenericExtractor(LanguageExtractor):
 
     # ---- Reference extraction (calls + inheritance) ----
 
+    def _walk_call(self, child, source, refs, scope_name):
+        func = child.child_by_field_name("function") or child.child_by_field_name("method")
+        if func is None:
+            # Try first child
+            for sub in child.children:
+                if sub.type in (
+                    "identifier",
+                    "member_expression",
+                    "attribute",
+                    "scoped_identifier",
+                    "field_expression",
+                ):
+                    func = sub
+                    break
+        if func:
+            name = self.node_text(func, source)
+            refs.append(
+                self._make_reference(
+                    target_name=name,
+                    kind="call",
+                    line=child.start_point[0] + 1,
+                    source_name=scope_name,
+                )
+            )
+
     def _walk_refs(self, node, source, refs, scope_name):
         for child in node.children:
             if child.type in ("call_expression", "call", "method_invocation"):
-                func = child.child_by_field_name("function") or child.child_by_field_name("method")
-                if func is None:
-                    # Try first child
-                    for sub in child.children:
-                        if sub.type in (
-                            "identifier",
-                            "member_expression",
-                            "attribute",
-                            "scoped_identifier",
-                            "field_expression",
-                        ):
-                            func = sub
-                            break
-                if func:
-                    name = self.node_text(func, source)
-                    refs.append(
-                        self._make_reference(
-                            target_name=name,
-                            kind="call",
-                            line=child.start_point[0] + 1,
-                            source_name=scope_name,
-                        )
-                    )
+                self._walk_call(child, source, refs, scope_name)
             else:
                 new_scope = scope_name
                 kind = self._classify_node(child)

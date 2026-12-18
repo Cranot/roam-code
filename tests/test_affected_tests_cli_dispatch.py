@@ -443,9 +443,9 @@ def test_dispatch_only_builds_binding_facts_when_needed(tmp_path, monkeypatch):
     built = []
     original = affected._function_facts
 
-    def counted(fn):
+    def counted(fn, parents=None):
         built.append(fn.name)
-        return original(fn)
+        return original(fn, parents)
 
     monkeypatch.setattr(affected, "_function_facts", counted)
     assert scope.reach_root(path, "test_reads_registry").may == {"alpha"}

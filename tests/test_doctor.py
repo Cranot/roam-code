@@ -816,6 +816,26 @@ class TestDoctorIndexManifestCheck:
         else:
             assert "extractor" not in check["detail"].lower()
 
+    def test_sql_extractor_drift_only_warns_for_indexed_language(self, project_factory, monkeypatch):
+        from contextlib import closing
+
+        from roam.commands.cmd_doctor import _check_index_manifest
+
+        project = project_factory({"base.sql": "CREATE TABLE items (id INT);\n"})
+        monkeypatch.chdir(project)
+        with closing(sqlite3.connect(project / ".roam/index.db")) as db:
+            row, raw = db.execute(
+                "SELECT id, component_versions FROM index_manifest ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+            components = json.loads(raw)
+            components["extractors"].update({"sql": "old", "dart": "old"})
+            db.execute("UPDATE index_manifest SET component_versions = ? WHERE id = ?", (json.dumps(components), row))
+            db.commit()
+        check = _check_index_manifest()
+        assert not check["passed"]
+        assert "sql" in check["detail"] and "dart" not in check["detail"]
+        assert "`roam index`" in check["detail"]
+
     def test_manifest_drift_config_hash_warns(self, tmp_path):
         """Config / .roamignore changes since index → WARN + check fails."""
         from roam.commands.cmd_doctor import _check_index_manifest

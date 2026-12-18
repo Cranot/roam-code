@@ -59,3 +59,22 @@ def test_read_source_range_marks_targets_and_bounds_output(tmp_path):
     assert result["truncated"] is True
     assert ">>     4  line 4" in result["code"]
     assert "line 8" not in result["code"]
+
+
+def test_source_projection_stops_at_last_requested_line(monkeypatch, tmp_path):
+    import builtins
+    from contextlib import nullcontext
+
+    from roam.output.source_context import read_source_lines
+
+    def stream():
+        yield "ignore\n"
+        yield " calculate(row) \n"
+        yield "another()\n"
+        raise AssertionError("read past the projection")
+
+    monkeypatch.setattr(builtins, "open", lambda *args, **kwargs: nullcontext(stream()))
+    projected = read_source_lines(
+        "core.py", [(2, "calculate"), (2, "stale"), (3, "another"), (-1, "")], cwd=str(tmp_path)
+    )
+    assert projected == {(2, "calculate"): "calculate(row)", (3, "another"): "another()"}

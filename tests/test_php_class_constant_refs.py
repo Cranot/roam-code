@@ -81,6 +81,284 @@ class Invoice {
     ]
 
 
+def test_laravel_app_calls_keep_the_literal_and_resolve_only_the_direct_receiver():
+    refs = _refs(
+        r"""<?php
+namespace Sales;
+use Illuminate\Http\Request;
+use Domain\{Writer as Sink, Batch};
+class Report {
+    function render(Request $request) {
+        app(Sink::class)->write();
+        return app(Batch::class)
+            ->run(app(\Other\Writer::class)?->write(...))
+            ->finish();
+    }
+}
+"""
+    )
+    assert [(r["kind"], r["target_name"], r["line"]) for r in refs if r["kind"] != "import"] == [
+        ("reference", "Sink", 7),
+        ("call", r"Domain\Writer\write", 7),
+        ("call", r"Domain\Batch\run", 9),
+        ("reference", "Batch", 8),
+        ("reference", r"Other\Writer\write", 9),
+        ("reference", "Writer", 9),
+        ("call", "finish", 10),
+    ]
+
+
+def test_laravel_app_does_not_infer_a_receiver_from_unrelated_factories_or_ambiguous_arguments():
+    for expr in (
+        "factory(Writer::class)",
+        r"Other\app(Writer::class)",
+        "$app(Writer::class)",
+        "app($class)",
+        "app(Writer::KEY)",
+        "app($flag ? Writer::class : Backup::class)",
+        "app($arg, Writer::class)",
+    ):
+        refs = _refs(r"<?php use Illuminate\Http\Request; function f() { " + expr + "->write(); }")
+        assert [r["target_name"] for r in refs if r["kind"] == "call"] == ["write"], expr
+    for extra in (
+        "",
+        r"use Illuminate\Http\Request; use function Custom\factory as app;",
+        r"use Illuminate\Http\Request; function app($key) {}",
+        r"namespace First; use Illuminate\Http\Request; namespace Second;",
+    ):
+        refs = _refs("<?php " + extra + " function f() { app(Writer::class)->write(); }")
+        assert [r["target_name"] for r in refs if r["kind"] == "call"] == ["write"], extra
+
+
+def test_laravel_app_call_reaches_only_the_requested_class_in_uses(tmp_path, monkeypatch):
+    proj = make_src_project(
+        tmp_path,
+        {
+            "Domain/Writer.php": r"<?php namespace Domain; class Writer { function write() {} }",
+            "App/Decoy.php": r"<?php namespace App; class Decoy { function write() {} }",
+            "App/Report.php": r"""<?php
+namespace App;
+use Illuminate\Http\Request;
+use Domain\Writer as Sink;
+class Report {
+    function emit(Request $request) { app(Sink::class)->write(); }
+    function chain() { app(Sink::class)->write()->done(); }
+    function missing() { app(\Absent\Writer::class)->write(); }
+    function local() { app(Decoy::class)->write(); }
+}""",
+        },
+    )
+    monkeypatch.chdir(proj)
+    runner = CliRunner()
+    result = runner.invoke(cli, ["index"], catch_exceptions=False)
+    assert result.exit_code == 0, result.output
+
+    def calls(target):
+        result = runner.invoke(cli, ["--json", "uses", target, "--full"], catch_exceptions=False)
+        assert result.exit_code == 0, result.output
+        rows = json.loads(result.output)["consumers"].get("call", [])
+        return sorted((c["name"], c["call_location"]) for c in rows)
+
+    assert calls(r"Domain\Writer\write") == [
+        ("chain", "src/App/Report.php:7"),
+        ("emit", "src/App/Report.php:6"),
+    ]
+    assert calls(r"App\Decoy\write") == [("local", "src/App/Report.php:9")]
+
+
+def test_typed_property_calls_follow_aliases_and_their_declaring_class():
+    refs = _refs(
+        r"""<?php
+namespace Sales;
+use Core\{Queue as Jobs, Bus};
+class Worker {
+    function run() {
+        $this->jobs->enqueue();
+        $this->bus?->enqueue(...$args);
+        $this->other
+             ->enqueue(...);
+        $this->raw->enqueue();
+    }
+    function __construct(private readonly Jobs $jobs, protected ?Bus $bus) {}
+    private \External\Bus $first, $other;
+    private LocalQueue $raw;
+}
+namespace Backup;
+class Worker {
+    private Jobs $jobs;
+    function run() { $this->jobs->enqueue(); }
+}
+"""
+    )
+    assert [(r["source_name"], r["kind"], r["target_name"], r["line"]) for r in refs if r["kind"] != "import"] == [
+        (r"Sales\Worker\run", "call", r"Core\Queue\enqueue", 6),
+        (r"Sales\Worker\run", "call", r"Core\Bus\enqueue", 7),
+        (r"Sales\Worker\run", "reference", r"External\Bus\enqueue", 9),
+        (r"Sales\Worker\run", "call", r"Sales\LocalQueue\enqueue", 10),
+        (r"Backup\Worker\run", "call", r"Backup\Jobs\enqueue", 19),
+    ]
+
+
+def test_typed_and_local_calls_survive_chains_without_inventing_intermediate_owners():
+    refs = _refs(
+        r"""<?php
+namespace App;
+class Batch {
+    private Queue $jobs;
+    function run() {
+        $this->load()->sort()->all();
+        $this->jobs->pending()?->count;
+        $this->load(...);
+        $this->jobs->push($this->load())->all();
+        $this->jobs->push(new Wrapper($this->load()))->all();
+        $unknown->load()->all();
+        $unknown->pending()?->id;
+    }
+    function load() {}
+}
+"""
+    )
+    assert [(r["kind"], r["target_name"], r["line"]) for r in refs if "\\" in r["target_name"]] == [
+        ("call", r"App\Batch\load", 6),
+        ("call", r"App\Queue\pending", 7),
+        ("reference", r"App\Batch\load", 8),
+        ("call", r"App\Queue\push", 9),
+        ("call", r"App\Batch\load", 9),
+        ("call", r"App\Queue\push", 10),
+        ("call", r"App\Batch\load", 10),
+    ]
+    assert "sort" not in _targets(refs)
+
+
+def test_ambiguous_types_dynamic_calls_and_static_properties_do_not_guess_a_receiver():
+    refs = _refs(
+        r"""<?php
+class Worker {
+    private A|B $either;
+    private A&B $both;
+    private static A $shared;
+    public function run($name) {
+        $this->either->process();
+        $this->both->process();
+        $this->shared->process();
+        $this->{$name}->process();
+        $this->$name(Validator::verify());
+        $this->load(...$args);
+    }
+    private function load() {}
+}
+"""
+    )
+    assert [(r["kind"], r["target_name"]) for r in refs] == [
+        ("call", "Validator.verify"),
+        ("call", r"Worker\load"),
+    ]
+
+
+def test_typed_property_calls_resolve_only_unique_methods_in_the_named_type(tmp_path, monkeypatch):
+    proj = make_src_project(
+        tmp_path,
+        {
+            "Lib/Worker.php": r"""<?php namespace Lib;
+class Worker { public function process() {} }
+class PropertyOnly { public $process; }
+class Duplicate { public function process() {} }""",
+            "Copy/Duplicate.php": r"<?php namespace Lib; class Duplicate { public function process() {} }",
+            "Other/Worker.php": r"<?php namespace Other; class Worker { public function process() {} }",
+            "App/Runner.php": r"""<?php
+namespace App;
+use Lib\Worker as Service;
+class Runner {
+    function __construct(private Service $worker, private ?\Other\Worker $alt) {}
+    private \Lib\PropertyOnly $data;
+    private \Lib\Duplicate $dupe;
+    private \External\Worker $missing;
+    function first() { $this->worker->process(); }
+    function second() { $this->alt?->process()->save(); }
+    function callback() { return $this->worker->process(...); }
+    function unknown() { $this->missing->process(); }
+    function property() { $this->data->process(); }
+    function ambiguous() { $this->dupe->process(); }
+}""",
+        },
+    )
+    monkeypatch.chdir(proj)
+    runner = CliRunner()
+    result = runner.invoke(cli, ["index"], catch_exceptions=False)
+    assert result.exit_code == 0, result.output
+    with open_db(readonly=True) as conn:
+        rows = conn.execute(
+            "SELECT s.name, e.kind, t.qualified_name FROM edges e "
+            "JOIN symbols s ON s.id=e.source_id JOIN symbols t ON t.id=e.target_id "
+            "WHERE t.name='process' ORDER BY s.name"
+        )
+        assert [tuple(row) for row in rows] == [
+            ("callback", "reference", r"Lib\Worker\process"),
+            ("first", "call", r"Lib\Worker\process"),
+            ("second", "call", r"Other\Worker\process"),
+        ]
+    result = runner.invoke(cli, ["--json", "uses", r"Other\Worker\process", "--full"], catch_exceptions=False)
+    assert result.exit_code == 0, result.output
+    calls = json.loads(result.output)["consumers"]["call"]
+    assert [(row["name"], row["call_location"]) for row in calls] == [("second", "src/App/Runner.php:10")]
+
+
+def test_receiver_context_stops_at_anonymous_classes_and_static_closures():
+    refs = _refs(
+        r"""<?php
+namespace Sales;
+class Host {
+    private Engine $engine;
+    function run() {
+        $a = (new class {
+            public function fetch() { return $this->load(); }
+        })->fetch();
+        $b = static fn () => $this->load();
+        $c = static function () { $this->engine->load(); };
+        $d = fn () => $this->load();
+        return $this->load();
+    }
+    static function create() { return $this->load(); }
+    function load() {}
+}
+"""
+    )
+    assert [(r["source_name"], r["target_name"], r["line"]) for r in refs if r["target_name"].endswith("load")] == [
+        (r"Sales\Host\run", r"Sales\Host\load", 11),
+        (r"Sales\Host\run", r"Sales\Host\load", 12),
+    ]
+
+
+def test_direct_construction_and_self_calls_in_chains_bind_only_the_first_receiver():
+    refs = _refs(
+        r"""<?php
+namespace Sales;
+use Core\Job as Worker;
+class Host {
+    public function run() {
+        (new Worker())->prepare()->save();
+        (new \Core\Other())->prepare();
+        self::choose()->send();
+        static::choose()->send();
+        parent::choose()->send();
+        (new $class())->prepare()->save();
+    }
+    private static function choose() {}
+}
+"""
+    )
+    assert [(r["target_name"], r["line"]) for r in refs if r["kind"] == "call"] == [
+        (r"Core\Job\prepare", 6),
+        ("save", 6),
+        (r"Core\Other\prepare", 7),
+        (r"Sales\Host\choose", 8),
+        ("send", 8),
+        ("send", 9),
+        ("send", 10),
+        ("save", 11),
+    ]
+
+
 def test_namespace_owners_follow_declarations_across_sections():
     for source in (
         r"<?php namespace A\B; class C { function f() { work(); } } namespace D; function f() { run(); }",

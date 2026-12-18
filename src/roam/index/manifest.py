@@ -186,9 +186,9 @@ def _component_versions() -> dict[str, dict[str, str]]:
     # the same one paid by the first index run, shifted to manifest time.
     try:
         from roam.languages.base import LanguageExtractor
-        from roam.languages.registry import get_extractor, get_supported_languages
+        from roam.languages.registry import get_extractor, versioned_languages
 
-        for lang in get_supported_languages():
+        for lang in versioned_languages():
             try:
                 ext = get_extractor(lang)
                 version = getattr(type(ext), "VERSION", LanguageExtractor.VERSION)

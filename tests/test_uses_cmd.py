@@ -250,6 +250,66 @@ def test_type_paths_mcp_reaches_cli(type_project):
     assert response["type_paths"]["indirect_count"] == 4
 
 
+def test_qualified_sql_table_and_field_resolve_separately(project_factory, cli_runner):
+    root = project_factory(
+        {
+            "schema.sql": (
+                "CREATE TABLE app.rates (id integer PRIMARY KEY);\n"
+                "CREATE TABLE app.orders (rates integer REFERENCES app.rates(id));\n"
+            ),
+            "decoy.prg": "DEFINE CLASS app AS Custom\nPROCEDURE rates\nENDPROC\nENDDEFINE\n",
+        }
+    )
+
+    def uses(name):
+        result = invoke_cli(cli_runner, ["uses", name, "--full"], cwd=root, json_mode=True)
+        assert result.exit_code == 0, result.output
+        return parse_json_output(result, "uses")
+
+    assert not uses("decoy.prg:app.rates")["consumers"]
+    table = uses("app.rates")
+    assert [r["qualified_name"] for r in table["consumers"]["reference"]] == ["app.orders"]
+    assert table["consumers"] == uses("schema.sql:app.rates")["consumers"]
+    field = uses("app.orders.rates")
+    assert field["summary"]["state"] == "no_consumers"
+    assert not field["consumers"] and not field["summary"]["partial_success"]
+    for name in ("app.rate", "other.rates", "absent.sql:app.rates"):
+        miss = invoke_cli(cli_runner, ["uses", name], cwd=root, json_mode=True)
+        assert miss.exit_code == 1
+        assert json.loads(miss.stdout)["summary"]["error"] == "symbol_not_found"
+    short = invoke_cli(cli_runner, ["uses", "schema.sql:rates"], cwd=root, json_mode=True)
+    assert short.exit_code == 1
+    assert [c["symbol"] for c in json.loads(short.stdout)["candidates"]] == [
+        "schema.sql:app.rates",
+        "schema.sql:app.orders.rates",
+    ]
+
+
+def test_qualified_sql_ambiguity_preserves_python_and_duplicate_definitions(project_factory, cli_runner):
+    root = project_factory(
+        {
+            "a.sql": "CREATE TABLE app.items (id integer);\nCREATE TABLE app.start (id integer);\n",
+            "b.sql": "CREATE TABLE app.items (id integer);\n",
+            "ui.py": "class app:\n    def start(self): pass\n    def run(self): self.start()\n",
+        }
+    )
+    for name, candidates in [
+        ("app.items", ["a.sql:app.items", "b.sql:app.items"]),
+        ("app.start", ["a.sql:app.start", "ui.py:app.start"]),
+    ]:
+        result = invoke_cli(cli_runner, ["uses", name], cwd=root, json_mode=True)
+        assert result.exit_code == 1
+        data = json.loads(result.stdout)
+        assert data["summary"]["error"] == "ambiguous_symbol"
+        assert not data["consumers"] and data["resolution"] == "unresolved"
+        assert [c["symbol"] for c in data["candidates"]] == candidates
+        for selector in candidates:
+            selected = invoke_cli(cli_runner, ["uses", selector], cwd=root, json_mode=True)
+            assert selected.exit_code == 0, selected.output
+            expected = 1 if selector.startswith("ui.py:") else 0
+            assert json.loads(selected.stdout)["summary"]["total_consumers"] == expected
+
+
 def test_qualified_python_method_separates_same_named_callers(project_factory, cli_runner, monkeypatch):
     proj = project_factory(
         {
@@ -516,3 +576,157 @@ class TestUsesDetection:
                 path = e["location"].rsplit(":", 1)[0] if ":" in e["location"] else e["location"]
                 files_seen.add(path)
         assert data["summary"]["total_files"] == len(files_seen)
+
+
+@pytest.fixture
+def connection_project(project_factory, monkeypatch):
+    proj = project_factory(
+        {
+            "core.py": "def rate(): return 1\n\ndef total(): return rate()\n\ndef receipt(): return total()\n",
+            "other.py": "def rate(): return 2\n\ndef decoy(): return rate()\n",
+            "geometry.dart": "class Base {}\nclass Panel extends Base {}\nclass View extends Panel {}\n",
+            "schema.sql": (
+                "CREATE TABLE currency (id INT PRIMARY KEY);\n"
+                "CREATE TABLE prices (id INT PRIMARY KEY, unit INT REFERENCES currency(id));\n"
+                "CREATE TABLE orders (price INT REFERENCES prices(id));\n"
+            ),
+            "menu.mpr": "DO Preview\nPROCEDURE Preview\nDO RoundValue\nENDPROC\n",
+            "calc.prg": "PROCEDURE RoundValue\nENDPROC\n",
+            "many.py": "def normalize(): return 2\n"
+            + "".join(f"def caller{i}(): return normalize()\n" for i in range(24)),
+        }
+    )
+    monkeypatch.chdir(proj)
+    return proj
+
+
+def test_consumer_paths_reverse_calls_without_inflating_totals(connection_project, cli_runner):
+    def run(args):
+        result = invoke_cli(cli_runner, ["uses", "core.py:rate", *args], cwd=connection_project, json_mode=True)
+        assert result.exit_code == 0, result.output
+        return parse_json_output(result, "uses")
+
+    direct = run([])
+    mixed = run(["--consumer-paths", "--type-paths", "--full"])
+    assert "consumer_paths" not in direct
+    assert mixed["consumers"] == direct["consumers"]
+    assert mixed["summary"]["total_consumers"] == direct["summary"]["total_consumers"] == 1
+    assert mixed["type_paths"]["path_count"] == 0
+    report = mixed["consumer_paths"]
+    assert report["state"] == "complete" and report["indirect_count"] == 1
+    assert report["paths"][0]["depth"] == 2
+    assert [(s["via"], s["symbol"], s["location"]) for s in report["paths"][0]["steps"]] == [
+        ("call", "total", "core.py:3"),
+        ("call", "receipt", "core.py:5"),
+    ]
+    text = invoke_cli(cli_runner, ["uses", "core.py:rate", "--consumer-paths"], cwd=connection_project)
+    assert text.exit_code == 0 and "call receipt" in text.output and "decoy" not in text.output
+
+
+@pytest.mark.parametrize(
+    ("target", "expected"),
+    [
+        ("schema.sql:currency", [("reference", "prices"), ("reference", "orders")]),
+        ("geometry.dart:Base", [("inherits", "Panel"), ("inherits", "View")]),
+        ("calc.prg:RoundValue", [("call", "Preview"), ("call", "menu")]),
+    ],
+)
+def test_consumer_paths_follow_non_python_relations(connection_project, cli_runner, target, expected):
+    result = invoke_cli(cli_runner, ["uses", target, "--consumer-paths"], cwd=connection_project, json_mode=True)
+    assert result.exit_code == 0, result.output
+    report = parse_json_output(result, "uses")["consumer_paths"]
+    assert [(s["via"], s["symbol"]) for s in report["paths"][0]["steps"]] == expected
+
+
+def test_consumer_paths_stop_on_ambiguity_and_report_limits(connection_project, cli_runner, monkeypatch):
+    from roam.commands import cmd_uses
+
+    def run(target):
+        result = invoke_cli(cli_runner, ["uses", target, "--consumer-paths"], cwd=connection_project, json_mode=True)
+        return json.loads(result.stdout)
+
+    duplicate = run("rate")
+    assert duplicate["summary"]["error"] == "ambiguous_symbol" and "consumer_paths" not in duplicate
+    assert run("rat")["resolution"] == "unresolved"
+    zero = run("core.py:receipt")
+    assert zero["consumer_paths"]["state"] == "complete" and zero["consumer_paths"]["paths"] == []
+    limited = run("many.py:normalize")
+    assert limited["consumer_paths"]["path_count"] == 24 and limited["consumer_paths"]["omitted"] == 4
+    monkeypatch.setattr(cmd_uses, "_TYPE_EDGE_LIMIT", 1)
+    limited = run("core.py:rate")
+    assert limited["consumer_paths"]["state"] == "truncated"
+    assert limited["summary"]["partial_success"] and limited["summary"]["total_consumers"] == 1
+
+
+def test_consumer_paths_mcp_preserves_chain_and_exact_definition(connection_project):
+    import inspect
+
+    pytest.importorskip("mcp")
+
+    from roam.mcp_server import roam_uses
+
+    result = inspect.unwrap(roam_uses)("core.py:rate", root=str(connection_project), consumer_paths=True)
+    assert result["consumer_paths"]["paths"][0]["steps"][-1]["symbol"] == "receipt"
+
+
+def test_uses_projects_only_required_lines_once_per_file(connection_project, cli_runner, monkeypatch):
+    import builtins
+    import os
+
+    opened = []
+    real_open = builtins.open
+
+    def record(filename, *args, **kwargs):
+        if (
+            isinstance(filename, (str, os.PathLike))
+            and os.path.basename(filename) == "many.py"
+            and kwargs.get("encoding") == "utf-8"
+        ):
+            opened.append(filename)
+        return real_open(filename, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", record)
+    result = invoke_cli(cli_runner, ["uses", "many.py:normalize"], cwd=connection_project, json_mode=True)
+    data = parse_json_output(result, "uses")
+    assert len(opened) == 1
+    assert sum("call_line" in r for r in data["consumers"]["call"]) == 20
+    assert data["consumers"]["call"][0]["call_location"] == "many.py:2"
+
+
+def test_consumer_paths_combine_types_and_calls_with_rerunnable_selectors(type_project, cli_runner):
+    args = ["uses", "src/models.ts:Item", "--consumer-paths", "--full"]
+    out = invoke_cli(cli_runner, args, cwd=type_project, json_mode=True)
+    data = parse_json_output(out, "uses")
+    report = data["consumer_paths"]
+    by_name = {p["steps"][-1]["symbol"]: p for p in report["paths"]}
+    chain = by_name["indirect"]
+    assert chain["scope"] == "test"
+    assert [s["via"] for s in chain["steps"]] == ["type_ref", "member_of", "type_ref", "call"]
+    assert chain["depth"] == 3
+    assert chain["steps"][-1]["selector"] == "src/test_packet.ts:indirect"
+    assert report["by_depth"]["3"]["test"] >= 1
+    assert sum(sum(row.values()) for row in report["by_depth"].values()) == report["path_count"]
+    assert not ({"Item", "unrelated"} & set(by_name))
+    assert all(step["via"] not in {"test", "import"} for p in report["paths"] for step in p["steps"])
+    replay = invoke_cli(
+        cli_runner, ["uses", chain["steps"][1]["selector"], "--consumer-paths"], cwd=type_project, json_mode=True
+    )
+    assert parse_json_output(replay, "uses")["consumer_paths"]["target"]["symbol"] == "Packet"
+
+
+def test_consumer_paths_failure_preserves_direct_and_independent_type_results(type_project, cli_runner, monkeypatch):
+    from roam.commands import cmd_uses
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("unavailable")
+
+    monkeypatch.setattr(cmd_uses, "_consumer_paths", fail)
+    result = invoke_cli(
+        cli_runner, ["uses", "src/models.ts:Item", "--consumer-paths", "--type-paths"], cwd=type_project, json_mode=True
+    )
+    data = json.loads(result.stdout)
+    assert data["summary"]["partial_success"]
+    assert "consumer paths unavailable" in data["summary"]["verdict"]
+    assert data["consumer_paths"]["state"] == "unavailable"
+    assert data["type_paths"]["state"] == "complete"
+    assert len(data["consumers"]["type_ref"]) == 2

@@ -981,8 +981,10 @@ def _scope_fixtures(body):
     """``{name: [fn]}`` of the fixtures defined directly in *body* (a module or class body)."""
     found = {}
     for fn in body:
-        if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)) and _fixture_name(fn) is not None:
-            found.setdefault(_fixture_name(fn), []).append(fn)
+        if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            name = _fixture_name(fn)
+            if name is not None:
+                found.setdefault(name, []).append(fn)
     return found
 
 
@@ -1133,7 +1135,7 @@ def _swallows(node):
     return False
 
 
-def _function_facts(fn):
+def _function_facts(fn, parents=None):
     """``{name: [(kind, value, flag)]}``: the names *fn* binds, in source order.
 
     kind is ``assign``, ``unpack`` (one of several targets), ``iter`` (a
@@ -1141,8 +1143,11 @@ def _function_facts(fn):
     / ``insert`` (at the front) / ``insert_any``.  flag is ``"loop"``
     under a loop, ``"cond"`` under a branch, else None.
     """
-    parents = {}
-    body = _own_body(fn, parents)
+    if parents is None:
+        parents = {}
+        body = _own_body(fn, parents)
+    else:
+        body = _own_body(fn)
 
     def flag(node):
         found = None
@@ -1601,17 +1606,22 @@ class _DispatchScope:
                 info = self.file(main) if main else None
                 groups += [t for t in (info["imports"].values() if info else ()) if self.click_kind(t) == "group"]
             if not groups:
-                groups = [("function", key) for key in sorted(self.flood)]
-                groups = [t for t in groups if self._defines_group(t[1][0]) and self.click_kind(t) == "group"]
+                # Many symbols can map to the same module. Read it once
+                # on success. A failed read is retryable at the next symbol.
+                probes = {}
+                for key in sorted(self.flood):
+                    path = key[0]
+                    if path not in probes:
+                        try:
+                            probes[path] = "group(" in (self.root / path).read_text(encoding="utf-8", errors="replace")
+                        except OSError:
+                            continue
+                    target = ("function", key)
+                    if probes[path] and self.click_kind(target) == "group":
+                        groups.append(target)
             for t in groups:
                 self._group_arity.update(self.arity(t))
         return self._group_arity
-
-    def _defines_group(self, path):
-        try:
-            return "group(" in (self.root / path).read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            return False
 
     # -- reach --------------------------------------------------------------
 
@@ -1736,7 +1746,7 @@ class _DispatchScope:
         by_location = self._facts.setdefault(path, {})
         key = (fn.lineno, fn.col_offset)
         if key not in by_location:
-            facts = _function_facts(fn)
+            facts = _function_facts(fn, ctx.pop("body_parents", None))
             for name in getattr(fn, "roam_rebound", ()):  # a nested scope may rebind it at any call
                 facts.setdefault(name, []).append(("opaque", None, None))
             by_location[key] = facts
@@ -1938,7 +1948,13 @@ class _DispatchScope:
         """Calls whose result is itself run: ``f(...)()``, ``f(...).main()``, ``invoke(f(...))``."""
         out = set()
         called = set()
-        for node in _own_body(fn):
+        # The binding analysis may request parents while inspecting these
+        # calls. Collect them on the first walk and keep them only in this
+        # summary context. Never attach a parent map to its owning AST.
+        parents = None
+        if not hasattr(fn, "roam_body"):
+            parents = ctx["body_parents"] = {}
+        for node in _own_body(fn, parents):
             if not isinstance(node, ast.Call):
                 continue
             func = node.func
@@ -3185,6 +3201,50 @@ def _include_file_inputs(conn, root, targets, entries):
     return unreadable
 
 
+_TEST_FILENAME = re.compile(
+    r"(?:test_.*\.py|.*_test\.(?:go|py|rb)|.*_spec\.rb|.*\.(?:test|spec)\.[cm]?[jt]sx?|.*Tests?\.(?:php|java|cs|kt|swift))"
+)
+
+
+def _staged_test_inputs(root, paths):
+    """Keep actual Git paths independent of graph freshness and runner evidence."""
+    candidates = []
+    reviews = []
+    paths = sorted({p for p in paths if is_test_file(p) or _TEST_FILENAME.fullmatch(PurePosixPath(p).name)})
+    if not paths:
+        return candidates, reviews
+
+    # A cached deletion can leave a perfectly readable working copy. Check
+    # once for the whole changeset, with the same rename policy as the path scan.
+    result, error = changed_files.run_git_comparison(
+        root, ["git", "diff", "--cached", "--no-renames", "--diff-filter=D", "--name-only", "-z"], None
+    )
+    deleted = set()
+    if not error:
+        deleted = {changed_files.decode_git_path(p) for p in result.stdout.split(b"\0") if p}
+    root = root.resolve()
+    for path in paths:
+        file = root / path
+        if error:
+            reason = "deletion_status_unknown"
+        elif path in deleted:
+            reason = "deleted"
+        else:
+            try:
+                available = file.resolve().is_relative_to(root) and file.is_file() and not file.is_symlink()
+            except (OSError, RuntimeError):
+                available = False
+            if not available:
+                reason = "unavailable"
+            elif not _TEST_FILENAME.fullmatch(file.name):
+                reason = "support_or_unclassified"
+            else:
+                candidates.append(dict(file=path, symbol=None, kind="CHANGED_TEST", hops=0, via="staged test filename"))
+                continue
+        reviews.append({"file": path, "reason": reason})
+    return candidates, reviews
+
+
 # Resolve targets -> (symbol_ids, file_paths)
 def _resolve_file_symbols(conn, path):
     """Return ``(sym_ids, fpaths, tier)`` for a file-path-like target.
@@ -3292,6 +3352,7 @@ def affected_tests_cmd(ctx, target, staged, show_command):
 
     \b
     Kinds, strongest first:
+      CHANGED_TEST   a staged file with a conventional test filename
       DIRECT         a test symbol calls or references the target
       CLI_INVOKE     a test runs the target's registered key ("pr-replay")
                      in command position of an argv: in process, e.g.
@@ -3380,6 +3441,8 @@ def affected_tests_cmd(ctx, target, staged, show_command):
         staged_status = {}
         unindexed_paths = []
         staged_message = ""
+        staged_tests = []
+        staged_reviews = []
         if staged:
             try:
                 changed, git_error = get_changed_files_status(find_project_root(), staged=True)
@@ -3395,6 +3458,7 @@ def affected_tests_cmd(ctx, target, staged, show_command):
                 for row in batched_in(conn, "SELECT id FROM symbols WHERE file_id IN ({ph})", list(indexed.values()))
             )
             unindexed_paths = sorted(set(changed) - all_file_paths)
+            staged_tests, staged_reviews = _staged_test_inputs(find_project_root(), changed)
             if git_error:
                 staged_status = {"state": "git_error", "git_error": git_error}
                 staged_message = f"Could not read staged changes ({git_error})."
@@ -3410,6 +3474,14 @@ def affected_tests_cmd(ctx, target, staged, show_command):
                 staged_message = f"{len(unindexed_paths)} of {len(changed)} staged paths absent from the index."
             if not changed and not target:
                 staged_status["tests"] = []  # Existing empty-stage summary field.
+            if staged_reviews:
+                staged_status["staged_test_reviews"] = len(staged_reviews)
+                omitted = max(0, len(staged_reviews) - _REVIEW_LIMIT)
+                if omitted:
+                    staged_status["staged_test_reviews_omitted"] = omitted
+                staged_message = (
+                    f"{staged_message} Review {len(staged_reviews)} staged test-related path(s) separately."
+                ).strip()
             target_label = f"staged changes ({len(changed)} file{'s' if len(changed) != 1 else ''})"
 
         input_paths = set(all_file_paths)
@@ -3500,6 +3572,11 @@ def affected_tests_cmd(ctx, target, staged, show_command):
         if all_sym_ids or all_file_paths:
             results = _gather_affected_tests(conn, all_sym_ids, all_file_paths, dispatch_cache=dispatch_cache)
         unreadable = _include_file_inputs(conn, find_project_root(), input_paths, results)
+        if staged_tests or staged_reviews:
+            # One entry per changed test. A stale edge must never turn a
+            # staged deletion or a support path into a runnable test.
+            handled = {item["file"] for item in chain(staged_tests, staged_reviews)}
+            results = staged_tests + [item for item in results if item["file"] not in handled]
         if unreadable:
             config_message = (
                 config_message + f" Input scan incomplete for {len(unreadable)} test file(s). Run broader checks."
@@ -3528,12 +3605,17 @@ def affected_tests_cmd(ctx, target, staged, show_command):
                 click.echo("# No test candidates found. Check runtime inputs before skipping tests.")
             return
 
-        staged_incomplete = staged_status.get("state") in {"git_error", "staged_paths_unindexed"}
+        staged_incomplete = bool(staged_reviews) or staged_status.get("state") in {
+            "git_error",
+            "staged_paths_unindexed",
+        }
         if sarif_mode:
             from roam.output.sarif import affected_tests_to_sarif, with_sarif_disclosures, write_sarif
 
             sarif = affected_tests_to_sarif({"summary": {"target": target_label}, "tests": results})
             notices = [staged_message] if staged_incomplete else []
+            if staged_tests:
+                notices.append(f"{len(staged_tests)} staged test candidates outside graph rules. Use JSON for paths.")
             if ambiguity:
                 notices.append(ambiguity)
             if config_message:
@@ -3570,7 +3652,7 @@ def affected_tests_cmd(ctx, target, staged, show_command):
         if json_mode:
             kind_counts = count_kinds(results)
 
-            if staged_message and not (all_sym_ids or all_file_paths):
+            if staged_message and not (all_sym_ids or all_file_paths or results):
                 verdict = staged_message
 
             # W1245 Pattern-2 variant-D: suffix the verdict when the symbol
@@ -3612,6 +3694,7 @@ def affected_tests_cmd(ctx, target, staged, show_command):
                             "target": target_label,
                             "selection_scope": "static_candidates",
                             "total_tests": len(results),
+                            **({"changed_test": len(staged_tests)} if staged_tests else {}),
                             "direct": kind_counts["direct"],
                             "transitive": kind_counts["transitive"],
                             "colocated": kind_counts["colocated"],
@@ -3648,6 +3731,7 @@ def affected_tests_cmd(ctx, target, staged, show_command):
                             else {}
                         ),
                         **({"unindexed_staged_paths": unindexed_paths} if unindexed_paths else {}),
+                        **({"staged_test_reviews": staged_reviews[:_REVIEW_LIMIT]} if staged_reviews else {}),
                         **({"unverified_config_paths": config_paths} if config_paths else {}),
                         **({"uninspected_test_paths": unreadable} if unreadable else {}),
                         test_files=seen_order,
@@ -3662,7 +3746,11 @@ def affected_tests_cmd(ctx, target, staged, show_command):
         # Text output
         if staged_message:
             click.echo(staged_message)
-            if not (all_sym_ids or all_file_paths):
+            for item in staged_reviews[:_REVIEW_LIMIT]:
+                click.echo(f"  {item['file']} ({item['reason']})")
+            if len(staged_reviews) > _REVIEW_LIMIT:
+                click.echo(f"  Showing {_REVIEW_LIMIT} of {len(staged_reviews)} staged test-related paths.")
+            if not (all_sym_ids or all_file_paths or results):
                 return
         if config_message:
             verdict += f". {config_message}"
@@ -3684,7 +3772,9 @@ def affected_tests_cmd(ctx, target, staged, show_command):
             else:
                 label = r["file"]
 
-            if r["kind"] == "DIRECT":
+            if r["kind"] == "CHANGED_TEST":
+                detail = "(staged test filename)"
+            elif r["kind"] == "DIRECT":
                 detail = f"({r['hops']} hop)"
             elif r["kind"] == "TRANSITIVE":
                 via_str = f" via {r['via']}" if r["via"] else ""

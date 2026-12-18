@@ -122,6 +122,62 @@ def _query(db, *, registry=(CLI, "R", {"alpha"}), exclude=()):
         return affected._dispatch_relations(conn, db.parent, {1: registry}, [1], {"alpha"}, set(exclude))[2]
 
 
+def test_read_each_fixture_name_once(monkeypatch):
+    functions = affected.ast.parse(
+        "@pytest.fixture(name='public')\ndef first(): pass\n"
+        "@pytest.fixture(name='public')\nasync def second(): pass\n"
+        "def ordinary(): pass\n"
+    ).body
+    calls = []
+    original = affected._fixture_name
+
+    def observe(fn):
+        calls.append(fn.name)
+        return original(fn)
+
+    monkeypatch.setattr(affected, "_fixture_name", observe)
+    assert affected._scope_fixtures(functions) == {"public": functions[:2]}
+    assert calls == ["first", "second", "ordinary"]
+
+
+def test_dispatch_root_walk_collects_binding_parents_once(tmp_path, monkeypatch):
+    _write(tmp_path, CLI, "R = {}\n")
+    _write(tmp_path, TEST, "from roam.cli import R\ndef test_bind():\n    key = 'alpha'\n    return R[key]\n")
+    scope = affected._DispatchScope(tmp_path, {"roam.cli": CLI}, {}, {(CLI, "R")})
+    fn = scope.file(TEST)["functions"]["test_bind"][0]
+    calls = []
+    original = affected.ast.iter_child_nodes
+
+    def observe(node):
+        if node is fn:
+            calls.append(node.name)
+        return original(node)
+
+    monkeypatch.setattr(affected.ast, "iter_child_nodes", observe)
+    reach = scope.reach_root(TEST, "test_bind")
+    assert "alpha" in reach.may
+    assert calls == ["test_bind"]
+
+
+def test_group_probe_reuses_file_replies_but_retries_read_errors(tmp_path, monkeypatch):
+    _write(tmp_path, CLI, "R = {}\n")
+    scope = affected._DispatchScope(tmp_path, {}, {(CLI, n): 1 for n in ("a", "b", "c")}, {(CLI, "R")})
+    calls = []
+    path_type = type(tmp_path)
+    original = path_type.read_text
+
+    def observe(path, *args, **kwargs):
+        if path == tmp_path / CLI:
+            calls.append(path)
+            if len(calls) == 1:
+                raise OSError("transient read")
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(path_type, "read_text", observe)
+    assert scope.group_arity() == {}
+    assert len(calls) == 2
+
+
 def test_concurrent_cold_scans_leave_no_staging_files(dispatch_db, monkeypatch):
     from roam import atomic_io
 

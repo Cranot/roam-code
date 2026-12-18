@@ -392,6 +392,38 @@ class TestApiScanner:
     """Test API call/route scanning."""
 
     @pytest.mark.parametrize("ext", ["ts", "tsx", "vue"])
+    def test_awaited_generic_client_preserves_receiver_line_and_url_omissions(self, tmp_path, ext):
+        from collections import Counter
+
+        from roam.workspace.api_scanner import _scan_file_for_api_calls
+
+        src = tmp_path / f"client.{ext}"
+        body = """async function load(id: string) {
+  const rows = await
+    api.get<Page<Row>>('/orders/list?limit=2')
+  await /* wait */ axios.post<Row[]>('/reports/save', rows)
+  await api.get<Row>(`/people/${id}`)
+  await api.post<Row>(id, { url: '/decoy' })
+  await cache.api.get<Row>('/member')
+  await router.get<Row>('/server', handler)
+  const indirect = (await api.get)<Row>('/indirect')
+  return await client.get('/plain')
+}
+"""
+        if ext == "vue":
+            body = '<script setup lang="ts">\n' + body + "</script>"
+        src.write_text(body, encoding="utf-8")
+        issues = Counter()
+        calls = _scan_file_for_api_calls(src, src.name, issues=issues)
+        offset = int(ext == "vue")
+        assert [(c["line"], c["http_method"], c["url_pattern"]) for c in calls] == [
+            (3 + offset, "GET", "/orders/list"),
+            (4 + offset, "POST", "/reports/save"),
+            (10 + offset, "GET", "/plain"),
+        ]
+        assert issues == {"excluded_client_urls": 2}
+
+    @pytest.mark.parametrize("ext", ["ts", "tsx", "vue"])
     def test_generic_client_url_uses_only_literal_first_argument(self, tmp_path, ext):
         from roam.workspace.api_scanner import _scan_file_for_api_calls
 
@@ -476,6 +508,12 @@ Route::get('/base' . $suffix, [RootController::class, 'index']);
             "export function detail(id: string) { return api.get<Page>('/orders/' + id) }\n",
             encoding="utf-8",
         )
+        (fe / "Reports.vue").write_text(
+            '<script setup lang="ts">\n'
+            "async function reports() {\n  return await api.get<Page>('/reports/list')\n}\n"
+            "</script>\n",
+            encoding="utf-8",
+        )
         (be / "api.php").write_text(
             """<?php
 class Controller { public function index() { return []; } }
@@ -492,14 +530,19 @@ Route::prefix($module)->group(function () {
             encoding="utf-8",
         )
         report = self._resolve_pair(tmp_path)
-        assert report["summary"]["frontend_calls"] == report["summary"]["backend_routes"] == 2
-        assert report["summary"]["matched_count"] == 1
+        assert report["summary"]["frontend_calls"] == 3
+        assert report["summary"]["backend_routes"] == 2
+        assert report["summary"]["matched_count"] == report["summary"]["stored_edges"] == 2
         assert report["summary"]["scan_omissions"] == {"excluded_client_urls": 1, "excluded_laravel_routes": 1}
         assert report["summary"]["partial_success"]
-        assert [(m["url"], m["frontend_symbol"]) for m in report["matches"]] == [("/orders/list", "load")]
+        assert {
+            (m["url"], m["frontend_file"], m["frontend_symbol"], m["frontend_line"], m["backend_line"])
+            for m in report["matches"]
+        } == {
+            ("/orders/list", "client.ts", "load", 3, 4),
+            ("/reports/list", "Reports.vue", "reports", 3, 7),
+        }
         assert [(u["url"], u["reason"]) for u in report["unmatched"]] == [("/reports/list", "method_mismatch")]
-        assert report["matches"][0]["frontend_line"] == 3
-        assert report["matches"][0]["backend_line"] == 4
 
     def test_ws_resolve_ambiguous_routes_count_call_once(self, tmp_path):
         fe, be = tmp_path / "web", tmp_path / "server"
@@ -953,6 +996,25 @@ class TestWsHealth:
 
 class TestWsContext:
     """Test `roam ws context` command."""
+
+    @pytest.mark.parametrize(
+        ("symbol", "repos"),
+        [
+            ("save", ["frontend"]),
+            ("Transaction", ["frontend", "backend"]),
+            ("nonexistent_symbol_xyz", []),
+        ],
+    )
+    def test_ws_context_counts_repos_once_and_keeps_each_match(self, workspace_root, symbol, repos):
+        result = _run_roam(["--json", "ws", "context", symbol], workspace_root)
+        assert result.returncode == 0, (result.stdout, result.stderr)
+        data = json.loads(result.stdout)
+        matches = data["found_in"]
+        if repos:
+            assert sum(hit["repo"] == "frontend" for hit in matches) >= 2
+        assert {hit["repo"] for hit in matches} == set(repos)
+        assert data["summary"]["found_in_repos"] == repos
+        assert data["summary"]["verdict"].startswith(f"Found in {len(repos)} repo(s),")
 
     def test_ws_context_found(self, workspace_root):
         # This may or may not find the symbol depending on indexing

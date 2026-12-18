@@ -673,6 +673,206 @@ def _factory_field(decl, field, binding):
     return None
 
 
+def _projection_inputs(body, imports, callee):
+    """Eager sites and direct computed dependencies, excluding callbacks and conditional arms."""
+    from roam.catalog._shared import walk_named
+
+    work = set()
+    helper = None
+    links = []
+    skip = {
+        "arrow_function",
+        "function_expression",
+        "function_declaration",
+        "method_definition",
+        "if_statement",
+        "ternary_expression",
+        "binary_expression",
+        "class",
+        "class_declaration",
+    }
+    for node in walk_named(body, skip=skip):
+        if node.type == "member_expression":
+            parts = _lookup_path(node)
+            if len(parts) == 2 and parts[1] == "value":
+                links.append(parts[0])
+        if node.type == "call_expression":
+            fn = node.child_by_field_name("function")
+            if fn and fn.type == "identifier":
+                local = fn.text.decode()
+                if callee and local == callee:
+                    work.add(fn.start_point.row + 1)
+                elif not callee and node == body and local in imports and imports[local][0] != "vue":
+                    # A returned imported call can hide the entire traversal.
+                    # Require an actual ref input and disclose unknown cost.
+                    args = node.child_by_field_name("arguments")
+                    if any(
+                        arg.type == "member_expression" and _lookup_path(arg)[1:] == ("value",)
+                        for arg in args.named_children
+                    ):
+                        helper = local
+            if not callee and fn and fn.type == "member_expression":
+                prop = fn.child_by_field_name("property")
+                if prop and prop.text in {b"map", b"filter", b"reduce", b"flatMap", b"sort", b"toSorted"}:
+                    work.add(prop.start_point.row + 1)
+    # A local declaration can shadow a top-level computed ref.
+    locals_ = {
+        n.text.decode()
+        for n in walk_named(body)
+        if n.type == "identifier"
+        and n.parent.type == "variable_declarator"
+        and n.parent.child_by_field_name("name") == n
+    }
+    if helper and not work:
+        work.add(body.start_point.row + 1)
+    else:
+        helper = None
+    return sorted(work), [link for link in links if link not in locals_], helper
+
+
+def _visible_bindings(template):
+    """Read paired visibility/data props on the same tag. v-show still mounts children."""
+    from roam.catalog._shared import walk_named
+
+    def plain(text):
+        return text.removeprefix("props.") if re.fullmatch(r"(?:props\.)?[$\w]+", text) else None
+
+    guards = {}
+    scopes = {}
+    for node in walk_named(template):
+        if node.type not in {"start_tag", "self_closing_tag"}:
+            continue
+        attrs = {}
+        for attr in node.named_children:
+            if attr.type != "directive_attribute":
+                continue
+            key, _, raw = attr.text.decode().partition("=")
+            attrs[key.strip()] = (raw.strip().strip("\"'").strip(), attr.start_point.row + 1)
+        if "v-if" in attrs:
+            terms = [plain(t.strip()) for t in attrs["v-if"][0].split("&&")]
+            if all(terms):
+                guards[node.parent] = set(terms)
+        scopes[node.parent] = {
+            word
+            for k, (v, _) in attrs.items()
+            if k.startswith(("v-for", "v-slot", "#"))
+            for word in re.findall(r"[$\w]+", v)
+        }
+        key = next(
+            (
+                k
+                for k in attrs
+                if k in {":visible", "v-bind:visible", "v-model:visible", ":open", "v-bind:open", "v-model:open"}
+            ),
+            None,
+        )
+        visible, line = attrs.get(key, ("", None))
+        gate = plain(visible)
+        guarded = False
+        shadowed = set()
+        parent = node.parent
+        while parent:
+            guarded |= gate in guards.get(parent, ())
+            shadowed.update(scopes.get(parent, ()))
+            parent = parent.parent
+        for binding, (value, site) in attrs.items():
+            if binding != key and binding.startswith((":", "v-bind:")) and re.fullmatch(r"[$\w]+", value):
+                if value not in shadowed and gate not in shadowed:
+                    yield value, gate, line, site, guarded
+
+
+def visible_projection_work(root, source, template, callee=None):
+    """Trace template props through computed refs. These getters run on demand."""
+    from collections import defaultdict
+
+    from roam.catalog._shared import walk_named
+    from roam.languages.javascript_lang import JavaScriptExtractor
+
+    imports = JavaScriptExtractor()._module_import_bindings(root, source)
+    computed = {local for local, binding in imports.items() if binding == ("vue", "computed")}
+    bodies = {}
+    for stmt in root.named_children:
+        if stmt.type != "lexical_declaration":
+            continue
+        for decl in stmt.named_children:
+            if not _const_decl(decl):
+                continue
+            name = decl.child_by_field_name("name")
+            call = decl.child_by_field_name("value")
+            getter = _sole_arg(call)
+            if not getter or getter.type != "arrow_function" or name.type != "identifier":
+                continue
+            if call.child_by_field_name("function").text.decode() not in computed:
+                continue
+            body = getter.child_by_field_name("body")
+            if body is not None:
+                bodies[name.text.decode()] = body
+
+    bindings = list(_visible_bindings(template))
+    consumers = defaultdict(list)
+    for value, gate, _, site, _ in bindings:
+        consumers[value].append((site, gate))
+
+    script_reads = defaultdict(set)
+    for node in walk_named(root):
+        if node.type in {"identifier", "shorthand_property_identifier"} and node.text.decode() in bodies:
+            if node.parent.type != "variable_declarator" or node.parent.child_by_field_name("name") != node:
+                script_reads[node.text.decode()].add(node.start_point.row + 1)
+    projections = {}
+    for value, gate, line, site, guarded in bindings:
+        if guarded or not gate or value not in bodies:
+            continue
+        pending = [(value, [value])]
+        seen = set()
+        while pending:
+            name, chain = pending.pop()
+            if name in seen or name not in bodies:
+                continue
+            if len(seen) >= 64:
+                raise ValueError("Computed dependency review exceeds 64 refs per binding")
+            seen.add(name)
+            body = bodies[name]
+            if body.type == "statement_block":
+                first = next((x for x in body.named_children if x.type != "comment"), None)
+                if first and first.type == "if_statement":
+                    cond = first.child_by_field_name("condition")
+                    branch = first.child_by_field_name("consequence")
+                    if branch.type == "statement_block":
+                        branch = next((c for c in branch.named_children if c.type != "comment"), None)
+                    if (
+                        branch
+                        and branch.type == "return_statement"
+                        and re.fullmatch(rb"return\s*(?:\[\s*\]|null|undefined)?\s*;?", branch.text)
+                    ):
+                        terms = [t.strip() for t in cond.text.decode()[1:-1].split("||")]
+                        if any(re.fullmatch(rf"!\s*(?:props\.)?{re.escape(gate)}(?:\.value)?", t) for t in terms):
+                            continue
+            if name not in projections:
+                projections[name] = _projection_inputs(body, imports, callee)
+            work, deps, helper = projections[name]
+            pending.extend((dep, [*chain, dep]) for dep in deps if dep in bodies and dep not in seen)
+            if not work:
+                continue
+            uses = {row for row, flag in consumers[value] if flag}
+            other = {row for ref in chain for row, flag in consumers[ref] if ref != value or not flag}
+            yield {
+                "kind": "visible_prop",
+                "value": value,
+                "basis": "requested_call" if callee else "imported_projection" if helper else "computed_collection",
+                "helper": helper or callee,
+                "chain": chain,
+                "work_lines": work,
+                "gate_line": line,
+                "binding_line": site,
+                "consumer_lines": sorted(uses),
+                "other_binding_lines": sorted(other),
+                "visibility_count": len({flag for _, flag in consumers[value] if flag}),
+                "script_lines": sorted({row for ref in chain for row in script_reads[ref]}),
+                "check": ("Inspect helper cost and effects first. " if helper or callee else "")
+                + "Check mounting, cached inputs and every consumer. Compare hidden reads, first open and reopen.",
+            }
+
+
 def _vue_copy_inputs(text, grammar):
     """Return one observed caller per direct, single-parameter JSON copy wrapper.
 

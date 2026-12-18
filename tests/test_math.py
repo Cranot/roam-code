@@ -24,6 +24,732 @@ from conftest import assert_json_envelope, invoke_cli, parse_json_output
 # serially relative to each other — the concurrent-build spike can't form.
 pytestmark = pytest.mark.xdist_group("grammar_heavy")
 
+
+class TestAvoidableWork:
+    @staticmethod
+    def run(tmp_path, sources, *args, alias="algo", as_json=True):
+        options = [alias]
+        for name, source in sources.items():
+            if source is not None:
+                (tmp_path / name).write_text(source, encoding="utf-8")
+            options.extend(["--avoidable-work", name])
+        return invoke_cli(CliRunner(), [*options, *args], cwd=tmp_path, json_mode=as_json)
+
+    PY = """\
+def emit(rows, verbose):
+    names = sorted(rows)
+    sizes = [len(row) for row in rows]
+    if verbose:
+        return names, sizes
+    return []
+"""
+    CPP = """\
+Buffer pack(Input src) {
+    Buffer out;
+    if (eligible(src)) {
+        auto left = pack(src.left);
+        auto right = pack(src.right);
+        Buffer joined;
+        joined.insert(joined.end(), left.begin(), left.end());
+        joined.insert(joined.end(), right.begin(), right.end());
+        out = std::move(joined);
+    }
+    record(out.size());
+    if (enabled(FILTER) && !out.empty()) return out;
+    return {};
+}
+"""
+    VUE = """\
+<script setup lang="ts">
+import {computed} from 'vue'
+const props = defineProps<{ visible: boolean }>()
+const projected = computed(() => data.value.map(row => row.name))
+const items = computed(() => {
+    return projected.value
+})
+</script>
+<template>
+    <Picker :visible="visible" :items="items" />
+</template>
+"""
+
+    def test_python_branches_and_limit(self, tmp_path):
+        result = self.run(tmp_path, {"emit.py": self.PY}, "--limit", "1")
+        assert result.exit_code == 0, result.output
+        data = parse_json_output(result)
+        assert data["mode"] == "avoidable_work"
+        summary = data["summary"]
+        assert summary["candidates"] == 2 and summary["omitted"] == 1
+        assert summary["files_scanned"] == 1 and not summary["partial_success"]
+        assert len(data["findings"]) == 1
+        finding = data["findings"][0]
+        assert finding["kind"] == "branch_only"
+        assert finding["value"] == "names" and finding["gate_line"] == 4
+        assert finding["work_lines"] == [2]
+        assert finding["consumer_lines"] == [5]
+        assert not (tmp_path / ".roam" / "index.db").exists()
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            "if names:\n        return names",
+            "log(names)\n    if verbose:\n        return names",
+            "if verbose:\n        return names\n    return names",
+            "if verbose:\n        names = []\n        return names",
+            "if verbose and names:\n        return names",
+            "def inner():\n        return names\n    if verbose:\n        return names",
+            "if verbose:\n        return len(rows)",
+        ],
+    )
+    def test_python_no_exclusive_guard(self, tmp_path, body):
+        source = "def emit(rows, verbose):\n    names = sorted(rows)\n    " + body + "\n"
+        data = parse_json_output(self.run(tmp_path, {"emit.py": source}))
+        assert data["summary"]["candidates"] == 0 and not data["summary"]["partial_success"]
+
+    def test_requested_call_and_new_guard(self, tmp_path):
+        source = "def show(db):\n    x = metrics(db)\n    ok = ready(db)\n    if ok:\n        return x\n"
+        assert not parse_json_output(self.run(tmp_path, {"x.py": source}))["findings"]
+        row = parse_json_output(self.run(tmp_path, {"x.py": source}, "--callee", "metrics"))["findings"][0]
+        assert row["basis"] == "requested_call" and row["gate_defined_later"]
+        assert not parse_json_output(
+            self.run(tmp_path, {"x.py": source.replace("metrics", "obj.metrics")}, "--callee", "metrics")
+        )["findings"]
+
+    def test_cpp_prior_builder_and_extra_reader(self, tmp_path):
+        data = parse_json_output(self.run(tmp_path, {"codec.hpp": self.CPP}))
+        assert data["summary"]["candidates"] == 1
+        row = data["findings"][0]
+        assert row["kind"] == "late_selection" and row["gate_line"] == 12
+        assert row["work_lines"] == [4, 5] and row["consumer_lines"] == [11]
+        assert row["value"] == "out" and row["assignment_line"] == 9
+
+    @pytest.mark.parametrize(
+        "a,b",
+        [
+            ("eligible(src)", "enabled(FILTER) && eligible(src)"),
+            ("out = std::move(joined)", "Buffer out = std::move(joined)"),
+            ("enabled(FILTER)", "enabled(out)"),
+            ("&& !out.empty()", "|| !out.empty()"),
+            ("!out.empty()", "!other.empty()"),
+            ("out = std::move(joined)", "out = unrelated()"),
+            ("pack(src.", "other(src."),
+        ],
+    )
+    def test_cpp_negative_cases(self, tmp_path, a, b):
+        data = parse_json_output(self.run(tmp_path, {"codec.cpp": self.CPP.replace(a, b)}))
+        assert not data["findings"] and not data["summary"]["partial_success"]
+
+    def test_vue_evaluated_prop_and_early_guard(self, tmp_path):
+        original = self.VUE.replace("<Picker", '<Picker v-show="visible"')
+        fixed = self.VUE.replace("return projected", "if (!props.visible) return []\n    return projected")
+        data = parse_json_output(self.run(tmp_path, {"before.vue": original, "after.vue": fixed}))
+        assert data["summary"]["files_scanned"] == 2 and data["summary"]["candidates"] == 1
+        row = data["findings"][0]
+        assert row["path"] == "before.vue" and row["kind"] == "visible_prop"
+        assert row["chain"] == ["items", "projected"] and row["work_lines"] == [4]
+        assert row["gate_line"] == 10 and row["consumer_lines"] == [10]
+
+    @pytest.mark.parametrize(
+        "a,b",
+        [
+            ("<Picker", '<Picker v-if="visible"'),
+            ("<Picker", '<div v-if="props.visible"><Picker'),
+            (':items="items"', ':items="visible ? items : []"'),
+            ("return projected", "if (!props.visible) return []\n    return projected"),
+            ("data.value.map(row => row.name)", "data.value.length"),
+            ("data.value.map(row => row.name)", "() => data.value.map(row => row.name)"),
+            ("<Picker", "<!-- <Picker"),
+        ],
+    )
+    def test_vue_guarded_or_lazy(self, tmp_path, a, b):
+        source = self.VUE.replace(a, b)
+        if b.startswith("<div"):
+            source = source.replace("/>", "/></div>")
+        if b.startswith("<!--"):
+            source = source.replace("/>", "/> -->")
+        data = parse_json_output(self.run(tmp_path, {"view.vue": source}))
+        assert not data["findings"] and data["summary"]["partial_success"] is False
+
+    def test_vue_shared_consumer(self, tmp_path):
+        source = self.VUE.replace(
+            "</template>", '<Dialog v-model:visible="another" :other-data="items" />\n</template>'
+        )
+        data = parse_json_output(self.run(tmp_path, {"view.vue": source}))
+        assert len(data["findings"]) == 2
+        for row in data["findings"]:
+            assert row["consumer_lines"] == [10, 11]
+            assert row["visibility_count"] == 2
+
+    def test_failures_preserve_other_files(self, tmp_path):
+        result = self.run(tmp_path, {"x.py": self.PY, "oops.py": "def broken(", "missing.py": None})
+        data = parse_json_output(result)
+        assert data["summary"]["partial_success"] and "partial" in data["summary"]["verdict"].lower()
+        assert data["summary"]["files_scanned"] == 1 and data["summary"]["files_requested"] == 3
+        assert data["summary"]["candidates"] == 2 and len(data["issues"]) == 2
+
+    @pytest.mark.parametrize(
+        "files,options",
+        [
+            ({"bad.py": "x = ("}, []),
+            ({"bad.txt": "def fn(): pass"}, []),
+            ({"missing.py": None}, []),
+            ({"../outside.py": None}, []),
+            ({"x.py": "pass"}, ["--task", "avoid-materialization"]),
+            ({"x.py": "pass"}, ["--limit", "-1"]),
+            ({"x.py": "pass"}, ["--callee", "a.b"]),
+        ],
+    )
+    def test_invalid_inputs(self, tmp_path, files, options):
+        result = self.run(tmp_path, files, *options)
+        assert result.exit_code == 2
+        summary = json.loads(result.output)["summary"]
+        assert summary["partial_success"] and summary["files_scanned"] == 0
+
+    @pytest.mark.parametrize(
+        "expr,gate",
+        [
+            ("min(8, workers)", "visible"),
+            ("max(value, 1)", "visible"),
+            ("sorted(rows)", "rows"),
+            ("sum(rows.values())", "rows"),
+            ("list([])", "visible"),
+            ("sorted([1, 2])", "visible"),
+        ],
+    )
+    def test_skip_scalar_or_empty_path(self, tmp_path, expr, gate):
+        source = f"def render(rows, visible):\n    out = {expr}\n    if {gate}:\n        return out\n"
+        assert not parse_json_output(self.run(tmp_path, {"x.py": source}))["findings"]
+
+    def test_rebound_input_is_an_ordering_risk(self, tmp_path):
+        source = "def render(rows, visible):\n    out = list(rows)\n    rows = other()\n    if visible:\n        return out\n"
+        row = parse_json_output(self.run(tmp_path, {"x.py": source}))["findings"][0]
+        assert row["input_rebound_lines"] == [3]
+        result = self.run(tmp_path, {"x.py": source}, as_json=False)
+        assert "rebound" in result.output
+
+    def test_early_return(self, tmp_path):
+        source = "def render(rows, visible):\n    out = sorted(rows)\n    if not visible:\n        return []\n    return out\n"
+        row = parse_json_output(self.run(tmp_path, {"x.py": source}))["findings"][0]
+        assert row["kind"] == "early_exit" and row["gate_line"] == 3
+        both = source.replace("return []", "return out")
+        assert not parse_json_output(self.run(tmp_path, {"x.py": both}))["findings"]
+
+    def test_shadowed_collection_function(self, tmp_path):
+        source = "def sorted(x): return 1\n" + self.PY
+        rows = parse_json_output(self.run(tmp_path, {"x.py": source}))["findings"]
+        assert [x["value"] for x in rows] == ["sizes"]
+
+    def test_cpp_overwrite_prevents_match(self, tmp_path):
+        source = self.CPP.replace("record(out.size());", "out = another_buffer();")
+        assert not parse_json_output(self.run(tmp_path, {"x.hpp": source}))["findings"]
+
+    @pytest.mark.parametrize(
+        "expr,gate,tail",
+        [
+            ("[str(x) for x in rows]", "rows", "        return result"),
+            ("sorted(rows)", "not rows", "        return []\n    return result"),
+            ("[str(x) for x in rows]", "not rows", "        return []\n    return result"),
+            ("list(rows)", "ready", "        return result if print('x') else []\n    return result"),
+        ],
+    )
+    def test_skip_empty_or_mixed_paths(self, tmp_path, expr, gate, tail):
+        source = f"def render(rows, ready):\n    result = {expr}\n    if {gate}:\n{tail}\n"
+        assert not parse_json_output(self.run(tmp_path, {"x.py": source}))["findings"]
+
+    def test_retain_nonempty_exclusion(self, tmp_path):
+        source = "def render(rows):\n    result = sorted(rows)\n    if rows:\n        return []\n    return result\n"
+        row = parse_json_output(self.run(tmp_path, {"x.py": source}))["findings"][0]
+        assert row["kind"] == "early_exit"
+
+    def test_cpp_short_circuit_dependency(self, tmp_path):
+        # The first operand tests the output and cannot prevent its construction.
+        source = self.CPP.replace("enabled(FILTER) && !out.empty()", "!out.empty() && enabled(FILTER)")
+        assert not parse_json_output(self.run(tmp_path, {"x.cpp": source}))["findings"]
+
+    def test_cpp_captured_reader_is_visible(self, tmp_path):
+        source = self.CPP.replace("record(out.size());", "auto later = [&]{ record(out.size()); };")
+        row = parse_json_output(self.run(tmp_path, {"x.cpp": source}))["findings"][0]
+        assert row["consumer_lines"] == [11]
+
+    def test_rejected_files_and_limit(self, tmp_path):
+        files = {"large.py": "#" * 2097153, "empty.py": " \n", "ok.py": self.PY}
+        data = parse_json_output(self.run(tmp_path, files, "--limit", "1"))
+        assert len(data["issues"]) == 2 and data["summary"]["partial_success"]
+        assert data["summary"]["omitted"] == 1 and len(data["findings"]) == 1
+        assert [x["path"] for x in data["snapshots"]] == ["ok.py"]
+
+    def test_duplicate_snapshot(self, tmp_path):
+        data = parse_json_output(self.run(tmp_path, {"ok.py": self.PY}, "--avoidable-work", "./ok.py"))
+        assert data["summary"]["files_scanned"] == 1 and data["summary"]["partial_success"]
+        assert data["summary"]["candidates"] == 2 and len(data["issues"]) == 1
+
+    @pytest.mark.parametrize(
+        "expr,found",
+        [
+            ("pick(data.value)", True),
+            ("pick([])", False),
+            ("() => pick(data.value)", False),
+            ("visible.value ? pick(data.value) : []", False),
+            ("pick(data.value.length)", False),
+            ("local(data.value)", False),
+        ],
+    )
+    def test_vue_delegated_projection(self, tmp_path, expr, found):
+        source = self.VUE.replace("data.value.map(row => row.name)", expr)
+        source = source.replace("const props", "import {select as pick} from './rows'\nconst props")
+        rows = parse_json_output(self.run(tmp_path, {"x.vue": source}))["findings"]
+        assert bool(rows) == found
+        if found:
+            assert rows[0]["basis"] == "imported_projection"
+            assert rows[0]["helper"] == "pick" and "cost" in rows[0]["check"]
+            assert rows[0]["work_lines"] == [5]
+
+    def test_specific_vue_call(self, tmp_path):
+        source = self.VUE.replace("data.value.map(row => row.name)", "local(data.value)")
+        result = self.run(tmp_path, {"x.vue": source}, "--callee", "local")
+        row = parse_json_output(result)["findings"][0]
+        assert row["basis"] == "requested_call" and row["chain"] == ["items", "projected"]
+        assert not parse_json_output(self.run(tmp_path, {"x.vue": self.VUE}, "--callee", "other"))["findings"]
+
+    @pytest.mark.parametrize(
+        "expr,found",
+        [
+            ("ok and any(values)", True),
+            ("(not ok) and any(values)", True),
+            ("ok or any(values)", True),
+            ("any(values) and ok", False),
+            ("values and any(values)", False),
+            ("any(values) if ok else values", False),
+            ("enabled(ok) or any(values)", False),
+        ],
+    )
+    def test_short_circuit(self, tmp_path, expr, found):
+        source = f"def render(rows):\n    values = [convert(row) for row in rows]\n    ok = ready()\n    result = {expr}\n    return result\n"
+        rows = parse_json_output(self.run(tmp_path, {"x.py": source}))["findings"]
+        assert bool(rows) == found
+        if found:
+            assert rows[0]["kind"] == "short_circuit"
+            assert rows[0]["consumer_lines"] == [4] and rows[0]["gate_defined_later"]
+
+    def test_short_circuit_distinguishes_same_line_statements(self, tmp_path):
+        source = """\
+def check(a, b):
+    ids = [row.id for row in a]
+    hints = [row.id for row in b]
+    hit = any(ids); other = not hit and any(hints)
+    return hit, other
+"""
+        data = parse_json_output(self.run(tmp_path, {"x.py": source}))
+        assert [x["value"] for x in data["findings"]] == ["hints"]
+        assert data["findings"][0]["gate_defined_later"]
+        assert data["findings"][0]["input_rebound_lines"] == []
+
+    def test_comprehension_target_is_local(self, tmp_path):
+        source = "def check(a, enabled):\n    out = [x.name for x in a]\n    for x in a: log(x)\n    if enabled:\n        return out\n"
+        data = parse_json_output(self.run(tmp_path, {"x.py": source}))
+        assert data["findings"][0]["input_rebound_lines"] == []
+
+    def test_imported_work_disclosed(self, tmp_path):
+        source = self.VUE.replace("data.value.map(row => row.name)", "pick(data.value)")
+        source = source.replace("const props", "import {pick} from './rows'\nconst props")
+        data = parse_json_output(self.run(tmp_path, {"x.vue": source}))
+        assert data["summary"]["imported_projections"] == 1
+        assert "helper" in data["summary"]["verdict"]
+
+    def test_source_agent_evidence(self, tmp_path):
+        data = parse_json_output(self.run(tmp_path, {"x.py": self.PY}))
+        assert data["agent_contract"]["facts"][0] == data["summary"]["verdict"]
+        assert "effects" in data["agent_contract"]["risks"][0]
+        assert not data["_meta"]["cacheable"]
+        assert data["_meta"].get("index_age_s") is None
+
+    def test_shared_vue_script_uses(self, tmp_path):
+        source = self.VUE.replace("</script>", "watch(items, update)\n</script>")
+        result = self.run(tmp_path, {"x.vue": source}, as_json=False)
+        assert "script" in result.output and "[6, 8]" in result.output
+
+    @pytest.mark.parametrize(
+        "source",
+        [
+            "<script setup>const x = </script>",
+            "<script setup src='external.js'></script>",
+            "<script setup lang='strange'>const x = 1</script>",
+        ],
+    )
+    def test_incomplete_vue_input(self, tmp_path, source):
+        result = self.run(tmp_path, {"x.vue": source})
+        assert result.exit_code == 2 and json.loads(result.output)["summary"]["partial_success"]
+
+    @pytest.mark.parametrize(
+        "before,body,middle,gate,expected",
+        [
+            ("", "out = pack(x, ready);", "", "ready && !out.empty()", 1),
+            ("if (!ready) return {};", "out = pack(x, true);", "", "ready && !out.empty()", 0),
+            ("", "out = pack(x, true);", "bool enabled = !out.empty();", "enabled && !out.empty()", 0),
+            ("", "out = pack(x, true); out = other();", "", "ready && !out.empty()", 0),
+            ("", "auto pack = [](auto x){return x;}; out = pack(x);", "", "ready && !out.empty()", 0),
+            ("", "out = pack(x, true);", "", "ready && cb([&](Buffer out){return !out.empty();})", 0),
+        ],
+    )
+    def test_cpp_guard_dependency(self, tmp_path, before, body, middle, gate, expected):
+        source = f"Buffer pack(Input x, bool ready) {{ Buffer out; {before} if (x.valid) {{ {body} }} {middle} if ({gate}) return out; return {{}}; }}"
+        data = parse_json_output(self.run(tmp_path, {"x.cpp": source}))
+        assert data["summary"]["candidates"] == expected
+
+    def test_vue_ungated_table_reads_the_same_projection(self, tmp_path):
+        source = self.VUE.replace("</template>", '<Table :data="projected" :more="items" />\n</template>')
+        row = parse_json_output(self.run(tmp_path, {"x.vue": source}))["findings"][0]
+        assert row["other_binding_lines"] == [11]
+
+    def test_vue_different_guard_and_multiple_flags(self, tmp_path):
+        original = self.VUE.replace("<Picker", '<Picker v-if="mounted"')
+        assert parse_json_output(self.run(tmp_path, {"view.vue": original}))["summary"]["candidates"] == 1
+
+    @pytest.mark.parametrize(
+        "a,b",
+        [
+            ("<Picker", '<Picker v-if="visible && ready"'),
+            ("<Picker", '<Picker v-for="items in children"'),
+            ("return projected", "const projected = ref([])\n    return projected"),
+            ("return projected", "if (!props.visible || !ready.value) return []\n    return projected"),
+        ],
+    )
+    def test_vue_matching_combined_guard_or_shadow(self, tmp_path, a, b):
+        result = self.run(tmp_path, {"x.vue": self.VUE.replace(a, b)})
+        assert not parse_json_output(result)["findings"]
+
+    def test_text_alias(self, tmp_path):
+        result = self.run(tmp_path, {"x.py": self.PY}, alias="math", as_json=False)
+        assert result.exit_code == 0 and "VERDICT:" in result.output
+        assert "x.py:2" in result.output and "gate" in result.output.lower()
+        assert "review" in result.output.lower()
+
+
+class TestCompressionTrials:
+    @staticmethod
+    def report():
+        def trial(name, archive, model, speed):
+            return {
+                "name": name,
+                "context": "cpu-one",
+                "input_sha256": "a" * 64,
+                "decoded_sha256": "a" * 64,
+                "archive_bytes": archive,
+                "overhead": {"model": model, "code": 2},
+                "encode_us": speed,
+                "decode_us": 4,
+                "peak_bytes": 2048,
+            }
+
+        return {
+            "baseline": "plain",
+            "objective": "total_bytes",
+            "limits": {},
+            "trials": [trial("plain", 100, 0, 10), trial("model", 80, 25, 30), trial("slow", 85, 0, 50)],
+        }
+
+    @staticmethod
+    def run(tmp_path, doc, *args, alias="algo", as_json=True):
+        path = tmp_path / "trial.json"
+        path.write_text(doc if isinstance(doc, str) else json.dumps(doc), encoding="utf-8")
+        return invoke_cli(
+            CliRunner(), [alias, "--compression-trials", str(path), *args], cwd=tmp_path, json_mode=as_json
+        )
+
+    def test_scored_bytes_and_frontier_without_index(self, tmp_path):
+        doc = self.report()
+        result = self.run(tmp_path, doc)
+        assert result.exit_code == 0, result.output
+        data = parse_json_output(result)
+        assert data["summary"]["best"] == ["slow"]
+        assert data["summary"]["frontier"] == ["plain", "slow"]
+        model = data["trials"][1]
+        assert model["total_bytes"] == 107 and model["saved_bytes"] == -5
+        assert data["summary"]["partial_success"] is False
+        doc["limits"] = {"encode_us": 30}
+        limited = parse_json_output(self.run(tmp_path, doc, alias="math"))
+        assert limited["summary"]["best"] == ["plain"]
+        assert limited["trials"][2]["excess"] == {"encode_us": 20}
+        assert not (tmp_path / ".roam" / "index.db").exists()
+
+    def test_gap_is_a_hard_bound_only_with_other_costs_fixed(self, tmp_path):
+        doc = self.report()
+        doc["limits"] = {"total_bytes": 90, "decode_us": 3}
+        data = parse_json_output(self.run(tmp_path, doc))
+        assert data["summary"]["status"] == "infeasible"
+        assert data["summary"]["best"] == []
+        assert data["trials"][0]["excess"] == {"total_bytes": 12, "decode_us": 1}
+        assert data["trials"][0]["gap_after_removing"]["code"] == 10
+        assert data["trials"][1]["gap_after_removing"]["model"] == 0
+        text = self.run(tmp_path, doc, as_json=False)
+        assert text.exit_code == 0 and "VERDICT:" in text.output and "code" in text.output
+
+    def test_ties_and_unavailable_metrics(self, tmp_path):
+        doc = self.report()
+        doc["objective"] = "decode_us"
+        data = parse_json_output(self.run(tmp_path, doc))
+        assert data["summary"]["best"] == ["plain", "model", "slow"]
+        doc["trials"][1]["decode_us"] = None
+        data = parse_json_output(self.run(tmp_path, doc))
+        assert data["summary"]["partial_success"] and data["summary"]["best"] == []
+        assert "decode_us" in data["trials"][1]["missing"]
+        doc["objective"] = "total_bytes"
+        data = parse_json_output(self.run(tmp_path, doc))
+        assert data["summary"]["best"] == ["slow"]
+        assert data["summary"]["frontier"] is None
+
+    def test_bad_roundtrip_keeps_the_denominator(self, tmp_path):
+        doc = self.report()
+        doc["trials"][2]["decoded_sha256"] = "b" * 64
+        data = parse_json_output(self.run(tmp_path, doc))
+        assert data["summary"]["partial_success"]
+        assert data["summary"]["best"] == []
+        assert len(data["trials"]) == 3 and not data["trials"][2]["roundtrip_match"]
+        assert "incomplete" in data["summary"]["verdict"].lower()
+        assert data["trials"][2]["saved_bytes"] is None
+        doc["baseline"] = "slow"
+        assert all(t["saved_bytes"] is None for t in parse_json_output(self.run(tmp_path, doc))["trials"])
+        assert "saved=unavailable" in self.run(tmp_path, doc, as_json=False).output
+
+    def test_interaction_requires_all_four_distinct_recovered_trials(self, tmp_path):
+        doc = self.report()
+        doc["trials"].append(dict(doc["trials"][0], name="neither", archive_bytes=110))
+        doc["ablation"] = {"without_a": "model", "without_b": "slow", "without_both": "neither"}
+        data = parse_json_output(self.run(tmp_path, doc))
+        # Total bytes with both = 102, without A = 107, without B = 87, without both = 112.
+        assert data["ablation"]["joint_penalty_bytes"] == 10
+        assert data["ablation"]["sum_of_separate_penalties_bytes"] == -10
+        assert data["ablation"]["interaction_bytes"] == 20
+        doc["trials"][-1]["decoded_sha256"] = "b" * 64
+        assert parse_json_output(self.run(tmp_path, doc))["ablation"] is None
+        doc["ablation"]["without_a"] = "plain"
+        assert self.run(tmp_path, doc).exit_code == 2
+
+    def test_explicit_cost_boundary_and_single_point(self, tmp_path):
+        doc = self.report()
+        doc["trials"][1]["overhead"] = {}
+        assert self.run(tmp_path, doc).exit_code == 2
+        doc["trials"] = doc["trials"][:1]
+        doc["limits"] = {"total_bytes": 100}
+        data = parse_json_output(self.run(tmp_path, doc))
+        assert data["trials"][0]["gap_after_removing"] == {"archive": 0, "model": 2, "code": 0}
+        assert data["summary"]["status"] == "infeasible"
+
+    @pytest.mark.parametrize(
+        "change",
+        [
+            {"input_sha256": "b" * 64},
+            {"context": "other"},
+            {"decoded_sha256": "invalid"},
+            {"name": "plain"},
+            {"name": "bad\\nlabel"},
+            {"archive_bytes": True},
+            {"archive_bytes": 0},
+            {"encode_us": -1},
+            {"overhead": {"model": 0.5}},
+            {"overhead": {"archive": 3}},
+            {"overhead": None},
+            {"unexpected": True},
+        ],
+    )
+    def test_refuses_unmatched_or_malformed_rows(self, tmp_path, change):
+        doc = self.report()
+        doc["trials"][1].update(change)
+        result = self.run(tmp_path, doc)
+        assert result.exit_code == 2, result.output
+        data = json.loads(result.stdout)
+        assert data["summary"]["status"] == "invalid_compression_trials"
+        assert data["summary"]["partial_success"] and data["trials"] == []
+
+    def test_refuses_mixed_flags_duplicate_fields_and_invalid_limits(self, tmp_path):
+        for args in [("--cases", "x"), ("--limit", "3"), ("--task", "sorting")]:
+            assert self.run(tmp_path, self.report(), *args).exit_code == 2
+        for bad in ['{"secret":"never-echo",', '{"limits":{},"limits":{}}', "[" * 2000, "x" * 1_048_577]:
+            result = self.run(tmp_path, bad)
+            assert result.exit_code == 2 and "never-echo" not in result.output
+            assert json.loads(result.stdout)["summary"]["partial_success"]
+        for limits in [{"time": 0}, {"total_bytes": True}, {"peak_bytes": -1}]:
+            assert self.run(tmp_path, dict(self.report(), limits=limits)).exit_code == 2
+
+
+class TestReuseCalls:
+    @staticmethod
+    def review(proj, target="pack.cpp:pack", slots="3,4,5", *extra, as_json=True, callee="encode"):
+        args = ["algo", "--reuse-calls", target, "--callee", callee, "--input-slots", slots, *extra]
+        return invoke_cli(CliRunner(), args, cwd=proj, json_mode=as_json)
+
+    def test_python_qualified_method_review_uses_only_direct_own_calls(self, project_factory):
+        proj = project_factory(
+            {
+                "scope.py": """
+class Scope:
+    @classmethod
+    async def scan(cls):
+        encode(private_value, x)
+        wrap(encode(private_value, y))
+        encode(private_value)
+        encode((private_value), x)
+        obj.encode(private_value, x)
+        later = lambda: encode(private_value, x)
+        def inner():
+            return encode(private_value, x)
+        class Local:
+            value = encode(private_value, x)
+        return [encode(private_value, x) for x in items]
+
+class Elsewhere:
+    def scan(self):
+        encode(private_value, x)
+"""
+            }
+        )
+        ambiguous = self.review(proj, "scope.py:scan", "1")
+        assert ambiguous.exit_code == 2 and "Ambiguous" in ambiguous.stdout
+        result = self.review(proj, "scope.py:Scope.scan", "1")
+        report = parse_json_output(result, "algo")
+        summary = report["summary"]
+        assert summary["total_sites"] == summary["eligible_sites"] == 4
+        assert summary["excluded_nested_sites"] == 4 and not summary["partial_success"]
+        assert summary["repeated_groups"] == 1
+        group = report["groups"][0]
+        assert group["arity"] == 2 and group["differing_slots"] == [2]
+        assert group["sites"] == [{"line": 5, "column": 9}, {"line": 6, "column": 14}]
+        assert "private_value" not in result.stdout
+
+    def test_python_unsupported_argument_sites_are_disclosed(self, project_factory):
+        proj = project_factory(
+            {
+                "scan.py": """
+def scan():
+    encode(hidden, mode=True)
+    encode(*hidden)
+    encode(hidden, **opts)
+    encode(x for x in hidden)
+    encode(x for x in hidden)
+    encode()
+"""
+            }
+        )
+        report = parse_json_output(self.review(proj, "scan.py:scan", "1"), "algo")
+        summary = report["summary"]
+        assert summary["total_sites"] == 6 and summary["eligible_sites"] == 2
+        assert summary["unsupported_arguments"] == 3 and summary["insufficient_arity"] == 1
+        assert summary["partial_success"] and report["groups"][0]["arity"] == 1
+        text = self.review(proj, "scan.py:scan", "1", as_json=False)
+        assert "Skipped 3 calls with keyword or unpacked arguments" in text.stdout
+        assert "hidden" not in text.stdout and "hidden" not in json.dumps(report)
+
+    def test_python_reuse_rejects_stale_source_even_if_timestamp_matches(self, project_factory):
+        import os
+
+        proj = project_factory({"scan.py": "def scan():\n    encode(x)\n    encode(x)\n"})
+        path = proj / "scan.py"
+        stamp = path.stat()
+        path.write_bytes(path.read_bytes().replace(b"encode(x)", b"encode(y)", 1))
+        os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        result = self.review(proj, "scan.py:scan", "1")
+        assert result.exit_code == 2
+        review = json.loads(result.stdout)
+        assert not review["groups"] and review["summary"]["partial_success"]
+        assert "roam index" in review["summary"]["verdict"]
+
+    def test_selected_slots_only_match_same_arity_in_target_body(self, project_factory):
+        proj = project_factory(
+            {
+                "pack.cpp": """
+void pack() {
+    encode(dst, cap, secret_input, len, 19);
+    if (flag) mutate(secret_input);
+    WRAP("label", encode(other, cap+64, /* note */ secret_input, len, 19));
+    encode(dst, cap, secret_input, len, 1);
+    encode(dst, cap, other_input, len, 19);
+    encode(dst, cap, secret_input, len, 19, dict);
+    auto later = []() { encode(dst, cap, secret_input, len, 19); };
+    member.encode(dst, cap, secret_input, len, 19);
+    codec::encode(dst, cap, secret_input, len, 19);
+    // encode(dst, cap, secret_input, len, 19);
+}
+void outside() { encode(dst, cap, secret_input, len, 19); }
+"""
+            }
+        )
+        result = self.review(proj)
+        report = parse_json_output(result, "algo")
+        assert report["mode"] == "reuse_calls" and report["input_slots"] == [3, 4, 5]
+        assert report["summary"]["total_sites"] == 5
+        assert report["summary"]["excluded_nested_sites"] == 1
+        assert report["summary"]["repeated_groups"] == 1
+        assert "1 repeated input group across 5 source call sites" in report["summary"]["verdict"]
+        assert len(report["groups"]) == 1
+        group = report["groups"][0]
+        assert group["arity"] == 5 and group["differing_slots"] == [1, 2]
+        assert group["sites"] == [{"line": 3, "column": 5}, {"line": 5, "column": 19}]
+        assert "secret_input" not in result.stdout and "mutation" in result.stdout.lower()
+        wider = parse_json_output(self.review(proj, "pack.cpp:pack", "3,4"), "algo")
+        assert wider["groups"][0]["differing_slots"] == [1, 2, 5]
+        assert len(wider["groups"][0]["sites"]) == 3
+        single = parse_json_output(self.review(proj, callee="codec::encode"), "algo")
+        assert "0 repeated input groups across 1 source call site." in single["summary"]["verdict"]
+        text = self.review(proj, as_json=False)
+        assert text.exit_code == 0 and "VERDICT:" in text.stdout and "pack.cpp:5:19" in text.stdout
+        assert "Excluded 1 matching call in nested scopes" in text.stdout
+        assert "secret_input" not in text.stdout
+
+    def test_c_positions_missing_slots_and_pagination(self, project_factory):
+        proj = project_factory(
+            {"work.c": "void work() { encode(a, x); encode(b, x); encode(a, y); encode(b, y); encode(a); }\n"}
+        )
+        report = parse_json_output(self.review(proj, "work.c:work", "2", "--limit", "1"), "algo")
+        summary = report["summary"]
+        assert summary["total_sites"] == 5 and summary["insufficient_arity"] == 1
+        assert summary["repeated_groups"] == 2 and summary["omitted_groups"] == 1 and summary["partial_success"]
+        assert report["groups"][0]["sites"] == [{"line": 1, "column": 15}, {"line": 1, "column": 29}]
+        empty = parse_json_output(self.review(proj, "work.c:work", "1,2"), "algo")
+        assert not empty["groups"] and empty["summary"]["insufficient_arity"] == 1
+
+    def test_limit_includes_evidence_outside_the_displayed_sites(self, project_factory):
+        source = "namespace app { void pack() {\n" + "codec::encode(a, 2);\n" * 256 + "codec::encode(b, 2);\n} }\n"
+        proj = project_factory({"pack.hpp": source})
+        result = self.review(proj, "pack.hpp:app::pack", "2", "--limit", "0", callee="codec::encode")
+        report = parse_json_output(result, "algo")
+        group = report["groups"][0]
+        assert group["site_count"] == 257 and len(group["sites"]) == 256
+        assert group["differing_slots"] == [1]
+        assert report["summary"]["partial_success"] and report["summary"]["omitted_sites"] == 1
+        empty = parse_json_output(self.review(proj, "pack.hpp:app::pack", "2"), "algo")
+        assert empty["summary"]["total_sites"] == 0 and not empty["summary"]["partial_success"]
+
+    def test_reject_ambiguous_malformed_and_stale_reviews(self, project_factory):
+        import os
+
+        proj = project_factory(
+            {
+                "pack.cpp": "void work(int i) {}\nvoid work(double d) {}\nvoid pack() { encode(a, x); encode(b, x); }\n",
+                "invalid.cpp": "void broken() { encode(a, x); encode(b,, x); }\n",
+            }
+        )
+
+        def reject(*args):
+            result = self.review(proj, *args)
+            assert result.exit_code == 2, result.output
+            report = json.loads(result.stdout)
+            assert not report["groups"] and report["summary"]["partial_success"]
+            return report["summary"]["verdict"]
+
+        assert "ambiguous" in reject("pack.cpp:work", "2").lower()
+        assert "complete function" in reject("invalid.cpp:broken", "2")
+        for slots in ("0", "1,1", "1,", "-1", "1,n", "65"):
+            assert "--input-slots" in reject("pack.cpp:pack", slots)
+        assert "--reuse-calls" in reject("pack.cpp:pack", "2", "--task", "sorting")
+        assert "--reuse-calls" in reject("pack.cpp", "2")
+        assert parse_json_output(self.review(proj, "pack.cpp:pack", "2"), "algo")["groups"]
+        path = proj / "pack.cpp"
+        stamp = path.stat()
+        path.write_bytes(path.read_bytes().replace(b"b, x", b"b, y"))
+        os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        assert "roam index" in reject("pack.cpp:pack", "2")
+
+
 # ============================================================================
 # Catalog tests
 # ============================================================================

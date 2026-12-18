@@ -19,7 +19,7 @@ if TYPE_CHECKING:
 # _EXTENSION_MAP is kept as a module-level name for backward compatibility with
 # any internal code that references it directly, but it is now an alias.
 _EXTENSION_MAP: dict[str, str] = EXTENSION_MAP
-# parser.EXTENSION_MAP maps 73 extensions to 43 distinct language names.
+# File discovery includes secondary mappings outside the primary language set.
 # Some use a generic extractor. Named lookup (indexer) and path lookup
 # (change review) must route those files to the same extractor.
 _MAPPED_LANGUAGES = frozenset(EXTENSION_MAP.values())
@@ -441,3 +441,8 @@ def get_supported_extensions() -> list[str]:
 def get_supported_languages() -> list[str]:
     """Return all supported language names."""
     return sorted(set(_SUPPORTED_LANGUAGES) | set(_plugin_language_extractors().keys()))
+
+
+def versioned_languages() -> list[str]:
+    """Stamp primary extractors plus mapped grammars with custom extraction rules."""
+    return sorted(set(get_supported_languages()) | {"bash", "css"})

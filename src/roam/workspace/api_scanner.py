@@ -755,8 +755,15 @@ def _scan_file_for_api_calls(file_path: Path, rel_path: str, *, issues=None) -> 
         member = tree.root_node.descendant_for_byte_range(match.start(), match.end(1))
         if member is None or member.type != "member_expression" or member.start_byte != match.start():
             continue
-        call = member.parent
-        if call is None or call.type != "call_expression" or call.child_by_field_name("function") != member:
+        # Some TS grammars attach await to the callee in await api.get<Row>().
+        # Accept only this direct wrapper, never calls on (await client) results.
+        callee = member
+        if member.parent is not None and member.parent.type == "await_expression":
+            callee = member.parent
+        call = callee.parent
+        if call is None or call.type != "call_expression" or call.child_by_field_name("function") != callee:
+            continue
+        if callee.type == "await_expression" and call.child_by_field_name("type_arguments") is None:
             continue
         url = _literal_path(call)
         if not url or not url.startswith("/") or url.startswith("//"):
@@ -769,7 +776,7 @@ def _scan_file_for_api_calls(file_path: Path, rel_path: str, *, issues=None) -> 
                 "url_pattern": url,
                 "http_method": match[1].decode("ascii").upper(),
                 "file_path": rel_path,
-                "line": call.start_point[0] + 1,
+                "line": member.start_point[0] + 1,
                 "symbol_id": 0,
                 "symbol_name": "",
             }

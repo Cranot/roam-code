@@ -47,11 +47,13 @@ from __future__ import annotations
 
 import re
 from collections import defaultdict
+from dataclasses import asdict, dataclass
 from pathlib import Path
 
 import click
 
 from roam.capability import roam_capability
+from roam.commands.php_source_scan import scan_events
 from roam.commands.resolve import ensure_index
 from roam.db.connection import find_project_root, open_db
 from roam.output._severity import severity_rank
@@ -150,69 +152,55 @@ _RE_CREATE_INDEX_IF_NOT_EXISTS = re.compile(
 # ---------------------------------------------------------------------------
 
 
-def _read_source(abs_path: Path) -> list[str]:
-    """Read file lines (1-indexed by position in list)."""
+def _read_source(abs_path: Path) -> list[str] | None:
+    """Keep unreadable files distinct from readable, empty files."""
     try:
         with open(abs_path, encoding="utf-8", errors="replace") as fh:
             return fh.readlines()
     except OSError:
-        return []
+        return None
 
 
-# Per-line CODE-only (opens, closes) of {/} for a line list: shared
-# implementation (php_source_scan) so per-detector copies can't drift.
-# Migrations are the classic home of heredoc SQL (DB::statement(<<<SQL ...));
-# the shared scanner survives heredoc bodies with unpaired apostrophes that
-# poisoned a quote-aware scanner into string state.
-from roam.commands.php_source_scan import code_brace_deltas as _code_brace_deltas
+def _migration_methods(lines: list[str]) -> tuple[int, int, bool]:
+    """Locate the first up() body and check for a down() declaration in PHP code.
+
+    Only match a declaration when its opening parenthesis is a code token.
+    Carry the scanner across lines so comments, strings and heredocs cannot
+    supply the declaration or disturb the matched body's brace depth.
+    """
+    state = None
+    up_start = up_end = depth = 0
+    has_down = False
+    for i, line in enumerate(lines, start=1):
+        events = []
+        state = scan_events(line, state, lambda ch, col, hits=events: hits.append((ch, col)))
+        if not up_start or not has_down:
+            parens = {col for ch, col in events if ch == "("}
+            if not has_down:
+                has_down = any(m.end() - 1 in parens for m in _RE_DOWN_METHOD.finditer(line))
+            if not up_start:
+                declaration = next((m for m in _RE_UP_METHOD.finditer(line) if m.end() - 1 in parens), None)
+                if declaration is None:
+                    continue
+                up_start = i
+                events = [(ch, col) for ch, col in events if col >= declaration.end()]
+        if not up_end:
+            for ch, _ in events:
+                if ch == "{":
+                    depth += 1
+                elif ch == "}" and depth:
+                    depth -= 1
+                    if not depth:
+                        up_end = i
+                        break
+        if up_end and has_down:
+            break
+    return up_start, up_end, has_down
 
 
 def _extract_up_block(lines: list[str]) -> tuple[int, int]:
-    """Find the line range of the up() method body.
-
-    Returns (start_line, end_line) as 1-indexed line numbers, or (0, 0) if
-    up() is not found.  The range covers from the opening brace to the
-    matching closing brace of the method body.
-
-    Algorithm:
-    - Detect the 'function up()' line.
-    - After that, accumulate brace depth.  The method body starts at the
-      first '{' after the declaration (which may be on the same line or the
-      next).  We record 'entered' once depth goes positive, then we stop
-      when depth returns to 0.
-
-    Brace counting is string/comment-aware (see :func:`_code_brace_deltas`)
-    so a ``{``/``}`` inside a comment or string can't prematurely close the
-    detected up() block and hide unsafe operations that follow it.
-    """
-    up_start = 0
-    brace_depth = 0
-    in_up = False
-    entered_body = False  # True once we've seen the opening { of the method
-    up_end = 0
-
-    # Code-only per-line brace deltas (index-aligned with ``lines``), so
-    # non-code braces in comments/strings don't drift the depth walk.
-    deltas = _code_brace_deltas(lines)
-
-    for i, line in enumerate(lines, start=1):
-        if not in_up:
-            if _RE_UP_METHOD.search(line):
-                in_up = True
-                up_start = i
-
-        if in_up:
-            opens, closes = deltas[i - 1]
-            brace_depth += opens - closes
-
-            if not entered_body and opens > 0:
-                entered_body = True  # We've opened the method body
-
-            if entered_body and brace_depth <= 0:
-                up_end = i
-                break
-
-    return up_start, up_end
+    """Return one-based up() start/end lines, with zero for each missing boundary."""
+    return _migration_methods(lines)[:2]
 
 
 # ---------------------------------------------------------------------------
@@ -482,19 +470,9 @@ def _check_index_creation(lines: list[str], up_start: int, up_end: int) -> list[
     return findings
 
 
-def _check_missing_down(lines: list[str]) -> list[dict]:
+def _check_missing_down(up_line: int, has_down: bool) -> list[dict]:
     """Detect migration class that has up() but no down() method."""
-    full_text = "".join(lines)
-    has_up = bool(_RE_UP_METHOD.search(full_text))
-    has_down = bool(_RE_DOWN_METHOD.search(full_text))
-
-    if has_up and not has_down:
-        # Find the line of the up() definition for reporting
-        up_line = 1
-        for i, line in enumerate(lines, start=1):
-            if _RE_UP_METHOD.search(line):
-                up_line = i
-                break
+    if up_line and not has_down:
         return [
             {
                 "line": up_line,
@@ -554,17 +532,38 @@ def _has_try_catch_idempotency(snippet: str) -> bool:
 # ---------------------------------------------------------------------------
 
 
-def _analyze_file(abs_path: Path, rel_path: str) -> list[dict]:
+@dataclass
+class _Coverage:
+    """Discovered paths count eligible PHP candidates after archive/vendor exclusions."""
+
+    files_discovered: int = 0
+    files_excluded: int = 0
+    files_scanned: int = 0
+    files_without_up: int = 0
+    files_incomplete: int = 0
+    files_unreadable: int = 0
+
+
+def _analyze_file(abs_path: Path, rel_path: str, *, coverage: _Coverage | None = None) -> list[dict]:
     """Run all detectors on a single migration file.
 
     Returns a list of finding dicts, each with:
       file, line, confidence, issue, fix, category
     """
     lines = _read_source(abs_path)
-    if not lines:
+    if lines is None:
+        if coverage is not None:
+            coverage.files_unreadable += 1
         return []
 
-    up_start, up_end = _extract_up_block(lines)
+    up_start, up_end, has_down = _migration_methods(lines)
+    if coverage is not None:
+        if not up_start:
+            coverage.files_without_up += 1
+        elif not up_end:
+            coverage.files_incomplete += 1
+        else:
+            coverage.files_scanned += 1
 
     all_findings: list[dict] = []
 
@@ -573,7 +572,7 @@ def _analyze_file(abs_path: Path, rel_path: str) -> list[dict]:
     all_findings.extend(_check_drop_column(lines, up_start, up_end))
     all_findings.extend(_check_add_column(lines, up_start, up_end))
     all_findings.extend(_check_index_creation(lines, up_start, up_end))
-    all_findings.extend(_check_missing_down(lines))
+    all_findings.extend(_check_missing_down(up_start, has_down))
 
     # Attach file path to every finding
     for f in all_findings:
@@ -582,11 +581,13 @@ def _analyze_file(abs_path: Path, rel_path: str) -> list[dict]:
     return all_findings
 
 
-def analyze_migration_safety(conn, limit: int = 50, include_archive: bool = False) -> list[dict]:
+def analyze_migration_safety(
+    conn, limit: int | None = 50, include_archive: bool = False, *, coverage: _Coverage | None = None
+) -> list[dict]:
     """Query the index for migration files and analyze each one.
 
     Returns a flat list of finding dicts sorted by confidence (high first)
-    then by file path.
+    then by file path. Pass limit=None to count all findings before filtering.
     """
     root = find_project_root()
 
@@ -602,26 +603,16 @@ def analyze_migration_safety(conn, limit: int = 50, include_archive: bool = Fals
 
     for row in rows:
         rel_path = row["path"]
-        rel_lower = rel_path.replace("\\", "/").lower()
-
-        # Skip archive migrations — these are historical and never re-run
-        if not include_archive:
-            if "/archive/" in rel_lower or "/archived/" in rel_lower:
-                continue
-
-        # Skip vendor directory — framework-provided migrations aren't user-authored
-        if "/vendor/" in rel_lower:
+        parts = rel_path.replace("\\", "/").lower().split("/")[:-1]
+        if "vendor" in parts or (not include_archive and ("archive" in parts or "archived" in parts)):
+            if coverage is not None:
+                coverage.files_excluded += 1
             continue
 
+        if coverage is not None:
+            coverage.files_discovered += 1
         abs_path = root / rel_path if root else Path(rel_path)
-
-        if not abs_path.is_file():
-            # Try the path as-is (already absolute on some OS configurations)
-            abs_path = Path(rel_path)
-            if not abs_path.is_file():
-                continue
-
-        file_findings = _analyze_file(abs_path, rel_path)
+        file_findings = _analyze_file(abs_path, rel_path, coverage=coverage)
         findings.extend(file_findings)
 
     # Sort: high → medium → low, then by file path, then by line number.
@@ -657,7 +648,7 @@ def analyze_migration_safety(conn, limit: int = 50, include_archive: bool = Fals
     requires_index=True,
 )
 @click.command("migration-safety")
-@click.option("--limit", "-n", default=50, help="Max findings to show")
+@click.option("--limit", "-n", type=click.IntRange(min=0), default=50, help="Max findings to show")
 @click.option(
     "--confidence",
     "confidence_filter",
@@ -692,8 +683,9 @@ def analyze_migration_safety(conn, limit: int = 50, include_archive: bool = Fals
 def migration_safety_cmd(ctx, limit, confidence_filter, include_archive):
     """Check migration files for non-idempotent (unsafe if run twice) operations.
 
-    Scans all PHP migration files in the indexed project and reports
-    operations that will fail or corrupt data if executed more than once.
+    Checks indexed PHP paths containing "migration" for patterns that may
+    fail on a second run. A file counts as scanned when the detector finds
+    a complete up() body. The checks are heuristic.
     Unlike ``missing-index`` (which finds queries on unindexed columns) and
     ``n1`` (which detects ORM lazy-load N+1 patterns), this command analyzes
     Laravel migration files for non-idempotent DDL operations that would fail
@@ -718,8 +710,10 @@ def migration_safety_cmd(ctx, limit, confidence_filter, include_archive):
     json_mode = ctx.obj.get("json") if ctx.obj else False
     ensure_index()
 
+    coverage = _Coverage()
     with open_db(readonly=True) as conn:
-        findings = analyze_migration_safety(conn, limit=limit * 3, include_archive=include_archive)
+        findings = analyze_migration_safety(conn, limit=None, include_archive=include_archive, coverage=coverage)
+    scanned_findings = len(findings)
 
     # Apply confidence filter — W1005-followup-D: equality → floor via
     # canonical severity_rank(). Detector emits {high, medium, low}; the
@@ -729,8 +723,10 @@ def migration_safety_cmd(ctx, limit, confidence_filter, include_archive):
         _floor_rank = severity_rank(confidence_filter)
         findings = [f for f in findings if severity_rank(f["confidence"]) >= _floor_rank]
 
-    # Re-apply limit after filter
-    truncated = len(findings) > limit
+    # Keep the display counts separate from what was detected and filtered.
+    matched = len(findings)
+    filtered_out = scanned_findings - matched
+    truncated = matched > limit
     findings = findings[:limit]
 
     # Confidence counts
@@ -743,12 +739,35 @@ def migration_safety_cmd(ctx, limit, confidence_filter, include_archive):
     n_medium = by_confidence.get("medium", 0)
     n_low = by_confidence.get("low", 0)
 
-    verdict = (
-        f"{total} migration safety issue{'s' if total != 1 else ''} found "
-        f"({n_high} high, {n_medium} medium, {n_low} low)"
-        if total
-        else "No migration safety issues found — all migrations appear idempotent"
-    )
+    scope = f"{coverage.files_scanned} of {coverage.files_discovered} eligible PHP files scanned"
+    if not coverage.files_discovered:
+        state = "no_migrations"
+        verdict = "No eligible PHP migration files in the index — 0 files scanned"
+    elif coverage.files_without_up == coverage.files_discovered:
+        state = "no_up_methods"
+        verdict = f"No up() methods detected — {scope}"
+    elif coverage.files_scanned < coverage.files_discovered:
+        state = "incomplete"
+        verdict = (
+            f"Migration scan incomplete — {scope}, {coverage.files_unreadable} unreadable, "
+            f"{coverage.files_without_up} without up(), {coverage.files_incomplete} incomplete up() bodies, "
+            f"{matched} matching findings"
+        )
+    elif not matched and filtered_out:
+        state = "filtered_out"
+        verdict = f"No findings at or above {confidence_filter} confidence — {filtered_out} filtered out, {scope}"
+    else:
+        state = "scanned"
+        result = (
+            f"{matched} migration safety issue{'s' if matched != 1 else ''} found"
+            if matched
+            else "No migration safety issues found"
+        )
+        if matched and not truncated:
+            result += f" ({n_high} high, {n_medium} medium, {n_low} low)"
+        verdict = f"{result} — {scope}"
+    if truncated:
+        verdict += f", showing {total} of {matched}"
 
     # --- JSON output ---
     if json_mode:
@@ -758,10 +777,17 @@ def migration_safety_cmd(ctx, limit, confidence_filter, include_archive):
                     "migration-safety",
                     summary={
                         "verdict": verdict,
+                        "state": state,
+                        "partial_success": state in {"no_migrations", "no_up_methods", "incomplete"},
+                        **asdict(coverage),
+                        "scanned_findings": scanned_findings,
+                        "filtered_out": filtered_out,
+                        "min_confidence": confidence_filter,
                         "total": total,
                         "by_confidence": {"high": n_high, "medium": n_medium, "low": n_low},
                         "truncated": truncated,
                     },
+                    agent_contract={"facts": [verdict]},
                     findings=[
                         {
                             "file": f["file"],

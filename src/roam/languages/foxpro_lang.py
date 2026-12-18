@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 import re
 import struct
+from bisect import bisect_right
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
+from pathlib import Path
 
 from .base import LanguageExtractor
 
@@ -99,90 +102,69 @@ def _decode_source(source: bytes) -> str:
 # -- Preprocessing helpers ---------------------------------------------
 
 
-def _preprocess(source: bytes) -> tuple[list[str], dict[int, int]]:
-    """Join continuation lines, strip comments, build line map.
+_RE_LITERAL = re.compile(r"""'[^']*'|"[^"]*"|\[[^\]]*\]""")
+_RE_LITERAL_OR_COMMENT = re.compile(_RE_LITERAL.pattern + r"|&&")
+_RE_NOTE = re.compile(r"^NOTE(?:\s|$)", re.IGNORECASE)
+_RE_TEXT = re.compile(r"^TEXT(?:\s+(?:TO|NOSHOW|TEXTMERGE|ADDITIVE|PRETEXT)\b|$)", re.IGNORECASE)
+_RE_ENDTEXT = re.compile(r"^ENDT(?:EXT)?\b", re.IGNORECASE)
 
-    Returns:
-        processed_lines: list of cleaned source lines (0-indexed)
-        line_map: dict mapping processed-line-index -> original 1-based line number
+
+def _logical_lines(text: str) -> list[str]:
+    """Keep the original line slots, anchoring a continued statement at its first line.
+
+    Editor-disabled lines (*!*) are ordinary star comments. A trailing semicolon
+    on a comment continues that comment, while one before && continues code.
+    Treat TEXT payload as opaque, including dynamic TEXTMERGE expressions.
     """
-    text = _decode_source(source)
-    raw_lines = text.split("\n")
-
-    # Phase 1: join continuation lines (`;` at end of line in VFP)
-    joined: list[tuple[str, int]] = []  # (line_text, original_1based_line)
-    i = 0
-    while i < len(raw_lines):
-        line = raw_lines[i]
-        orig_line = i + 1
-        # VFP continuation: line ends with `;` (possibly followed by whitespace)
-        while line.rstrip().endswith(";") and i + 1 < len(raw_lines):
-            line = line.rstrip()[:-1] + " " + raw_lines[i + 1].lstrip()
-            i += 1
-        joined.append((line, orig_line))
-        i += 1
-
-    # Phase 2: strip comments, build line_map
-    processed: list[str] = []
-    line_map: dict[int, int] = {}
-    in_block_comment = False
-
-    for idx, (line, orig) in enumerate(joined):
-        stripped = line.lstrip()
-
-        # Block comment: *!* ... *!* (VFP disabled code blocks)
-        # We treat lines starting with *!* as comment toggles
-        if stripped.startswith("*!*"):
-            in_block_comment = not in_block_comment
-            line_map[len(processed)] = orig
-            processed.append("")
+    raw_lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    lines = [""] * len(raw_lines)
+    in_text = continuing_comment = False
+    parts: list[str] = []
+    start = 0
+    for i, raw in enumerate(raw_lines):
+        line = raw.strip()
+        if in_text:
+            in_text = not _RE_ENDTEXT.match(line)
             continue
-
-        if in_block_comment:
-            line_map[len(processed)] = orig
-            processed.append("")
+        if continuing_comment or (not parts and (line.startswith("*") or _RE_NOTE.match(line))):
+            continuing_comment = line.endswith(";")
             continue
-
-        # Full-line comments: lines starting with * or NOTE
-        if stripped.startswith("*") or stripped.upper().startswith("NOTE "):
-            line_map[len(processed)] = orig
-            processed.append("")
+        code = _strip_inline_comment(line)
+        continuing_comment = len(code) < len(line) and line.endswith(";")
+        if not code:
             continue
-
-        # Inline comments: && to end of line (but not inside strings)
-        clean = _strip_inline_comment(line)
-        line_map[len(processed)] = orig
-        processed.append(clean)
-
-    return processed, line_map
+        if not parts:
+            start = i
+        if code.endswith(";") and i + 1 < len(raw_lines):
+            parts.append(code[:-1].rstrip())
+            continue
+        if parts:
+            code = " ".join([*parts, code]).strip()
+            parts.clear()
+        if _RE_TEXT.match(code):
+            in_text = True
+        else:
+            lines[start] = code
+    return lines
 
 
 def _strip_inline_comment(line: str) -> str:
     """Remove && inline comment, respecting quoted strings."""
-    in_single = False
-    in_double = False
-    i = 0
-    while i < len(line):
-        ch = line[i]
-        if ch == "'" and not in_double:
-            in_single = not in_single
-        elif ch == '"' and not in_single:
-            in_double = not in_double
-        elif ch == "&" and not in_single and not in_double:
-            if i + 1 < len(line) and line[i + 1] == "&":
-                return line[:i].rstrip()
-        i += 1
+    if "&&" in line:
+        for token in _RE_LITERAL_OR_COMMENT.finditer(line):
+            if token[0] == "&&":
+                return line[: token.start()].rstrip()
     return line
 
 
 # -- Regex patterns ----------------------------------------------------
 
 _RE_FUNC = re.compile(
-    r"^\s*(FUNCTION|PROCEDURE)\s+(\w+)",
+    r"^\s*(FUNC(?:TION)?|PROC(?:EDURE)?)\s+(\w+(?:\.\w+)*)",
     re.IGNORECASE,
 )
 _RE_ENDFUNC = re.compile(
-    r"^\s*(ENDFUNC|ENDPROC)\b",
+    r"^\s*(ENDFUNC(?:TION)?|ENDPROC(?:EDURE)?)\b",
     re.IGNORECASE,
 )
 _RE_CLASS = re.compile(
@@ -206,18 +188,9 @@ _RE_DO_FILE = re.compile(
     r"^\s*DO\s+(\w+)(?:\s+WITH\b)?",
     re.IGNORECASE,
 )
-_RE_DO_IN = re.compile(
-    r"^\s*DO\s+(\w+)\s+IN\s+(\S+)",
-    re.IGNORECASE,
-)
-_RE_SET_PROC = re.compile(
-    r"^\s*SET\s+PROCEDURE\s+TO\s+(\S+)",
-    re.IGNORECASE,
-)
-_RE_SET_CLASSLIB = re.compile(
-    r"^\s*SET\s+CLASSLIB\s+TO\s+(\S+)",
-    re.IGNORECASE,
-)
+_FILE_OPERAND = rf"({_RE_LITERAL.pattern}|\S+)"
+_RE_DO_IN = re.compile(r"^\s*DO\s+(\w+)\s+IN\s+" + _FILE_OPERAND, re.IGNORECASE)
+_RE_SET_LIBRARY = re.compile(r"^\s*SET\s+(?:PROCEDURE|CLASSLIB)\s+TO\s+" + _FILE_OPERAND, re.IGNORECASE)
 _RE_INCLUDE = re.compile(
     r'^\s*#INCLUDE\s+["\']?([^"\']+)',
     re.IGNORECASE,
@@ -235,17 +208,24 @@ _RE_DECLARE = re.compile(
     re.IGNORECASE,
 )
 
-# =funcname(args) — VFP expression call (discard return value)
+# Limit function calls to expression operands and standalone calls. A general
+# search for name(...) also picks up SQL table names and column definitions.
+_RE_EXPR_START = re.compile(r"^(?:=|[\w.]+\s*=|(?:RETURN|IF|CASE|DO\s+WHILE|SCAN\s+FOR)\b)", re.IGNORECASE)
+_RE_DOTTED_LOGICAL = re.compile(r"\.(AND|OR|NOT)\.", re.IGNORECASE)
 _RE_EXPR_CALL = re.compile(
-    r"^\s*=(\w+)\s*\(",
+    r"(?:^|(?<![\w.])(?:AND|OR)\b)\s*(?:(?:!|\(|NOT\b)\s*)*(?!NOT\b)([a-z_]\w*)\s*\(",
     re.IGNORECASE,
 )
+_RE_STANDALONE_CALL = re.compile(r"^([a-z_]\w*)\(", re.IGNORECASE)
+_RE_ARRAY_DECLARATION = re.compile(
+    r"^(?:LOCAL|PUBLIC|PRIVATE|DIMENSION|DECLARE|LPARAMETERS|PARAMETERS)\s+",
+    re.IGNORECASE,
+)
+_RE_ARRAY_NAME = re.compile(r"\b(\w+)\s*[\[(]")
+
 
 # DO FORM formname — opens a form (links .prg → .scx)
-_RE_DO_FORM = re.compile(
-    r"^\s*DO\s+FORM\s+(\S+)",
-    re.IGNORECASE,
-)
+_RE_DO_FORM = re.compile(r"^\s*DO\s+FORM\s+" + _FILE_OPERAND, re.IGNORECASE)
 
 # obj.method(args) — method call on an object (mid-line search)
 # Matches THIS.method(), THISFORM.method(), var.method()
@@ -470,6 +450,7 @@ _VFP_BUILTINS = frozenset(
         "SEEK",
         "SELECT",
         "SETFLDSTATE",
+        "SQLEXEC",
         "TABLEUPDATE",
         "TABLEREVERT",
         "TAG",
@@ -488,6 +469,7 @@ _VFP_BUILTINS = frozenset(
         "ADIR",
         "AELEMENT",
         "AERROR",
+        "AEVENTS",
         "AFIELDS",
         "AFONT",
         "AGETCLASS",
@@ -511,6 +493,7 @@ _VFP_BUILTINS = frozenset(
         "AVCXCLASSES",
         # -- Object / Class --
         "ACLASS",
+        "ADDPROPERTY",
         "COMPOBJ",
         "COMPROP",
         "CREATEOBJECT",
@@ -677,6 +660,32 @@ _PROPERTY_ASSIGNMENT_NON_NAMES = frozenset(
 )
 
 
+def _function_calls(code: str) -> Iterator[str]:
+    """Find unqualified calls after literal masking and logical operator normalization."""
+    if head := _RE_EXPR_START.match(code):
+        for call in _RE_EXPR_CALL.finditer(code[head.end() :]):
+            yield call[1]
+        return
+
+    # Commands can take a computed name, as in ERASE(fileName).
+    if not code.endswith(")") or not (call := _RE_STANDALONE_CALL.match(code)):
+        return
+    if call[1].upper() in {"DO", "USE", "ERASE", "DELETE"}:
+        return
+    # The outer parentheses must span the rest of the statement. In
+    # particular, arr(i) = ROUND(x, 2) is an array assignment.
+    depth = 1
+    for char in code[call.end() : -1]:
+        if char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+            if not depth:
+                return
+    if depth == 1:
+        yield call[1]
+
+
 @dataclass
 class _PrgSymbolState:
     parser_state: str = "TOP_LEVEL"
@@ -686,7 +695,6 @@ class _PrgSymbolState:
     current_func: str | None = None
     current_func_start: int | None = None
     current_func_kind: str | None = None
-    has_top_level_routine: bool = False
 
 
 @dataclass
@@ -805,6 +813,7 @@ def _parse_single_scx_record(rec_num, rec_data, fields, sct_bytes, block_size, h
         "classloc": memo("CLASSLOC"),
         "baseclass": memo("BASECLASS"),
         "methods": memo("METHODS"),
+        "methods_block": _scx_get_memo_ref(rec_data, fields, "METHODS"),
     }
 
 
@@ -813,7 +822,7 @@ def _parse_scx_records(scx_bytes: bytes, sct_bytes: bytes) -> list[dict]:
 
     Returns list of record dicts with keys:
         record_num, deleted, platform, objname, parent, class_name,
-        classloc, baseclass, methods
+        classloc, baseclass, methods, methods_block
     """
     if len(scx_bytes) < 32:
         return []
@@ -904,6 +913,18 @@ def _load_scx_records(source: bytes, file_path: str) -> list[dict] | None:
         return None
 
 
+def _vcx_declarations(records: list[dict]) -> dict[str, dict]:
+    """Top-level named VCX records declare classes, nested records describe controls."""
+    declarations = {}
+    for rec in records:
+        if rec["deleted"] or rec["platform"].strip().upper() == "COMMENT" or rec["parent"].strip():
+            continue
+        name = rec["objname"].strip()
+        if name:
+            declarations.setdefault(name.casefold(), rec)
+    return declarations
+
+
 def _iter_scx_controls(records: list[dict]) -> Iterator[tuple[str, int, str, list[dict]]]:
     """Yield control-level method context for non-deleted SCX records.
 
@@ -912,7 +933,7 @@ def _iter_scx_controls(records: list[dict]) -> Iterator[tuple[str, int, str, lis
     extraction in one place so symbols and references derive identical scopes.
     """
     for rec in records:
-        if rec["deleted"] or rec["platform"].strip() == "COMMENT":
+        if rec["deleted"] or rec["platform"].strip().upper() == "COMMENT":
             continue
         objname = rec["objname"]
         parent = rec["parent"]
@@ -922,65 +943,266 @@ def _iter_scx_controls(records: list[dict]) -> Iterator[tuple[str, int, str, lis
         yield control_path, rec["record_num"], rec["classloc"], procs
 
 
-def _extract_procedures(methods_text: str) -> list[dict]:
-    """Split PROCEDURE/FUNCTION blocks from a Methods field.
+def _routine_keyword(keyword: str) -> str:
+    return "PROCEDURE" if keyword.upper().startswith("PROC") else "FUNCTION"
 
-    Returns list of dicts with keys: type, name, code.
-    """
+
+def _program_end(lines: list[str]) -> int:
+    """Keep the executable prefix of a PRG/MPR that also defines routines."""
+    has_code = False
+    for i, line in enumerate(lines):
+        if _RE_FUNC.match(line) or _RE_CLASS.match(line):
+            return i if has_code else 0
+        if line and not line.startswith("#"):
+            has_code = True
+    return len(lines)
+
+
+def _static_file(operand: str) -> str:
+    """Do not resolve computed name expressions or macros as file literals."""
+    if "&" in operand or ("(" in operand and not _RE_LITERAL.fullmatch(operand)):
+        return ""
+    return operand.strip("'\"[]")
+
+
+def _extract_procedures(methods_text: str) -> list[dict]:
+    """Split a METHODS field, preserving zero-based physical line slots."""
     if not methods_text:
         return []
-    procedures = []
-    current_name = None
-    current_type = None
-    current_lines: list[str] = []
+    lines = _logical_lines(methods_text)
+    procedures: list[dict] = []
+    current = None
 
-    for line in methods_text.split("\n"):
-        stripped = line.strip()
-        upper = stripped.upper()
-        if upper.startswith("PROCEDURE ") or upper.startswith("FUNCTION "):
-            if current_name is not None:
-                procedures.append(
-                    {
-                        "type": current_type,
-                        "name": current_name,
-                        "code": "\n".join(current_lines),
-                    }
-                )
-            parts = stripped.split(None, 1)
-            current_type = parts[0].upper()
-            current_name = parts[1] if len(parts) > 1 else ""
-            current_lines = [line]
-        elif upper.startswith("ENDPROC") or upper.startswith("ENDFUNC"):
-            if current_name is not None:
-                current_lines.append(line)
-                procedures.append(
-                    {
-                        "type": current_type,
-                        "name": current_name,
-                        "code": "\n".join(current_lines),
-                    }
-                )
-                current_name = None
-                current_type = None
-                current_lines = []
-        else:
-            if current_name is not None:
-                current_lines.append(line)
+    def finish(stop):
+        if current is not None:
+            current["line_stop"] = stop
+            current["code"] = "\n".join(lines[current["line_start"] : stop])
+            procedures.append(current)
 
-    # Handle last procedure (may lack ENDPROC)
-    if current_name is not None:
-        procedures.append(
-            {
-                "type": current_type,
-                "name": current_name,
-                "code": "\n".join(current_lines),
-            }
-        )
+    for i, line in enumerate(lines):
+        if match := _RE_FUNC.match(line):
+            finish(i)
+            current = {"type": _routine_keyword(match[1]), "name": match[2], "line_start": i}
+        elif _RE_ENDFUNC.match(line):
+            finish(i + 1)
+            current = None
+    finish(len(lines))  # final procedure can omit ENDPROC
     return procedures
 
 
+@dataclass(frozen=True, slots=True)
+class FoxProMethod:
+    """Half-open byte range in the original SCT/VCT file, including the final line break."""
+
+    qualified_name: str
+    record_index: int
+    procedure_index: int
+    memo_byte_start: int
+    memo_byte_end_exclusive: int
+    logical_source_sha256: str
+
+    @property
+    def synthetic_line(self) -> int:
+        return self.record_index * 1000 + self.procedure_index
+
+
+def _memo_line_offsets(raw: bytes, base: int) -> list[int]:
+    """Map physical line slots to original bytes before any logical-line normalization."""
+    if raw[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        # A bytewise LF search in UTF-16 also matches unrelated code units.
+        text = raw.decode("utf-16")
+        offsets = [base + 2]
+        previous = 0
+        for match in re.finditer(r"\r\n|[\r\n]", text):
+            offsets.append(offsets[-1] + len(text[previous : match.end()].encode("utf-16-le")))
+            previous = match.end()
+    else:
+        offsets = [base + (3 if raw.startswith(b"\xef\xbb\xbf") else 0)]
+        offsets.extend(base + m.end() for m in re.finditer(rb"\r\n|[\r\n]", raw))
+    offsets.append(base + len(raw))
+    return offsets
+
+
+def _memo_methods(packed: bytes, file_path: str, *, strict: bool = False) -> Iterator[tuple[FoxProMethod, str]]:
+    table, memo = _unpack_scx_sct(packed)
+    records = _parse_scx_records(table, memo)
+    if strict and (len(memo) < 512 or not records or len(records) != struct.unpack_from("<I", table, 4)[0]):
+        raise ValueError("Incomplete FoxPro source or companion memo")
+    stem, suffix = os.path.splitext(os.path.basename(file_path))
+    if suffix.lower() == ".vcx" and not _vcx_declarations(records):
+        if strict:
+            raise ValueError("No class declaration in FoxPro library")
+        return
+    blocks = {r["record_num"]: r["methods_block"] for r in records}
+    size = _get_fpt_block_size(memo)
+    for control, record, _, procedures in _iter_scx_controls(records):
+        if strict and blocks[record] and not records[record]["methods"]:
+            raise ValueError("Incomplete FoxPro method memo")
+        if not procedures:
+            continue
+        block = blocks[record]
+        start = block * size
+        if start < 512 or memo[start : start + 4] != b"\x00\x00\x00\x01":
+            if strict:
+                raise ValueError("Invalid FoxPro method block")
+            continue  # header or non-text FPT block
+        raw = _read_fpt_memo(memo, block, size)
+        if not raw:
+            continue
+        offsets = _memo_line_offsets(raw, start + 8)
+        prefix = f"{stem}.{control}" if control else stem
+        for ordinal, proc in enumerate(procedures):
+            method = FoxProMethod(
+                f"{prefix}.{proc['name']}",
+                record,
+                ordinal,
+                offsets[proc["line_start"]],
+                offsets[proc["line_stop"]],
+                hashlib.sha256(proc["code"].encode("utf-8")).hexdigest(),
+            )
+            yield method, proc["code"]
+
+
+class FoxProMethodIndex:
+    """Build once per packed table/memo snapshot. Resolve ranges without reading disk.
+
+    Offsets are zero-based in the companion file, never the packed representation.
+    Match only a nonempty range wholly contained in one unambiguous method.
+    """
+
+    def __init__(self, packed: bytes, file_path: str):
+        ordered = sorted((m for m, _ in _memo_methods(packed, file_path)), key=lambda m: m.memo_byte_start)
+        self._names: dict[str, FoxProMethod | None] = {}
+        self._methods: list[FoxProMethod] = []
+        self._starts: list[int] = []
+        previous_end = 0
+        for i, method in enumerate(ordered):
+            name = method.qualified_name.casefold()
+            # Two active records can point at the same bytes. Discard both.
+            overlaps = method.memo_byte_start < previous_end or (
+                i + 1 < len(ordered) and ordered[i + 1].memo_byte_start < method.memo_byte_end_exclusive
+            )
+            previous_end = max(previous_end, method.memo_byte_end_exclusive)
+            self._names[name] = None if overlaps or name in self._names else method
+            if not overlaps:
+                self._methods.append(method)
+                self._starts.append(method.memo_byte_start)
+
+    def by_name(self, qualified_name: str) -> FoxProMethod | None:
+        """Return a unique qualified method, using FoxPro's case-insensitive spelling."""
+        return self._names.get(qualified_name.casefold())
+
+    def locate(self, start: int, end_exclusive: int) -> FoxProMethod | None:
+        """Return the method containing [start, end_exclusive), in logarithmic time."""
+        i = bisect_right(self._starts, start) - 1
+        if i >= 0 and start < end_exclusive <= self._methods[i].memo_byte_end_exclusive:
+            return self._methods[i]
+        return None
+
+
+_RE_ASSIGNMENT_BOUNDARY = re.compile(r"[(),]|\b(?:WHERE|FROM|FOR|WHILE)\b", re.IGNORECASE)
+
+
+def _field_assignments(text: str) -> Iterator[str]:
+    """Split masked SET/WITH lists at outer commas, stopping before conditions."""
+    start = depth = 0
+    for token in _RE_ASSIGNMENT_BOUNDARY.finditer(text):
+        if token[0] == "(":
+            depth += 1
+        elif token[0] == ")":
+            depth -= 1
+        elif depth == 0:
+            yield text[start : token.start()].strip()
+            if token[0] != ",":
+                return
+            start = token.end()
+    yield text[start:].strip()
+
+
+def iter_foxpro_field_refs(path: Path, table: str, column: str) -> Iterator[dict]:
+    """Yield one static field observation per statement in a program or paired source.
+
+    Writes require a named UPDATE target, REPLACE ... IN alias, or an
+    explicit REPLACE target. A write takes precedence over a reference to
+    the same field on that statement. No selected work area is inferred.
+    A reference records an explicit alias spelling. It cannot establish the
+    runtime work area or whether a dotted receiver is an object. Method lines
+    are one-based relative to the declaration. Byte ranges cover the whole
+    method in the companion memo, as in FoxProMethodIndex.
+    """
+    from roam.index.parser import FOXPRO_MEMO_SUFFIXES, _pack_scx_sct
+
+    if not all(re.fullmatch(r"[a-zA-Z_]\w*", name) for name in (table, column)):
+        raise ValueError("Use simple FoxPro alias and field names")
+    path = Path(path)
+    suffix = path.suffix.lower()
+    if suffix not in (".prg", ".mpr", *FOXPRO_MEMO_SUFFIXES) or path.is_symlink():
+        raise ValueError("Use a FoxPro program, menu, form or class library")
+    alias = rf"{re.escape(table)}\s*(?:\.|->)\s*"
+    field = re.escape(column)
+    explicit = re.compile(rf"(?<![\w.&])(?<!->){alias}{field}\b(?!\s*(?:\(|\.|->))", re.IGNORECASE)
+    update = re.compile(rf"^UPDATE\s+{re.escape(table)}\s+SET\s+", re.IGNORECASE)
+    set_field = re.compile(rf"(?:{alias})?{field}\s*=(?!=)", re.IGNORECASE)
+    replace = re.compile(r"^REPL(?:ACE)?\s+(?:(?:ALL|REST)\s+)?", re.IGNORECASE)
+    in_alias = re.compile(rf"\s+IN\s+{re.escape(table)}$", re.IGNORECASE)
+    replace_qualified = re.compile(rf"{alias}{field}\s+WITH\b", re.IGNORECASE)
+    replace_bare = re.compile(rf"{field}\s+WITH\b", re.IGNORECASE)
+    table_key, field_key = table.casefold(), column.casefold()
+
+    def classify(statement: str) -> str | None:
+        folded = statement.casefold()
+        if table_key not in folded or field_key not in folded or statement.startswith("#") or _RE_FUNC.match(statement):
+            return None
+        code = _RE_DOTTED_LOGICAL.sub(r" \1 ", _RE_LITERAL.sub("''", statement))
+        if command := update.match(code):
+            if any(set_field.match(part) for part in _field_assignments(code[command.end() :])):
+                return "write"
+        elif command := replace.match(code):
+            bound = in_alias.search(code)
+            for part in _field_assignments(code[command.end() :]):
+                if replace_qualified.match(part) or (bound and replace_bare.match(part)):
+                    return "write"
+        if explicit.search(code):
+            return "reference"
+        return None
+
+    raw = path.read_bytes()
+    if suffix in FOXPRO_MEMO_SUFFIXES:
+        packed = _pack_scx_sct(path, raw, report=False)
+        methods = sorted(_memo_methods(packed, str(path), strict=True), key=lambda pair: pair[0].memo_byte_start)
+        for i, (method, code) in enumerate(methods):
+            if i and method.memo_byte_start < methods[i - 1][0].memo_byte_end_exclusive:
+                raise ValueError("Overlapping FoxPro method ranges")
+        for method, code in methods:
+            for number, statement in enumerate(code.split("\n"), 1):
+                if kind := classify(statement):
+                    yield {
+                        **asdict(method),
+                        "line": method.synthetic_line,
+                        "line_kind": "synthetic",
+                        "method_line": number,
+                        "kind": kind,
+                    }
+        return
+
+    scope = _PrgReferenceState()
+    extractor = FoxProExtractor()
+    for number, statement in enumerate(_logical_lines(_decode_source(raw)), 1):
+        if not statement or extractor._consume_prg_reference_scope_line(statement, number, scope, []):
+            continue
+        if kind := classify(statement):
+            yield {
+                "qualified_name": scope.source_name or path.stem,
+                "line": number,
+                "line_kind": "physical",
+                "kind": kind,
+            }
+
+
 class FoxProExtractor(LanguageExtractor):
-    """Regex-only extractor for Visual FoxPro .prg and .scx form files."""
+    """Regex-only extractor for Visual FoxPro programs, forms and class libraries."""
+
+    VERSION = "1.2.0"
 
     # W1456: VFP identifiers fold case — ``MyProc``, ``myproc`` and
     # ``MYPROC`` all name the same routine. This is what licenses the
@@ -994,26 +1216,28 @@ class FoxProExtractor(LanguageExtractor):
 
     @property
     def file_extensions(self) -> list[str]:
-        return [".prg", ".scx"]
+        return [".prg", ".mpr", ".scx", ".vcx"]
 
     def extract_symbols(self, tree, source: bytes, file_path: str) -> list[dict]:
-        if file_path.lower().endswith(".scx"):
+        if file_path.lower().endswith((".scx", ".vcx")):
             return self._extract_scx_symbols(source, file_path)
         return self._extract_prg_symbols(source, file_path)
 
     def _extract_prg_symbols(self, source: bytes, file_path: str) -> list[dict]:
-        lines, line_map = _preprocess(source)
+        lines = _logical_lines(_decode_source(source))
         symbols: list[dict] = []
         state = _PrgSymbolState()
+        program_end = _program_end(lines)
+        if program_end:
+            stem = os.path.splitext(os.path.basename(file_path))[0]
+            symbols.append(self._make_prg_file_symbol(name=stem, line_end=program_end))
 
-        for idx, line in enumerate(lines):
-            orig = line_map.get(idx, idx + 1)
-            stripped = line.strip()
-            if not stripped:
-                continue
-            self._consume_prg_symbol_line(stripped, orig, state, symbols)
+        for line_num, line in enumerate(lines, 1):
+            if line:
+                self._consume_prg_symbol_line(line, line_num, state, symbols)
 
-        self._finish_prg_symbols(symbols, state, line_map, len(lines), file_path)
+        self._close_prg_func_at(symbols, state, len(lines))
+        self._close_prg_class_at(symbols, state, len(lines))
         return symbols
 
     def _consume_prg_symbol_line(
@@ -1113,7 +1337,6 @@ class FoxProExtractor(LanguageExtractor):
         state.current_class_base = m.group(2)
         state.current_class_start = line_no
         state.parser_state = "IN_CLASS"
-        state.has_top_level_routine = True
         return True
 
     def _handle_prg_routine(
@@ -1129,8 +1352,7 @@ class FoxProExtractor(LanguageExtractor):
         self._close_prg_func_at(symbols, state, line_no - 1)
         state.current_func = m.group(2)
         state.current_func_start = line_no
-        state.current_func_kind = m.group(1).upper()
-        state.has_top_level_routine = True
+        state.current_func_kind = _routine_keyword(m[1])
         if state.current_class:
             state.parser_state = "IN_METHOD"
         return True
@@ -1177,28 +1399,6 @@ class FoxProExtractor(LanguageExtractor):
             )
         )
         return True
-
-    def _finish_prg_symbols(
-        self,
-        symbols: list[dict],
-        state: _PrgSymbolState,
-        line_map: dict[int, int],
-        line_count: int,
-        file_path: str,
-    ) -> None:
-        last_line = line_map.get(line_count - 1, line_count)
-        if state.current_func:
-            self._close_prg_func_at(symbols, state, last_line)
-        if state.current_class and state.current_class_start is not None:
-            self._close_prg_class_at(symbols, state, last_line)
-        if not state.has_top_level_routine and line_count > 0:
-            stem = os.path.splitext(os.path.basename(file_path))[0]
-            symbols.append(
-                self._make_prg_file_symbol(
-                    name=stem,
-                    line_end=last_line,
-                )
-            )
 
     def _make_prg_routine_symbol(
         self,
@@ -1295,20 +1495,22 @@ class FoxProExtractor(LanguageExtractor):
         )
 
     def extract_references(self, tree, source: bytes, file_path: str) -> list[dict]:
-        if file_path.lower().endswith(".scx"):
+        if file_path.lower().endswith((".scx", ".vcx")):
             return self._extract_scx_references(source, file_path)
-        lines, line_map = _preprocess(source)
+        lines = _logical_lines(_decode_source(source))
         refs: list[dict] = []
         state = _PrgReferenceState()
+        if _program_end(lines):
+            state.current_func = os.path.splitext(os.path.basename(file_path))[0]
+        arrays: set[str] = set()
 
-        for idx, line in enumerate(lines):
-            orig = line_map.get(idx, idx + 1)
-            stripped = line.strip()
-            if not stripped:
+        for line_num, line in enumerate(lines, 1):
+            if not line:
                 continue
-            if self._consume_prg_reference_scope_line(stripped, orig, state, refs):
+            if self._consume_prg_reference_scope_line(line, line_num, state, refs):
+                arrays.clear()
                 continue
-            self._code_line_refs(stripped, orig, state.source_name, refs)
+            self._code_line_refs(line, line_num, state.source_name, refs, arrays)
 
         return refs
 
@@ -1322,6 +1524,7 @@ class FoxProExtractor(LanguageExtractor):
         m = _RE_CLASS.match(stripped)
         if m:
             state.current_class = m.group(1)
+            state.current_func = None
             base = m.group(2)
             if base.upper() not in _VFP_GENERIC_BASE_CLASSES:
                 refs.append(
@@ -1353,10 +1556,10 @@ class FoxProExtractor(LanguageExtractor):
     # -- SCX form support ----------------------------------------------
 
     def _extract_scx_symbols(self, source: bytes, file_path: str) -> list[dict]:
-        """Extract symbols from a packed .scx/.sct binary.
+        """Extract symbols from a packed .scx/.sct or .vcx/.vct binary.
 
         Creates:
-        - A form-level class symbol (name = filename stem)
+        - A form/library symbol (filename stem) and actual VCX class declarations
         - Method symbols for each PROCEDURE/FUNCTION in each control's Methods
         Qualified names: FormName.ControlName.MethodName
         Synthetic line numbers: record_num * 1000 + proc_idx (stable, ordered)
@@ -1368,18 +1571,43 @@ class FoxProExtractor(LanguageExtractor):
         form_name = os.path.splitext(os.path.basename(file_path))[0]
         symbols: list[dict] = []
 
-        # Form-level class symbol
-        symbols.append(
-            self._make_symbol(
-                name=form_name,
-                kind="class",
-                line_start=1,
-                line_end=max(len(records) * 1000, 1),
-                signature=f"FORM {form_name}",
-                visibility="public",
-                is_exported=True,
+        is_library = file_path.lower().endswith(".vcx")
+        classes = _vcx_declarations(records) if is_library else {}
+        if is_library and not classes:
+            # A missing memo cannot establish a class with the filename's spelling.
+            return []
+        end = max(len(records) * 1000, 1)
+        # A class with the library's own name must not compete with a second
+        # synthetic declaration during name resolution.
+        if form_name.casefold() not in classes:
+            symbols.append(
+                self._make_symbol(
+                    name=form_name,
+                    kind="class",
+                    line_start=1,
+                    line_end=end,
+                    signature=f"CLASSLIB {form_name}" if is_library else f"FORM {form_name}",
+                    visibility="public",
+                    is_exported=True,
+                )
             )
-        )
+        declarations = list(classes.values())
+        for i, record in enumerate(declarations):
+            name = record["objname"].strip()
+            base = record["class_name"].strip() or record["baseclass"].strip()
+            stop = declarations[i + 1]["record_num"] * 1000 - 1 if i + 1 < len(declarations) else end
+            symbols.append(
+                self._make_symbol(
+                    name=name,
+                    kind="class",
+                    qualified_name=f"{form_name}.{name}",
+                    line_start=max(1, record["record_num"] * 1000),
+                    line_end=stop,
+                    signature=f"DEFINE CLASS {name}" + (f" AS {base}" if base else ""),
+                    visibility="public",
+                    is_exported=True,
+                )
+            )
 
         for control_path, record_num, _classloc, procs in _iter_scx_controls(records):
             for proc_idx, proc in enumerate(procs):
@@ -1412,18 +1640,25 @@ class FoxProExtractor(LanguageExtractor):
         line_num: int,
         scope: str | None,
         refs: list[dict],
+        arrays: set[str],
     ) -> None:
         """Extract references from a single VFP code line."""
+        if _RE_ARRAY_DECLARATION.match(stripped):
+            arrays.update(name.casefold() for name in _RE_ARRAY_NAME.findall(stripped))
+
         # DO proc IN file
         m = _RE_DO_IN.match(stripped)
         if m:
+            path = _static_file(m[2])
+            if not path:
+                return
             refs.append(
                 self._make_reference(
                     target_name=m.group(1),
                     kind="call",
                     line=line_num,
                     source_name=scope,
-                    import_path=m.group(2).strip("'\""),
+                    import_path=path,
                 )
             )
             return
@@ -1431,7 +1666,9 @@ class FoxProExtractor(LanguageExtractor):
         # DO FORM formname
         m = _RE_DO_FORM.match(stripped)
         if m:
-            target = m.group(1).strip("'\"")
+            target = _static_file(m[1])
+            if not target:
+                return
             target = os.path.splitext(target)[0]
             refs.append(
                 self._make_reference(
@@ -1458,28 +1695,14 @@ class FoxProExtractor(LanguageExtractor):
                 )
                 return
 
-        # SET PROCEDURE TO
-        m = _RE_SET_PROC.match(stripped)
+        m = _RE_SET_LIBRARY.match(stripped)
         if m:
-            path = m.group(1).strip("'\"")
+            path = _static_file(m[1])
+            if not path:
+                return
             refs.append(
                 self._make_reference(
-                    target_name=os.path.splitext(os.path.basename(path))[0],
-                    kind="import",
-                    line=line_num,
-                    source_name=scope,
-                    import_path=path,
-                )
-            )
-            return
-
-        # SET CLASSLIB TO
-        m = _RE_SET_CLASSLIB.match(stripped)
-        if m:
-            path = m.group(1).strip("'\"")
-            refs.append(
-                self._make_reference(
-                    target_name=os.path.splitext(os.path.basename(path))[0],
+                    target_name=os.path.splitext(os.path.basename(path.replace("\\", "/")))[0],
                     kind="import",
                     line=line_num,
                     source_name=scope,
@@ -1503,8 +1726,12 @@ class FoxProExtractor(LanguageExtractor):
             )
             return
 
-        # CREATEOBJECT("class")
+        # Preserve offsets for constructors whose arguments are literals, but
+        # never treat code snippets inside those literals as executable calls.
+        code = _RE_LITERAL.sub(lambda m: " " * len(m[0]), stripped)
         for cm in _RE_CREATEOBJ.finditer(stripped):
+            if code[cm.start()] == " ":
+                continue
             refs.append(
                 self._make_reference(
                     target_name=cm.group(1),
@@ -1516,6 +1743,8 @@ class FoxProExtractor(LanguageExtractor):
 
         # NEWOBJECT("class", "lib")
         for nm in _RE_NEWOBJ.finditer(stripped):
+            if code[nm.start()] == " ":
+                continue
             refs.append(
                 self._make_reference(
                     target_name=nm.group(1),
@@ -1540,11 +1769,11 @@ class FoxProExtractor(LanguageExtractor):
             )
             return
 
-        # =funcname(args)
-        m = _RE_EXPR_CALL.match(stripped)
-        if m:
-            fname = m.group(1)
-            if fname.upper() not in _VFP_BUILTINS:
+        # Compact .AND.Check() and .NOT.Check() must not also match as
+        # calls on objects named AND or NOT.
+        code = _RE_DOTTED_LOGICAL.sub(r" \1 ", code)
+        for fname in _function_calls(code):
+            if fname.upper() not in _VFP_BUILTINS and fname.casefold() not in arrays:
                 refs.append(
                     self._make_reference(
                         target_name=fname,
@@ -1555,8 +1784,11 @@ class FoxProExtractor(LanguageExtractor):
                 )
 
         # obj.method(args)
-        for mc in _RE_METHOD_CALL.finditer(stripped):
+        for mc in _RE_METHOD_CALL.finditer(code):
             method_name = mc.group(2)
+            # VFP's m. prefix can identify a memory variable, including arrays.
+            if mc[1].casefold() == "m" and method_name.casefold() in arrays:
+                continue
             if method_name.upper() not in _VFP_BUILTINS:
                 refs.append(
                     self._make_reference(
@@ -1597,10 +1829,11 @@ class FoxProExtractor(LanguageExtractor):
                 scope = f"{form_name}.{control_path}.{proc_name}" if control_path else f"{form_name}.{proc_name}"
                 syn_line = record_num * 1000 + proc_idx
 
+                arrays: set[str] = set()
                 for line_offset, code_line in enumerate(proc["code"].split("\n")):
                     stripped = code_line.strip()
                     if not stripped:
                         continue
-                    self._code_line_refs(stripped, syn_line + line_offset, scope, refs)
+                    self._code_line_refs(stripped, syn_line + line_offset, scope, refs, arrays)
 
         return refs

@@ -345,6 +345,141 @@ def test_immediately_invoked_factory_preserves_both_argument_lists(language):
     assert [ref["target_name"] for ref in refs if ref["kind"] == "call"] == ["build", "load", "save"]
 
 
+@pytest.mark.parametrize("language", ["javascript", "typescript"])
+def test_wrapped_callees_keep_real_calls_and_skip_dynamic_targets(language):
+    from tree_sitter_language_pack import get_parser
+
+    from roam.languages.registry import get_extractor
+
+    source = b"""import { execute as run } from './runner'
+async function task() {
+  (/* explicit */ (run))(load());
+  (factory(read()))(save());
+  (await resolve())(send());
+  handlers[select()](finish());
+  (choose() ? left : right)(next());
+}
+function shadow(run) { (run)(check()) }
+"""
+    tree = get_parser(language).parse(source)
+    assert not tree.root_node.has_error
+    refs = get_extractor(language).extract_references(tree, source, "app.js")
+    calls = [r for r in refs if r["kind"] == "call"]
+    assert [(r["source_name"], r["target_name"]) for r in calls] == [
+        ("task", name)
+        for name in ("run", "load", "factory", "read", "save", "resolve", "send", "select", "finish", "choose", "next")
+    ] + [("shadow", "check")]
+    assert (calls[0]["binding_import_path"], calls[0]["binding_export"]) == ("./runner", "execute")
+
+
+def test_nested_type_members_retain_imports_without_binding_labels_or_generics():
+    from tree_sitter_language_pack import get_parser
+
+    from roam.languages.typescript_lang import TypeScriptExtractor
+
+    source = b"""import type { Item as Row } from './models'
+export type Payload = {
+  item: { rows: ReadonlyArray<Row> }
+  complete: (result: Row) => Row
+  receive(value: Row): Row;
+  <T>(value: T): Row
+  masked<Row>(value: Row): Row
+  Row: [Row: string]
+  event: [value: Row, extra?: Row[]]
+}
+function handle(input: { row: Row | null }): { get: () => Row } { throw Error() }
+function ignore<Row>(input: { row: Row }) {}
+"""
+    tree = get_parser("typescript").parse(source)
+    assert not tree.root_node.has_error
+    refs = TypeScriptExtractor().extract_references(tree, source, "app.ts")
+    typed = [r for r in refs if r["kind"] == "type_ref" and r["target_name"] == "Row"]
+    assert [r["line"] for r in typed] == [3, 4, 4, 5, 5, 6, 9, 9, 11, 11]
+    assert all(r["binding_import_path"] == "./models" and r["binding_export"] == "Item" for r in typed)
+    assert all(r["source_name"] == "Payload" for r in typed[:8])
+
+
+def test_awaited_generic_callees_keep_bindings_and_distinguish_awaited_results():
+    from tree_sitter_language_pack import get_parser
+
+    from roam.languages.typescript_lang import TypeScriptExtractor
+
+    source = b"""import { fetchOne as load, type Item as Row } from './models'
+import * as api from './client'
+async function open<T = Row>() {
+  await load<Row>(parse());
+  await api.read<Row>();
+  (await promised)<Row>();
+  (async () => { await load<Row>() })()
+}
+async function masked(load: unknown) { await load<Row>() }
+"""
+    tree = get_parser("typescript").parse(source)
+    assert not tree.root_node.has_error
+    refs = TypeScriptExtractor().extract_references(tree, source, "app.ts")
+    calls = [r for r in refs if r["kind"] == "call"]
+    assert [(r["line"], r["target_name"]) for r in calls] == [
+        (4, "load"),
+        (4, "parse"),
+        (5, "read"),
+        (7, "load"),
+    ]
+    assert all(calls[i]["binding_export"] == "fetchOne" for i in (0, 3))
+    assert [r["line"] for r in refs if r["kind"] == "type_ref"] == [3, 4, 5, 6, 7, 9]
+
+
+def test_nested_type_members_do_not_leak_unbound_names_into_other_modules():
+    from tree_sitter_language_pack import get_parser
+
+    from roam.languages.typescript_lang import TypeScriptExtractor
+
+    source = b"""interface Local { key: string }
+type Envelope = { main: Local, extra: Missing, values: [item: Other] }
+function sample<T = AlsoMissing>(input: { current: Local }) {}
+"""
+    tree = get_parser("typescript").parse(source)
+    assert not tree.root_node.has_error
+    refs = TypeScriptExtractor().extract_references(tree, source, "app.ts")
+    assert [(r["line"], r["target_name"]) for r in refs if r["kind"] == "type_ref"] == [(2, "Local"), (3, "Local")]
+
+
+def test_vue_nested_types_and_ts_wrapped_calls_reach_uses(project_factory, monkeypatch):
+    import json
+
+    from click.testing import CliRunner
+
+    from roam.cli import cli
+
+    project = project_factory(
+        {
+            "models.ts": "export interface Item { code: string }\nexport function execute() {}\n",
+            "other.ts": "export interface Row { title: string }\nexport function run() {}\n",
+            "App.vue": (
+                '<template><div /></template>\n<script setup lang="ts">\n'
+                "import type { Item as Row } from './models'\n"
+                "function open(input: { rows: Row[] }) {}\n"
+                "function masked<Row>(input: { row: Row }) {}\n"
+                "</script>\n"
+            ),
+            "api.ts": (
+                "import { type Item as Row, execute as run } from './models'\n"
+                "export type Form = { current: Row | null }\n"
+                "export function submit() { (run!)() }\n"
+            ),
+        }
+    )
+    observed = [e for e in edges(project) if e[3] in {"type_ref", "call"}]
+    assert observed == [
+        ("App.vue", "open", 4, "type_ref", "Item", "models.ts"),
+        ("api.ts", "Form", 2, "type_ref", "Item", "models.ts"),
+        ("api.ts", "submit", 3, "call", "execute", "models.ts"),
+    ]
+    monkeypatch.chdir(project)
+    result = CliRunner().invoke(cli, ["--json", "uses", "models.ts:Item"])
+    assert result.exit_code == 0, result.output
+    assert {row["name"] for row in json.loads(result.stdout)["consumers"]["type_ref"]} == {"Form", "open"}
+
+
 def test_generic_invocations_link_vue_and_ts_consumers(project_factory, monkeypatch):
     import json
 

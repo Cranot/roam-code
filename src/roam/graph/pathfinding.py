@@ -25,11 +25,13 @@ def _ensure_weights(G: nx.DiGraph) -> None:
             data["weight"] = _EDGE_WEIGHTS.get(data.get("kind", ""), 2)
 
 
-def find_k_paths(G: nx.DiGraph, source_id: int, target_id: int, k: int = 3) -> list[list[int]]:
+def find_k_paths(
+    G: nx.DiGraph, source_id: int, target_id: int, k: int = 3, *, directed_only: bool = False
+) -> list[list[int]]:
     """Find up to *k* shortest simple paths from *source_id* to *target_id*.
 
     Uses Yen's algorithm via ``nx.shortest_simple_paths``.  Falls back to an
-    undirected single-path search when no directed path exists.  Returns an
+    undirected single-path search unless directed_only is set. Returns an
     empty list when the nodes are completely disconnected.
     """
     if source_id not in G or target_id not in G:
@@ -51,6 +53,8 @@ def find_k_paths(G: nx.DiGraph, source_id: int, target_id: int, k: int = 3) -> l
         pass
 
     # Undirected fallback (single path only)
+    if directed_only:
+        return []
     try:
         undirected = G.to_undirected()
         return [list(nx.shortest_path(undirected, source_id, target_id, weight="weight"))]

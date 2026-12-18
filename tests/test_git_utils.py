@@ -125,6 +125,10 @@ class TestWorktree:
             capture_output=True,
         )
 
+        # Inspect a private mapping. On Windows, restoring an inherited
+        # empty Git config value with putenv can remove it for later children
+        # while GIT_CONFIG_COUNT still requires it. This test only reads the map.
+        monkeypatch.setattr(os, "environ", os.environ.copy())
         monkeypatch.setenv("GIT_DIR", "/tmp/attacker-git-dir")
         monkeypatch.setenv("GIT_WORK_TREE", "/tmp/attacker-work-tree")
         monkeypatch.setenv("GIT_CONFIG_COUNT", "1")

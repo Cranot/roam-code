@@ -21,9 +21,8 @@ import click
 from roam.capability import roam_capability
 from roam.commands.cmd_guard import _layer_analysis, _risk_score, _trim_signature
 from roam.commands.context_helpers import (
+    CallerReach,
     gather_symbol_context,
-    get_affected_tests_bfs,
-    get_blast_radius,
     get_graph_metrics,
     get_symbol_metrics,
 )
@@ -395,10 +394,11 @@ def plan_refactor(ctx, symbol, operation, target_file, max_steps):
         resolution_block = resolution_disclosure(resolution_tier, target=sym["qualified_name"] or sym["name"])
 
         context = gather_symbol_context(conn, sym, task="refactor", use_propagation=False)
-        test_hits = get_affected_tests_bfs(conn, sym["id"], max_hops=8)
+        reach = CallerReach(conn, sym["id"])
+        test_hits = reach.affected_tests(max_hops=8)
         tests, direct_test_files, total_test_files = _summarize_tests(test_hits, cap=test_cap)
 
-        blast = get_blast_radius(conn, sym["id"])
+        blast = reach.blast_radius()
         symbol_metrics = get_symbol_metrics(conn, sym["id"])
         graph_metrics = get_graph_metrics(conn, sym["id"])
         layers = _layer_analysis(conn, sym["id"], cap=layer_cap)

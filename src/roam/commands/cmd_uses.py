@@ -35,6 +35,7 @@ from roam.capability import roam_capability
 from roam.commands.changed_files import is_test_file
 from roam.commands.resolve import _parse_file_hint, ensure_index, symbol_not_found_hint
 from roam.db.connection import batched_in, find_project_root, open_db
+from roam.db.edge_kinds import CALL_OR_REF_KINDS, INHERITANCE_EDGE_KINDS
 from roam.languages import JS_FAMILY_LANGUAGES
 from roam.languages.registry import get_language_for_file
 from roam.observability import log_swallowed
@@ -52,7 +53,8 @@ from roam.output.metric_definitions import CALLER_METRIC_RAW
 # Loop5 (2026-06-02): call-line reader. Canonical implementation now lives in
 # roam.output.source_context (shared with `roam search`'s body-preview
 # reader); thin re-export keeps call sites + tests unchanged.
-from roam.output.source_context import read_source_line as _read_call_line
+from roam.output.source_context import read_source_line as _read_call_line  # noqa: F401 - compatibility alias
+from roam.output.source_context import read_source_lines
 
 
 def _test_text_consumers(conn, name: str, existing_files: set[str], target_ids: list[int]) -> list[dict]:
@@ -107,17 +109,34 @@ _TYPE_EDGE_LIMIT = 2000
 _TYPE_DEPTH = 3
 
 
-def _type_paths(conn, target, *, full):
-    """Follow reverse type_ref edges, keeping one shortest witness per consumer.
+_CONSUMER_KINDS = ("type_ref", *CALL_OR_REF_KINDS, *INHERITANCE_EDGE_KINDS)
 
-    A field can expose the referenced type through its containing interface.
-    The containment step is explicit and costs no additional type edge.
-    Calls, imports and arbitrary properties of executable classes stop here.
+
+def _type_paths(conn, target, *, full):
+    return _indexed_paths(conn, target, full=full, types_only=True)
+
+
+def _consumer_paths(conn, target, *, full):
+    return _indexed_paths(conn, target, full=full, types_only=False)
+
+
+def _indexed_paths(conn, target, *, full, types_only):
+    """Follow reverse edges breadth first, once per reached symbol.
+
+    A field can expose its type through the containing interface or struct.
+    Only type references admit that zero-cost step. Imports, test mentions
+    and arbitrary containment never extend a path.
     """
+    kinds = ("type_ref",) if types_only else _CONSUMER_KINDS
+    placeholders = ",".join("?" for _ in kinds)
     frontier = {target["id"]: []}
+    sql_files = {target["id"]: target["path"]} if not types_only and target["path"].lower().endswith(".sql") else {}
+    cross_file_sql_steps = 0
     expanded = set()
     seen = {target["id"]}
-    paths = []
+    direct = []
+    indirect = []
+    by_depth = {}
     remaining = _TYPE_EDGE_LIMIT
     truncated = False
     for depth in range(1, _TYPE_DEPTH + 1):
@@ -126,83 +145,132 @@ def _type_paths(conn, target, *, full):
         expanded.update(frontier)
         rows = batched_in(
             conn,
-            """SELECT e.target_id, e.line, s.id, s.qualified_name, s.name, s.kind, s.line_start, f.path,
+            f"""SELECT e.target_id, e.kind AS relation, e.line, s.id, s.qualified_name, s.name, s.kind, s.line_start, f.path,
                       p.id AS owner_id, p.qualified_name AS owner_name, p.line_start AS owner_line
                FROM edges e JOIN symbols s ON s.id=e.source_id JOIN files f ON f.id=s.file_id
                LEFT JOIN symbols p ON p.id=s.parent_id AND p.file_id=s.file_id
-                    AND s.kind IN ('field', 'property') AND p.kind IN ('interface', 'struct')
-               WHERE e.kind='type_ref' AND e.target_id IN ({ph})
-               ORDER BY f.path, e.line, s.id, e.target_id LIMIT ?""",
+                    AND e.kind='type_ref' AND s.kind IN ('field', 'property') AND p.kind IN ('interface', 'struct')
+               WHERE e.kind IN ({placeholders}) AND e.target_id IN ({{ph}})
+               ORDER BY f.path, e.line, s.id, e.target_id, e.kind LIMIT ?""",
             sorted(frontier),
+            pre=kinds,
             post=[remaining + 1],
         )
-        rows.sort(key=lambda r: (r["path"], r["line"] or 0, r["id"], r["target_id"]))
+        rows.sort(key=lambda r: (r["path"], r["line"] or 0, r["id"], r["target_id"], r["relation"]))
         truncated = len(rows) > remaining
         following = {}
         for row in rows[:remaining]:
             if row["id"] in seen:
                 continue
             seen.add(row["id"])
+            scope = "test" if is_test_file(row["path"]) else "production"
+            by_depth.setdefault(str(depth), {"test": 0, "production": 0})[scope] += 1
+            # Count selected SQL transitions once, even if a path is hidden
+            # or several longer paths reuse the same step.
+            cross_file_sql = False
+            if sql_files and row["path"].lower().endswith(".sql"):
+                sql_files[row["id"]] = row["path"]
+                previous = sql_files.get(row["target_id"])
+                cross_file_sql = previous is not None and previous != row["path"]
+                cross_file_sql_steps += int(cross_file_sql)
+            bucket = direct if depth == 1 else indirect
+            # Keep only paths needed for expansion or the displayed prefix.
+            show = full or len(bucket) < 20
+            if not show and depth == _TYPE_DEPTH:
+                continue
             step = {
-                "via": "type_ref",
+                "via": row["relation"],
                 "symbol": row["qualified_name"] or row["name"],
                 "kind": row["kind"],
-                "location": loc(row["path"], row["line"]) if row["line"] else None,
+                "location": loc(row["path"], row["line"]) if row["line"] is not None else None,
                 "definition": loc(row["path"], row["line_start"]),
             }
+            if not types_only:
+                step["selector"] = f"{row['path']}:{step['symbol']}"
+            if cross_file_sql:
+                step["cross_file_sql"] = True
+            if row["path"].lower().endswith((".scx", ".vcx")):
+                step["position_kind"] = "synthetic_record"
             steps = [*frontier[row["target_id"]], step]
-            paths.append(
-                {"depth": depth, "scope": "test" if is_test_file(row["path"]) else "production", "steps": steps}
-            )
-            if row["kind"] in {"interface", "type_alias", "struct", "type", "enum"} and row["id"] not in expanded:
+            if show:
+                bucket.append({"depth": depth, "scope": scope, "steps": steps})
+            if depth == _TYPE_DEPTH:
+                continue
+            if (not types_only or row["kind"] in {"interface", "type_alias", "struct", "type", "enum"}) and row[
+                "id"
+            ] not in expanded:
                 following[row["id"]] = steps
             owner = row["owner_id"]
             if owner is not None and owner not in expanded and owner not in following:
-                following[owner] = [
-                    *steps,
-                    {"via": "member_of", "symbol": row["owner_name"], "location": loc(row["path"], row["owner_line"])},
-                ]
+                member = {
+                    "via": "member_of",
+                    "symbol": row["owner_name"],
+                    "location": loc(row["path"], row["owner_line"]),
+                }
+                if not types_only:
+                    member["selector"] = f"{row['path']}:{row['owner_name']}"
+                following[owner] = [*steps, member]
         if truncated:
             break
         remaining -= len(rows)
         frontier = following
 
     # Direct consumers are already in the normal report. Show new paths first.
-    paths.sort(key=lambda item: item["depth"] == 1)
-    shown = paths if full else paths[:20]
+    shown = indirect + direct if full else (indirect + direct)[:20]
+    total = len(seen) - 1
+    seed = {
+        "symbol": target["qualified_name"] or target["name"],
+        "location": loc(target["path"], target["line_start"]),
+    }
+    if not types_only:
+        seed["selector"] = f"{target['path']}:{seed['symbol']}"
+    if target["path"].lower().endswith((".scx", ".vcx")):
+        seed["position_kind"] = "synthetic_record"
     return {
         "state": "truncated" if truncated else "complete",
-        "target": {
-            "symbol": target["qualified_name"] or target["name"],
-            "location": loc(target["path"], target["line_start"]),
-        },
+        "target": seed,
         "depth_limit": _TYPE_DEPTH,
         "edge_limit": _TYPE_EDGE_LIMIT,
         "edges_examined": _TYPE_EDGE_LIMIT if truncated else _TYPE_EDGE_LIMIT - remaining,
-        "path_count": len(paths),
-        "indirect_count": sum(item["depth"] > 1 for item in paths),
-        "omitted": len(paths) - len(shown),
+        "path_count": total,
+        "indirect_count": total - sum(by_depth.get("1", {}).values()),
+        **({"cross_file_sql_steps": cross_file_sql_steps} if sql_files else {}),
+        "omitted": total - len(shown),
         "paths": shown,
-        "definition": "One shortest indexed type path per consumer symbol. A member_of step records containment. Runtime behavior is unknown.",
+        **({} if types_only else {"edge_kinds": list(kinds), "by_depth": by_depth}),
+        "definition": (
+            "One shortest indexed type path per consumer symbol. A member_of step records containment. Runtime behavior is unknown."
+            if types_only
+            else "One shortest reverse dependency path per consumer symbol, measured in indexed edges. "
+            "A member_of step records containment. A reference does not establish execution."
+        ),
     }
 
 
-def _type_path_summary(report):
+def _path_summary(report, label):
     if report["state"] == "unavailable":
-        return "type paths unavailable"
+        return f"{label} paths unavailable"
     suffix = " (edge limit reached)" if report["state"] == "truncated" else ""
+    if report.get("cross_file_sql_steps"):
+        suffix += ". Check whether the SQL files load together"
     noun = "path" if report["path_count"] == 1 else "paths"
-    return f"{report['path_count']} indexed type {noun}, {report['indirect_count']} indirect{suffix}"
+    return f"{report['path_count']} indexed {label} {noun}, {report['indirect_count']} indirect{suffix}"
 
 
-def _show_type_paths(report):
-    click.echo(f"-- {_type_path_summary(report)} --")
+def _show_paths(report, label):
+    click.echo(f"-- {_path_summary(report, label)} --")
     if report["state"] == "unavailable":
         return
-    click.echo(f"From {report['target']['location']} through at most {report['depth_limit']} type references")
+    unit = "type references" if label == "type" else "indexed dependencies"
+    origin = report["target"]
+    marker = " (synthetic record)" if origin.get("position_kind") else ""
+    click.echo(f"From {origin['location']}{marker} through at most {report['depth_limit']} {unit}")
     for item in report["paths"]:
         chain = " -> ".join(
-            f"{step['via']} {step['symbol']} ({step['location'] or 'line unknown'})" for step in item["steps"]
+            f"{step['via']} {step['symbol']} ({step['location'] or 'line unknown'}"
+            f"{', synthetic record' if step.get('position_kind') else ''}"
+            f"{', cross-file SQL' if step.get('cross_file_sql') else ''})"
+            for step in item["steps"]
         )
         click.echo(f"  {item['scope']}  {chain}")
     if report["omitted"]:
@@ -214,10 +282,11 @@ def _show_type_paths(report):
     category="exploration",
     summary="Show all consumers of a symbol: callers, importers, inheritors.",
     inputs=["name"],
-    outputs=["consumers"],
+    outputs=["consumers", "type_paths", "consumer_paths"],
     examples=[
         "roam uses handleSave",
         "roam uses AuthService --full",
+        "roam uses core.py:rate --consumer-paths",
     ],
     tags=["exploration", "consumers"],
     ai_safe=True,
@@ -236,8 +305,11 @@ def _show_type_paths(report):
 @click.option(
     "--type-paths", is_flag=True, help="Follow up to three indexed type references from one exact definition."
 )
+@click.option(
+    "--consumer-paths", is_flag=True, help="Trace up to three indexed calls, references, type or inheritance links."
+)
 @click.pass_context
-def uses(ctx, name, full, type_paths=False):
+def uses(ctx, name, full, type_paths=False, consumer_paths=False):
     """Show all consumers of SYMBOL: callers, importers, inheritors.
 
     SYMBOL is a symbol identifier (bare name or qualified name). Unlike
@@ -246,8 +318,9 @@ def uses(ctx, name, full, type_paths=False):
     relationship type.
 
     A bare name covers all matching definitions. Use Class.method for
-    Python or the indexed name 'App\\Invoice\\amount' for PHP. Select a
-    duplicate definition by its exact repository path, as in
+    Python, schema.table or schema.table.column for SQL, or the indexed
+    name 'App\\Invoice\\amount' for PHP. Select a duplicate definition by
+    its exact repository path, as in
     app.py:Class.method or 'src/Invoice.php:App\\Invoice\\amount'.
     Static edges may miss dynamic dispatch.
 
@@ -255,6 +328,9 @@ def uses(ctx, name, full, type_paths=False):
     struct fields. Use an exact name or repository path such as models.ts:Row.
     Each path shows one static dependency chain. Inspect before inferring
     a change in behavior. Direct consumer totals remain separate.
+
+    Add --consumer-paths for mixed dependencies from one exact definition.
+    Follow the labels to distinguish a call from an indexed reference.
 
     Also available as ``roam refs <SYMBOL>`` — the grep-familiar alias.
 
@@ -265,6 +341,7 @@ def uses(ctx, name, full, type_paths=False):
       roam uses UserService.create --full
       roam --json uses authenticate
       roam --json uses models.ts:Row --type-paths
+      roam --json uses core.py:rate --consumer-paths
 
     See also ``impact`` (transitive blast radius), ``deps`` (file-level
     imports), and ``refs-text`` (string-literal audit with verdicts).
@@ -365,23 +442,22 @@ def uses(ctx, name, full, type_paths=False):
     with open_db(readonly=True) as conn:
         # A file-qualified request must never silently widen to another file.
         file_hint, lookup = _parse_file_hint(name)
-        if file_hint and (
-            type_paths
-            or get_language_for_file(file_hint) in JS_FAMILY_LANGUAGES
-            or file_hint.endswith(".php")
-            or file_hint.endswith((".py", ".pyi"))
-        ):
+        # Use the same extension map as indexing, including menu/form files
+        # and plugin languages. Keep special declaration rules for Python/PHP.
+        exact_paths = type_paths or consumer_paths
+        hint_language = get_language_for_file(file_hint) if file_hint else None
+        if file_hint and (exact_paths or hint_language is not None):
             file_hint = file_hint.replace("\\", "/")
         else:
             file_hint, lookup = None, name
-        php_qualified = "\\" in lookup or bool(file_hint and file_hint.endswith(".php"))
+        php_qualified = "\\" in lookup or hint_language == "php"
         if php_qualified:
             lookup = lookup.removeprefix("\\")
-        qualified = php_qualified or "." in lookup or bool(file_hint) or type_paths
+        qualified = php_qualified or "." in lookup or bool(file_hint) or exact_paths
 
         def _resolve_exact():
-            """Keep exact PHP and Python definitions separate from short-name searches."""
-            if file_hint and file_hint.endswith((".py", ".pyi")) and "." not in lookup and not type_paths:
+            """Keep exact qualified definitions separate from short-name searches."""
+            if hint_language == "python" and "." not in lookup and not exact_paths:
                 # Exclude methods and nested functions sharing this short name.
                 matches = conn.execute(
                     "SELECT s.id, s.name, s.kind, s.qualified_name, f.path, s.line_start FROM symbols s "
@@ -391,7 +467,7 @@ def uses(ctx, name, full, type_paths=False):
                     (lookup, file_hint),
                 ).fetchall()
                 return matches, True
-            if type_paths or (file_hint and not php_qualified and not file_hint.endswith((".py", ".pyi"))):
+            if exact_paths or (file_hint and not php_qualified and hint_language != "python"):
                 matches = conn.execute(
                     "SELECT s.id, s.name, s.kind, s.qualified_name, f.path, s.line_start FROM symbols s "
                     "JOIN files f ON f.id = s.file_id "
@@ -401,13 +477,17 @@ def uses(ctx, name, full, type_paths=False):
                 ).fetchall()
                 return matches, True
             if qualified:
+                # Dotted names can denote both a Python method and an SQL
+                # object. Return both candidates on a collision so a file
+                # selector can distinguish them without merging consumers.
+                allow_sql = not php_qualified and not file_hint
                 matches = conn.execute(
                     "SELECT s.id, s.name, s.kind, s.qualified_name, f.path, s.line_start FROM symbols s "
                     "JOIN files f ON f.id = s.file_id "
-                    "WHERE s.qualified_name = ? AND f.language = ? "
-                    "AND (f.language = 'php' OR (s.kind IN ('function', 'method') AND s.parent_id IS NOT NULL)) "
+                    "WHERE s.qualified_name = ? AND (f.language = ? OR (f.language = 'sql' AND ?)) "
+                    "AND (f.language != 'python' OR (s.kind IN ('function', 'method') AND s.parent_id IS NOT NULL)) "
                     "AND (? IS NULL OR f.path = ?) ORDER BY f.path, s.line_start, s.id",
-                    (lookup, "php" if php_qualified else "python", file_hint, file_hint),
+                    (lookup, "php" if php_qualified else "python", allow_sql, file_hint, file_hint),
                 ).fetchall()
                 if matches or file_hint or php_qualified:
                     return matches, True
@@ -476,10 +556,12 @@ def uses(ctx, name, full, type_paths=False):
             missing_hint = symbol_not_found_hint(name)
             if php_qualified:
                 missing_hint += "\n  For PHP, use the indexed name including its namespace and declaring class."
-            elif type_paths or (file_hint and not file_hint.endswith((".py", ".pyi"))):
+            elif exact_paths or (file_hint and hint_language != "python"):
                 missing_hint += "\n  Use the indexed name and exact repository path, for example models.ts:Row."
             elif qualified:
                 missing_hint += "\n  For Python methods, check base classes for an inherited definition."
+                if not file_hint:
+                    missing_hint += "\n  For SQL, use the indexed spelling, for example schema.sql:app.orders.id."
             if json_mode:
                 # A2 (Pattern-2): emit the canonical closed-enum resolution
                 # disclosure so a consumer branching on `resolution` sees an
@@ -538,18 +620,20 @@ def uses(ctx, name, full, type_paths=False):
             raise SystemExit(1)
 
         target_ids = [t["id"] for t in targets]
-        report = None
-        if type_paths:
-            report = _run_check(
-                "type_paths", _type_paths, conn, targets[0], full=full, default={"state": "unavailable"}
-            )
+        reports = {}
+        for enabled, label, query in ((type_paths, "type", _type_paths), (consumer_paths, "consumer", _consumer_paths)):
+            if not enabled:
+                continue
+            key = f"{label}_paths"
+            report = _run_check(key, query, conn, targets[0], full=full, default={"state": "unavailable"})
             if report["state"] == "truncated":
-                _w607u_warnings_out.append("uses_type_paths_edge_limit_reached")
+                _w607u_warnings_out.append(f"uses_{key}_edge_limit_reached")
+            reports[label] = report
 
         def _add_paths(payload):
-            if report is not None:
-                payload["type_paths"] = report
-                payload["summary"]["verdict"] += f". {_type_path_summary(report)}"
+            for label, report in reports.items():
+                payload[f"{label}_paths"] = report
+                payload["summary"]["verdict"] += f". {_path_summary(report, label)}"
 
         # Find ALL edges pointing TO these targets. Batched to stay under
         # SQLITE_MAX_VARIABLE_NUMBER (default 999) — a very common bare name can
@@ -693,8 +777,9 @@ def uses(ctx, name, full, type_paths=False):
             else:
                 click.echo(f"VERDICT: no consumers of '{name}' found.\n")
                 click.echo(f"No consumers of '{name}' found.")
-            if not json_mode and report is not None:
-                _show_type_paths(report)
+            if not json_mode:
+                for label, report in reports.items():
+                    _show_paths(report, label)
             return
 
         # Group by edge kind
@@ -733,35 +818,41 @@ def uses(ctx, name, full, type_paths=False):
 
         if json_mode:
             json_groups = {}
+            previews = {}
             for kind, items in by_kind.items():
-                deduped = _dedupe(items)
                 group_entries = []
-                for _i, r in enumerate(deduped):
+                for i, r in enumerate(_dedupe(items)):
                     entry = {
                         "name": r["name"],
                         "kind": r["kind"],
                         "location": loc(r["path"], r["line_start"]),
                         "scope": _scope(r),
                     }
-                    # Loop5 (2026-06-02): embed the actual call-site line so
-                    # the agent doesn't re-grep the symbol (76% of roam_uses
-                    # fallbacks). Cap to the first 20 consumers per group to
-                    # bound IO; the agent can roam-uses again for more.
-                    if _i < 20:
-                        edge_line = r["edge_line"] if "edge_line" in r.keys() else None
-                        written_name = (
-                            r["target_name"]
-                            if "target_qualified_name" in r.keys() and lookup == r["target_qualified_name"]
-                            else lookup
-                            if file_hint
-                            else name
-                        )
-                        call_line = _read_call_line(r["path"], edge_line, written_name)
-                        if call_line:
-                            entry["call_line"] = call_line
-                            entry["call_location"] = loc(r["path"], edge_line)
+                    if r["qualified_name"] and r["qualified_name"] != r["name"]:
+                        entry["qualified_name"] = r["qualified_name"]
                     group_entries.append(entry)
+                    # Forms and class libraries have synthetic positions in
+                    # decoded records. Never display raw table bytes as code.
+                    if r["path"].lower().endswith((".scx", ".vcx")):
+                        entry["position_kind"] = "synthetic_record"
+                        continue
+                    if i >= 20 or not r["edge_line"]:
+                        continue
+                    written_name = (
+                        r["target_name"]
+                        if "target_qualified_name" in r.keys() and lookup == r["target_qualified_name"]
+                        else lookup
+                        if file_hint
+                        else name
+                    )
+                    previews.setdefault(r["path"], []).append(((r["edge_line"], written_name), entry))
                 json_groups[kind] = group_entries
+            for path, requests in previews.items():
+                lines = read_source_lines(path, (key for key, entry in requests))
+                for key, entry in requests:
+                    if line := lines.get(key):
+                        entry["call_line"] = line
+                        entry["call_location"] = loc(path, key[0])
             files = set(r["path"] for r in rows)
 
             # W607-DE -- compute_verdict boundary. Wraps the verdict-string
@@ -936,13 +1027,13 @@ def uses(ctx, name, full, type_paths=False):
         total = 0
         # Compute totals for verdict
         _files_set = set(r["path"] for r in rows)
-        suffix = f". {_type_path_summary(report)}" if report is not None else ""
+        suffix = "".join(f". {_path_summary(report, label)}" for label, report in reports.items())
         click.echo(
             f"VERDICT: '{name}': {len(production_rows)} production consumers, "
             f"{len(test_rows)} test consumers in {len(_files_set)} files{suffix}\n"
         )
-        if report is not None:
-            _show_type_paths(report)
+        for label, report in reports.items():
+            _show_paths(report, label)
         click.echo(f"=== Consumers of '{name}' ===\n")
 
         # Show in a consistent order, then any remaining kinds

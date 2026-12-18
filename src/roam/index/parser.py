@@ -7,6 +7,7 @@ import os
 import re
 import struct
 from collections.abc import Mapping
+from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
 
@@ -100,7 +101,9 @@ EXTENSION_MAP = {
     ".design": "aura",
     # Visual FoxPro
     ".prg": "foxpro",
+    ".mpr": "foxpro",
     ".scx": "foxpro",
+    ".vcx": "foxpro",
 }
 
 # Grammar aliasing: languages that reuse existing tree-sitter grammars.
@@ -203,50 +206,57 @@ def _plugin_grammar_aliases() -> dict[str, str]:
         return {}
 
 
-def _find_sct_path(scx_path: Path) -> Path | None:
-    """Find the companion .sct memo file for an .scx form file (case-insensitive)."""
-    base = scx_path.with_suffix("")
-    # Try common case variations first
-    for ext in (".sct", ".SCT", ".Sct"):
-        candidate = base.with_suffix(ext)
-        if candidate.exists():
-            return candidate
-    # Case-insensitive directory scan as fallback
-    parent = scx_path.parent
-    stem_lower = base.name.lower()
+FOXPRO_MEMO_SUFFIXES = {".scx": ".sct", ".vcx": ".vct"}
+
+
+# Cache directory names only for one index or freshness pass. A process-wide
+# cache would miss memo replacements in long-running clients.
+_memo_names: ContextVar[dict[str, dict[str, Path | None]] | None] = ContextVar("memo_names", default=None)
+
+
+@contextmanager
+def memo_lookup_scope():
+    token = _memo_names.set({})
     try:
-        for f in parent.iterdir():
-            if f.stem.lower() == stem_lower and f.suffix.lower() == ".sct":
-                return f
+        yield
+    finally:
+        _memo_names.reset(token)
+
+
+def _find_sct_path(scx_path: Path) -> Path | None:
+    """Require one case-insensitive memo name, even if an exact spelling exists."""
+    expected = scx_path.with_suffix(FOXPRO_MEMO_SUFFIXES[scx_path.suffix.lower()]).name.casefold()
+    parent = scx_path.parent
+    cache = _memo_names.get()
+    key = os.fspath(parent)
+    names = cache.get(key) if cache is not None else None
+    if names is None:
+        names = {}
+        for entry in parent.iterdir():
+            if entry.suffix.lower() in FOXPRO_MEMO_SUFFIXES.values():
+                folded = entry.name.casefold()
+                names[folded] = None if folded in names else entry
+        if cache is not None:
+            cache[key] = names
+    candidate = names.get(expected)
+    if candidate is None or candidate.is_symlink() or not candidate.is_file():
+        return None
+    return candidate
+
+
+def _pack_scx_sct(scx_path: Path, scx_bytes: bytes, *, report: bool = True) -> bytes:
+    """Use one unambiguous representation for extraction and indexed identity."""
+    memo = b""
+    try:
+        companion = _find_sct_path(scx_path)
+        if companion is not None:
+            memo = companion.read_bytes()
     except OSError as exc:
-        # Loud-fallback per CLAUDE.md §"Make fallback chains loud" — an
-        # unreadable directory yields a None .sct path, which packs the .scx
-        # with an empty memo and silently produces an under-extracted FoxPro
-        # form. Surface the lineage so the missing memo has a discoverable cause.
-        log_swallowed(f"index.parser:find_sct:scan:{parent}", exc)
-    return None
-
-
-def _pack_scx_sct(scx_path: Path, scx_bytes: bytes) -> bytes:
-    """Pack .scx and .sct bytes into a single length-prefixed blob.
-
-    Format: 4-byte big-endian scx length + scx_bytes + sct_bytes.
-    The extractor unpacks this to get both files' data.
-    If the .sct is missing, returns just the header + scx_bytes (sct portion empty).
-    """
-    sct_path = _find_sct_path(scx_path)
-    sct_bytes = b""
-    if sct_path is not None:
-        try:
-            with open(sct_path, "rb") as f:
-                sct_bytes = f.read()
-        except OSError as exc:
-            # Loud-fallback per CLAUDE.md §"Make fallback chains loud" — the
-            # .sct path resolved but is unreadable; the blob is packed with an
-            # empty memo and the FoxPro form is silently under-extracted.
-            # Surface the lineage to distinguish this from a genuinely-absent .sct.
-            log_swallowed(f"index.parser:pack_scx:read_sct:{sct_path}", exc)
-    return struct.pack(">I", len(scx_bytes)) + scx_bytes + sct_bytes
+        log_swallowed(f"index.parser:read_memo:{scx_path}", exc)
+    if not memo and report:
+        record_parse_issue(scx_path, "unreadable")
+        log.warning("Incomplete FoxPro source %s: missing, ambiguous, empty or unreadable memo", scx_path)
+    return struct.pack(">I", len(scx_bytes)) + scx_bytes + memo
 
 
 def detect_language(file_path: str) -> str | None:
@@ -310,7 +320,7 @@ def parse_file(path: Path, language: str | None = None, *, source: bytes | None 
 
     # Regex-only languages: return source without tree-sitter parsing
     if language in REGEX_ONLY_LANGUAGES:
-        if str(path).lower().endswith(".scx"):
+        if path.suffix.lower() in FOXPRO_MEMO_SUFFIXES:
             source = _pack_scx_sct(path, source)
         return None, source, language
 

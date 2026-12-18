@@ -88,7 +88,7 @@
       compare two implementations on the same inputs or choose a test that
       can tell them apart.
     </p>
-    <nav class="route-jumps" aria-label="On this page"><a href="#start-here">First commands</a><a href="#trace-a-change">Trace a change</a><a href="#compare-behavior">Compare behavior</a><a href="#algorithm-choices">Review an algorithm</a><a href="#complete-reference">All commands</a></nav>
+    <nav class="route-jumps" aria-label="On this page"><a href="#start-here">First commands</a><a href="#trace-a-change">Trace a change</a><a href="#compare-behavior">Compare behavior</a><a href="#review-claims">Recheck a rule</a><a href="#algorithm-choices">Review an algorithm</a><a href="#complete-reference">All commands</a></nav>
     <div class="callout">
       <strong>Check your installation.</strong> Run <code>roam --version</code> and
       <code>roam &lt;command&gt; --help</code> for the options your copy supports.
@@ -433,6 +433,131 @@ roam --json fingerprint --cases ../fixed.json --counts-only</code></pre>
         counts without paths, identifiers or result digests. Even small
         counts can be sensitive. See the
         <a href="https://github.com/Cranot/roam-code/blob/main/docs/concepts/detector-evidence.md#choose-actions-and-fields-for-the-next-replay">case format and replay limits</a>.</p>
+    </section>
+
+    <section id="review-claims">
+      <h2>One refund in each version. Who got it?</h2>
+      <p>Suppose only account A should receive a refund. A rewrite pays B.
+        Both versions still pay one account. You need two answers.
+        <strong>Which code changed?</strong> Follow a saved citation to the
+        helper it calls. <strong>Which customers are affected?</strong>
+        Compare the actual recipients with the agreed rule.</p>
+      <p>This local CLI exercise uses synthetic accounts. Check for
+        <code>--claims</code> in <code>roam evidence-diff --help</code>
+        and <code>--emit-test</code> in <code>roam case-table --help</code>.
+        Use a version that lists both options.</p>
+
+      <details>
+        <summary>Make two commits and run the comparison</summary>
+        <p>In a new empty directory outside any existing repository, create
+          a folder called <code>orders</code> and enter it. Save these six
+          lines as <code>refunds.py</code>. Line 2 will be our citation.</p>
+<pre id="refund-source"><code>def refund(account):
+    return eligible(account)
+
+
+def eligible(account):
+    return account == "A"</code></pre>
+        <p>Commit the original version locally.</p>
+<pre id="refund-original"><code>git init --quiet
+git add -- refunds.py
+git -c user.name=Example -c user.email=example@example.invalid commit --no-gpg-sign -qm Original -- refunds.py</code></pre>
+        <p>Now change <code>"A"</code> to <code>"B"</code> in
+          <code>eligible</code>. Leave <code>refund</code> untouched.</p>
+<pre id="refund-rewrite"><code>git add -- refunds.py
+git -c user.name=Example -c user.email=example@example.invalid commit --no-gpg-sign -qm Rewrite -- refunds.py</code></pre>
+        <p>Save the following as <code>observe.py</code> beside
+          <code>refunds.py</code>. It records the two commits and the original
+          file identity. It also runs the rewritten function for both accounts
+          and saves an independent rule for Roam to check.</p>
+<pre id="refund-observer"><code>import hashlib
+import json
+import subprocess
+from pathlib import Path
+from refunds import refund
+
+
+def oid(spec):
+    return subprocess.check_output(
+        ["git", "rev-parse", spec], text=True
+    ).strip()
+
+
+claims = {
+    "base": oid("HEAD~1"),
+    "head": oid("HEAD"),
+    "claims": [{
+        "id": "refund-policy",
+        "citations": [{
+            "path": "refunds.py", "start": 2, "end": 2,
+            "base_blob": oid("HEAD~1:refunds.py")
+        }]
+    }]
+}
+cases = {
+    "target": "refunds.py:refund",
+    "sha256": hashlib.sha256(Path("refunds.py").read_bytes()).hexdigest(),
+    "reference_kind": "agreed",
+    "reference": "Only account A receives the refund",
+    "task": "membership",
+    "membership": {"key": ["account"], "population": 2},
+    "cases": [
+        {"id": a, "inputs": {"account": a},
+         "reference": a == "A", "observed": refund(a)}
+        for a in ["A", "B"]
+    ]
+}
+for name, data in [("claims", claims), ("cases", cases)]:
+    with open(f"../{name}.json", "x", encoding="utf-8") as f:
+        json.dump(data, f)</code></pre>
+        <p>Run these commands from <code>orders</code>. The observer creates
+          two files in the parent directory and refuses to overwrite either.
+          Only the case comparison needs a Roam index.</p>
+<pre id="refund-commands"><code>python -B observe.py
+roam --json evidence-diff --claims ../claims.json
+roam index
+roam --json --budget 0 case-table refunds.py:refund --cases ../cases.json --emit-test</code></pre>
+      </details>
+
+      <h3>Read the two results together</h3>
+      <ol>
+        <li><strong>Inspect the helper.</strong> In the first report,
+          <code>refund-policy</code> needs <code>review</code>. The citation
+          carries <code>callee_changed</code>. Its chain leads from
+          <code>refunds.py:refund</code> to <code>refunds.py:eligible</code>.
+          This points to a source change. You still need the rule and
+          observations to decide if it was a mistake.</li>
+        <li><strong>Compare identities.</strong> In the last report,
+          <code>membership_report</code> counts one refund on each side.
+          <code>different_members</code> is 2. Under <code>witnesses</code>,
+          A is <code>reference_only</code> and B is <code>observed_only</code>.
+          Check <code>unknown</code> as well. A missing result leaves that
+          comparison open.</li>
+      </ol>
+      <details>
+        <summary>Keep the original rule as a regression test</summary>
+        <p>Review the Python source in <code>regression_test</code> and save
+          the decoded string as <code>../test_refunds.py</code>. Roam returns
+          the source. It leaves writing and running the test to you.</p>
+<pre id="refund-test"><code>python ../test_refunds.py ../cases.json</code></pre>
+        <p>Expect <code>RED 2 findings</code> and exit 1. In a copy of the
+          case file, remove one <code>observed</code> field. Running the test
+          on that copy gives <code>UNKNOWN</code> and exit 3.</p>
+        <p>To try the repair, restore A in <code>refunds.py</code> and commit
+          the fix. Move both previous JSON files aside, keep the original
+          test and rerun the four comparison commands. The helper has changed
+          again, this time for a good reason. Confirm both cases agree and
+          none are missing, then rerun the original test. Expect
+          <code>GREEN</code> and exit 0. The test only checks the submitted
+          observations. It cannot establish when they were collected.</p>
+      </details>
+      <p>For your own migration, include every field that identifies a
+        record, such as account and tenant. If a helper lives in another
+        file, include it in <code>context</code>. Inspect
+        <code>summary.partial_success</code> before relying on either report.
+        See the <a href="/docs/agent-contract#review-claims">agent checklist for
+        missing context</a> and the
+        <a href="https://github.com/Cranot/roam-code/blob/main/docs/concepts/detector-evidence.md#generate-a-membership-regression">regression test limits</a>.</p>
     </section>
 
     <section id="algorithm-choices">

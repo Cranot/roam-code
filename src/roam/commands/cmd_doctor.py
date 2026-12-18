@@ -1380,7 +1380,11 @@ def _check_index_manifest() -> dict:
     """
     try:
         from roam.db.connection import db_exists, find_project_root, open_db
-        from roam.index.incremental import js_extractor_versions_need_refresh, python_extractor_refresh_paths
+        from roam.index.incremental import (
+            extractor_refresh_languages,
+            js_extractor_versions_need_refresh,
+            python_extractor_refresh_paths,
+        )
         from roam.index.manifest import collect_manifest, latest_manifest, manifest_diff
         from roam.languages.registry import JS_FAMILY_LANGUAGES
     except Exception as exc:
@@ -1412,6 +1416,7 @@ def _check_index_manifest() -> dict:
             drift = manifest_diff(prev, current)
             js_extractor_drift = False
             python_extractor_drift = False
+            stale_languages = set()
             if "component_versions" in drift and js_extractor_versions_need_refresh(prev):
                 placeholders = ", ".join("?" for _ in JS_FAMILY_LANGUAGES)
                 js_extractor_drift = (
@@ -1422,6 +1427,8 @@ def _check_index_manifest() -> dict:
                 )
             if "component_versions" in drift:
                 python_extractor_drift = bool(python_extractor_refresh_paths(conn, prev))
+                languages = {row[0] for row in conn.execute("SELECT DISTINCT language FROM files")}
+                stale_languages = extractor_refresh_languages(languages, prev)
     except Exception as exc:
         return {
             "name": "Index manifest",
@@ -1446,6 +1453,10 @@ def _check_index_manifest() -> dict:
         )
     if python_extractor_drift:
         hints.append("WARN: indexed Python extractor version is missing or outdated — run `roam index`")
+
+    if stale_languages:
+        names = ", ".join(sorted(stale_languages))
+        hints.append(f"WARN: indexed extractor versions missing or outdated for {names} — run `roam index`")
 
     if "git_head" in drift:
         old_head = drift["git_head"][0]
@@ -1475,6 +1486,7 @@ def _check_index_manifest() -> dict:
             parser_drift
             or js_extractor_drift
             or python_extractor_drift
+            or stale_languages
             or "schema_version" in drift
             or "roam_version" in drift
             or "config_hash" in drift

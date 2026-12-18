@@ -245,3 +245,13 @@ def make_smell_finding(
     if detector_version is not None:
         out["detector_version"] = detector_version
     return out
+
+
+def walk_named(root, *, skip=()):
+    """Visit tree-sitter nodes in source order without crossing excluded subtrees."""
+    stack = [root]
+    while stack:
+        node = stack.pop()
+        if node.type not in skip:
+            yield node
+            stack.extend(reversed(node.named_children))

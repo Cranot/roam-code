@@ -960,6 +960,105 @@ def test_get_coupling_constant_query_count(n_partners):
     )
 
 
+def test_classify_repeated_caller_paths_once_per_analysis(monkeypatch):
+    from roam.commands import context_helpers as helpers
+
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    try:
+        _seed_context_fixture(conn, n_chain=14)
+        conn.execute("CREATE TABLE file_edges (source_file_id INTEGER, target_file_id INTEGER, symbol_count INTEGER)")
+        conn.execute("UPDATE files SET path='tests/test_chain.py' WHERE id=2")
+        conn.execute("UPDATE symbols SET file_id=2 WHERE id>1")
+        conn.execute("INSERT INTO edges(source_id, target_id) VALUES(3,1)")
+        conn.execute("INSERT INTO file_edges VALUES(2,1,1)")
+        sym = dict(conn.execute("SELECT * FROM symbols WHERE id=1").fetchone(), file_path="src/m_0.py")
+        calls = []
+        original = helpers.is_test_file
+
+        def observe(path):
+            calls.append(path)
+            return original(path)
+
+        monkeypatch.setattr(helpers, "is_test_file", observe)
+        context = helpers.gather_symbol_context(conn, sym, use_propagation=False)
+        assert not context["non_test_callers"]
+        assert calls == ["tests/test_chain.py"]
+        calls.clear()
+        hits = helpers.get_affected_tests_bfs(conn, 1, max_hops=20)
+        assert len(hits) == 13
+        assert calls == ["tests/test_chain.py"]
+    finally:
+        conn.close()
+
+
+def test_blast_files_distinct_across_batches():
+    from roam.commands.context_helpers import get_blast_radius
+
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    try:
+        _seed_context_fixture(conn, n_chain=850)
+        conn.execute("UPDATE symbols SET file_id=1")
+        assert get_blast_radius(conn, 1) == {"dependent_symbols": 849, "dependent_files": 1}
+    finally:
+        conn.close()
+
+
+def test_shared_caller_reach_one_walk_bounded_tests_and_positive_length():
+    from roam.commands.context_helpers import CallerReach
+
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    try:
+        _seed_context_fixture(conn, n_chain=12)
+        conn.execute("UPDATE files SET path='tests/test_visible.py' WHERE id=9")
+        conn.execute("UPDATE files SET path='tests/test_far.py' WHERE id=10")
+        conn.executemany(
+            "INSERT INTO graph_metrics(symbol_id, in_degree, out_degree) VALUES(?, 0, ?)",
+            [(1, 100), (12, 20)],
+        )
+        statements = []
+        conn.set_trace_callback(statements.append)
+        reach = CallerReach(conn, 1)
+        hits = reach.affected_tests()
+        assert [(hit["file"], hit["hops"], hit["via"]) for hit in hits] == [("tests/test_visible.py", 8, "sym_1")]
+        assert reach.blast_radius() == {"dependent_symbols": 11, "dependent_files": 11}
+        assert [ep["name"] for ep in reach.entry_points()] == ["sym_11"]
+        assert sum("WITH RECURSIVE" in q.upper() for q in statements) == 1
+
+        # A fresh operation sees a new edge. The seed can reach itself only via a cycle.
+        conn.execute("INSERT INTO edges(source_id, target_id) VALUES(1,12)")
+        changed = CallerReach(conn, 1)
+        assert [ep["name"] for ep in changed.entry_points(limit=1)] == ["sym_0"]
+        assert changed.blast_radius() == {"dependent_symbols": 11, "dependent_files": 11}
+        conn.execute("DELETE FROM edges")
+        assert CallerReach(conn, 1).blast_radius() == {"dependent_symbols": 0, "dependent_files": 0}
+    finally:
+        conn.close()
+
+
+def test_caller_reach_retries_failure_and_preserves_orphan_edges():
+    from roam.commands.context_helpers import CallerReach
+
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    try:
+        _seed_context_fixture(conn, n_chain=4)
+        conn.execute("UPDATE files SET path='tests/test_tail.py' WHERE id=4")
+        conn.execute("DELETE FROM symbols WHERE id=3")
+        reach = CallerReach(conn, 1)
+        conn.execute("ALTER TABLE edges RENAME TO missing")
+        with pytest.raises(sqlite3.OperationalError):
+            reach.affected_tests()
+        conn.execute("ALTER TABLE missing RENAME TO edges")
+        # Raw edges reach all three IDs. A test path requires actual intermediate symbols.
+        assert reach.blast_radius() == {"dependent_symbols": 3, "dependent_files": 2}
+        assert reach.affected_tests() == []
+    finally:
+        conn.close()
+
+
 def test_get_blast_radius_query_count_not_linear():
     """Bigger regression: 10-chain vs 200-chain should NOT see 20x query
     growth. Pin the bulk-load behaviour."""

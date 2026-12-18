@@ -67,6 +67,52 @@ class TestContextSingleResolution:
 class TestContextBatchResolution:
     """W1245 — batch-mode ``roam context <a> <b> ...`` resolution disclosure."""
 
+    @pytest.mark.parametrize("second,tier", [("get_display", "symbol"), ("create_us", "fuzzy")])
+    def test_batch_ranking_failure_keeps_individual_results(
+        self, indexed_project, cli_runner, monkeypatch, second, tier
+    ) -> None:
+        from roam.commands import cmd_context
+
+        monkeypatch.chdir(indexed_project)
+        expected = []
+
+        def fail_batch(conn, contexts, **kwargs):
+            expected.extend(dict(row) for c in contexts for row in c["files_to_read"])
+            raise RuntimeError("private diagnostic")
+
+        monkeypatch.setattr(cmd_context, "batch_context", fail_batch)
+        result = invoke_cli(cli_runner, ["context", "create_user", second], json_mode=True)
+        assert result.exit_code == 0
+        assert "private diagnostic" not in result.output
+        data = json.loads(result.stdout)
+        summary = data["summary"]
+        assert summary["partial_success"] is data["partial_success"] is True
+        assert summary["state"] == "batch_context_failed"
+        assert "per-symbol rankings" in summary["verdict"]
+        assert summary["shared_callers"] is summary["shared_callees"] is None
+        assert summary["warnings_out"] == data["warnings_out"]
+        assert any(w.startswith("context_batch_ranking_failed:") for w in data["warnings_out"])
+        assert [s["resolution"] for s in data["symbols"]] == ["symbol", tier]
+        assert [s["partial_success"] for s in data["symbols"]] == [False, tier == "fuzzy"]
+        assert expected and all("rank" in row and "score" in row for row in expected)
+        assert data["files_to_read"] == [{**row, "reasons": [row["reason"]]} for row in expected]
+
+    def test_batch_ranking_failure_renders_text(self, indexed_project, cli_runner, monkeypatch) -> None:
+        from roam.commands import cmd_context
+
+        monkeypatch.chdir(indexed_project)
+
+        def fail_batch(*args, **kwargs):
+            raise RuntimeError("private diagnostic")
+
+        monkeypatch.setattr(cmd_context, "batch_context", fail_batch)
+        result = invoke_cli(cli_runner, ["context", "create_user", "get_display"])
+        assert result.exit_code == 0
+        assert "private diagnostic" not in result.output
+        assert "per-symbol rankings" in result.stdout.splitlines()[0]
+        assert result.stdout.count("(definition)") == 2
+        assert "context_render_text_failed" not in result.output
+
     def test_batch_all_exact_no_partial_success(self, indexed_project, cli_runner, monkeypatch) -> None:
         """All-exact batch -> every entry ``resolution=symbol``, top-level partial_success=False."""
         monkeypatch.chdir(indexed_project)

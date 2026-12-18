@@ -13948,10 +13948,13 @@ def roam_deps(path: str, full: bool = False, multi: bool = False, root: str = ".
         "Bare names can combine definitions. For Python use Class.method or "
         "app.py:Class.method to disambiguate. Check base classes for inherited "
         "methods. Set type_paths=true with an exact definition such as models.ts:Row "
-        "to trace consumers through types. Static edges may miss runtime dispatch."
+        "to trace consumers through types. Set consumer_paths=true to follow calls, "
+        "references and inheritance up to three steps. Static edges may miss runtime dispatch."
     ),
 )
-def roam_uses(symbol: str, full: bool = False, root: str = ".", type_paths: bool = False) -> dict:
+def roam_uses(
+    symbol: str, full: bool = False, root: str = ".", type_paths: bool = False, consumer_paths: bool = False
+) -> dict:
     """Find indexed direct consumers of a symbol, grouped by relationship.
 
     WHEN TO USE: inspect callers, importers and inheritors before changing an API.
@@ -13967,6 +13970,8 @@ def roam_uses(symbol: str, full: bool = False, root: str = ".", type_paths: bool
     args = ["uses", symbol]
     if type_paths:
         args.append("--type-paths")
+    if consumer_paths:
+        args.append("--consumer-paths")
     if full:
         args.append("--full")
     result = _run_roam(args, root)
@@ -13974,7 +13979,7 @@ def roam_uses(symbol: str, full: bool = False, root: str = ".", type_paths: bool
     # repeatedly call roam_uses learn about the cheaper batch path.
     if isinstance(result, dict):
         summary = result.setdefault("summary", {}) if "summary" in result or True else {}
-        if isinstance(summary, dict) and not type_paths:
+        if isinstance(summary, dict) and not (type_paths or consumer_paths):
             summary.setdefault(
                 "hint",
                 "verifying multiple symbols? call roam_batch_get(names=[...]) for one round-trip",

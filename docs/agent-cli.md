@@ -46,7 +46,10 @@ result: inspect the help and retry with a supported option.
 ## Share only the evidence needed for the decision
 
 For paired comparisons, prefer `roam --json algo --cases ../pairs.json --counts-only`
-when the recipient only needs totals. Require a successful exit, the expected
+when the recipient only needs totals. Direct comparisons accept up to
+4096 cases with optional `checks` and `dependencies` in 1 MiB. Detailed
+comparisons and analysis plans accept up to 256 cases in 1 MiB.
+Require a successful exit, the expected
 `summary.mode` of `paired_counts`, a fresh index and complete observations.
 Inspect differences and the requested checks separately. Keep detailed
 results and launch logs local. If an aggregate fails, report the missing

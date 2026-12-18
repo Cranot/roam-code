@@ -59,21 +59,39 @@ def read_source_line(rel_path: str, line_no, symbol_name: str = "", max_len: int
     Used by `roam uses` so the agent SEES the calling line without
     re-grepping the symbol (76% of roam_uses fallbacks). Staleness guard: if
     `symbol_name` is given and absent from the line, return ''."""
-    full = _resolve(rel_path, cwd)
-    if not full or not line_no:
+    if not line_no:
         return ""
+    key = (int(line_no), symbol_name)
+    return read_source_lines(rel_path, [key], max_len=max_len, cwd=cwd).get(key, "")
+
+
+def read_source_lines(
+    rel_path: str, requests: Iterable[tuple[int, str]], max_len: int = 200, cwd: str | None = None
+) -> dict[tuple[int, str], str]:
+    """Stream through the last requested line once. Check every expected name independently."""
+    full = _resolve(rel_path, cwd)
+    wanted: dict[int, set[str]] = {}
+    for number, name in requests:
+        if number > 0:
+            wanted.setdefault(number, set()).add(name)
+    if not full or not wanted:
+        return {}
+    result = {}
     try:
         with open(full, encoding="utf-8", errors="replace") as fh:
-            lines = fh.readlines()
+            for number, raw in enumerate(fh, start=1):
+                names = wanted.pop(number, None)
+                if names is None:
+                    continue
+                text = raw.strip()
+                for name in names:
+                    if not name or name in text:
+                        result[number, name] = text[:max_len]
+                if not wanted:
+                    break
     except OSError:
-        return ""
-    idx = int(line_no) - 1
-    if not (0 <= idx < len(lines)):
-        return ""
-    text = lines[idx].strip()
-    if symbol_name and symbol_name not in text:
-        return ""
-    return text[:max_len]
+        return {}
+    return result
 
 
 def read_source_range(

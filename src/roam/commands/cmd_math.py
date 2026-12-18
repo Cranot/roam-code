@@ -88,6 +88,477 @@ def _apply_task_cap(findings: list[dict], limit: int, max_per_task: int) -> tupl
     return selected, deferred_count
 
 
+def _reuse_body(target: str):
+    """Bind the indexed symbol to exactly one definition in the same source snapshot."""
+    import hashlib
+
+    from roam.db.connection import find_project_root
+    from roam.index.parser import parse_file
+    from roam.languages.c_lang import CExtractor
+
+    filename, _, name = target.replace("\\", "/").partition(":")
+    filename = filename.removeprefix("./")
+    if not filename or not name:
+        raise ValueError("Supply --reuse-calls PATH:FUNCTION with the exact indexed relative path")
+    ensure_index()
+    with open_db(readonly=True) as conn:
+        rows = conn.execute(
+            "SELECT f.language, f.hash, s.name, s.line_start, s.line_end FROM symbols s "
+            "JOIN files f ON f.id=s.file_id WHERE f.path=? AND (s.name=? OR s.qualified_name=?) "
+            "AND s.kind IN ('function','method') LIMIT 2",
+            (filename, name, name),
+        ).fetchall()
+    if not rows:
+        raise ValueError("Choose an indexed C, C++ or Python function with --reuse-calls PATH:FUNCTION")
+    if len(rows) > 1:
+        raise ValueError("Ambiguous --reuse-calls target. Choose a unique indexed function or qualified name")
+    language, digest, indexed_name, start, end = rows[0]
+    if language not in {"c", "cpp", "python"}:
+        raise ValueError("Use --reuse-calls on an indexed C, C++ or Python function")
+    root = find_project_root().resolve()
+    path = (root / filename).resolve()
+    if not path.is_relative_to(root) or not path.is_file():
+        raise ValueError("Choose a source file inside the project and run roam index")
+    maximum = 8 * 1024 * 1024
+    with path.open("rb") as stream:
+        source = stream.read(maximum + 1)
+    if len(source) > maximum:
+        raise ValueError("Choose a source file up to 8 MiB")
+    if hashlib.sha256(source).hexdigest() != digest:
+        raise ValueError("Source differs from the index. Run roam index and retry")
+    tree, _, _ = parse_file(path, language, source=source)
+    if tree is None:
+        raise ValueError(f"Unable to parse the source. Check the installed {language} grammar")
+    stack = [tree.root_node]
+    bodies = []
+    while stack:
+        node = stack.pop()
+        if node.start_point[0] + 1 > start or node.end_point[0] + 1 < end:
+            continue
+        # Python indexes the decorator span but only the function body belongs in the review.
+        definition = node
+        if language == "python" and node.type == "decorated_definition":
+            definition = node.child_by_field_name("definition")
+        if (
+            definition is not None
+            and definition.type == "function_definition"
+            and node.start_point[0] + 1 == start
+            and definition.end_point[0] + 1 == end
+        ):
+            if language == "python":
+                identifier = definition.child_by_field_name("name")
+                actual = identifier.text.decode("utf-8") if identifier else None
+            else:
+                actual, _ = CExtractor()._parse_function_declarator(node.child_by_field_name("declarator"), source)
+            body = definition.child_by_field_name("body")
+            if actual == indexed_name and body is not None and not node.has_error:
+                bodies.append(body)
+            continue
+        stack.extend(node.named_children)
+    if len(bodies) != 1:
+        raise ValueError("Could not verify one complete function definition. Check the source and run roam index")
+    return bodies[0], digest, filename, language
+
+
+def _reuse_groups(body, callee: str, slots: list[int], limit: int, *, python=False):
+    """Compare exact argument bytes locally. Only locations and slot numbers leave this function."""
+    from roam.index.complexity import _call_argument_nodes
+
+    direct = callee.encode()
+    groups = defaultdict(list)
+    total = excluded = short = unsupported = argument_bytes = 0
+    nested_scopes = {"function_definition", "lambda_expression", "class_specifier", "struct_specifier"}
+    call_type = "call" if python else "call_expression"
+    if python:
+        if "::" in callee:
+            raise ValueError("Use a bare Python function name with --callee")
+        nested_scopes.update(
+            (
+                "lambda",
+                "class_definition",
+                "decorated_definition",
+                "generator_expression",
+                "list_comprehension",
+                "set_comprehension",
+                "dictionary_comprehension",
+            )
+        )
+    stack = [(body, False)]
+    while stack:
+        node, nested = stack.pop()
+        nested = nested or node.type in nested_scopes
+        stack.extend((child, nested) for child in reversed(node.named_children))
+        if node.type != call_type:
+            continue
+        fn = node.child_by_field_name("function")
+        if fn is None or fn.type not in {"identifier", "qualified_identifier"} or fn.text != direct:
+            continue
+        argument_bytes += node.end_byte - node.start_byte
+        if total + excluded >= 4096 or argument_bytes > 8 * 1024 * 1024:
+            raise ValueError("Choose a smaller function with at most 4096 matching calls and 8 MiB of call expressions")
+        if nested:
+            excluded += 1
+            continue
+        total += 1
+        nodes = [arg for arg in _call_argument_nodes(node) if arg.type not in {"comment", "line_continuation"}]
+        if python:
+            arguments = node.child_by_field_name("arguments")
+            if arguments is not None and arguments.type == "generator_expression":
+                nodes = [arguments]  # f(x for x in xs) has one argument and no argument_list node
+        if len(nodes) > 64:
+            raise ValueError("Choose calls with at most 64 arguments")
+        if python and any(arg.type in {"keyword_argument", "list_splat", "dictionary_splat"} for arg in nodes):
+            unsupported += 1
+            continue
+        if len(nodes) < max(slots):
+            short += 1
+            continue
+        args = tuple(arg.text for arg in nodes)
+        key = (len(args), tuple(args[i - 1] for i in slots))
+        line, column = node.start_point
+        groups[key].append((args, {"line": line + 1, "column": column + 1}))
+
+    repeated = sorted((g for g in groups.values() if len(g) > 1), key=len, reverse=True)
+    results = []
+    remaining = 256
+    for group in repeated[: limit or None]:
+        if remaining < 2:
+            break
+        arity = len(group[0][0])
+        different = [i + 1 for i in range(arity) if any(args[i] != group[0][0][i] for args, _ in group)]
+        sites = [site for _, site in group[:remaining]]
+        results.append({"arity": arity, "site_count": len(group), "differing_slots": different, "sites": sites})
+        remaining -= len(sites)
+    omitted = sum(map(len, repeated)) - (256 - remaining)
+    verdict = (
+        f"{len(repeated)} repeated input group{'s' if len(repeated) != 1 else ''} "
+        f"across {total} source call site{'s' if total != 1 else ''}"
+    )
+    if excluded:
+        verdict += f". Excluded {excluded} matching call{'s' if excluded != 1 else ''} in nested scopes"
+    if short:
+        verdict += f". Skipped {short} call{'s' if short != 1 else ''} missing selected slots"
+    if unsupported:
+        verdict += f". Skipped {unsupported} call{'s' if unsupported != 1 else ''} with keyword or unpacked arguments"
+    if omitted:
+        verdict += f". Omitted {omitted} repeated site{'s' if omitted != 1 else ''} from display"
+    return {
+        "verdict": verdict + ". Check control flow, mutation and result lifetime before reuse",
+        "total_sites": total,
+        "excluded_nested_sites": excluded,
+        "eligible_sites": total - short - unsupported,
+        "unsupported_arguments": unsupported,
+        "insufficient_arity": short,
+        "repeated_groups": len(repeated),
+        "omitted_groups": len(repeated) - len(results),
+        "omitted_sites": omitted,
+        "partial_success": bool(short or unsupported or omitted),
+    }, results
+
+
+def _work_sites(path, source, callee):
+    """Review a single working snapshot without consulting a possibly stale index."""
+    import ast
+
+    from roam.parser_pack import get_parser
+
+    suffix = path.suffix.lower()
+    text = source.decode("utf-8-sig")
+    if suffix == ".py":
+        from roam.catalog.python_idioms import branch_only_work
+
+        return branch_only_work(ast.parse(text), callee)
+    if suffix in {".cc", ".cpp", ".cxx", ".hpp", ".hh", ".hxx"}:
+        if callee:
+            raise ValueError("Use --callee with Python or Vue files")
+        from roam.catalog.detectors import late_selection_work
+
+        tree = get_parser("cpp").parse(source)
+        if tree.root_node.has_error:
+            raise ValueError("C++ syntax could not be resolved")
+        return late_selection_work(tree.root_node, source)
+    if suffix == ".vue":
+        from roam.catalog.js_idioms import visible_projection_work
+        from roam.languages.js_imports import component_script_source
+
+        template = get_parser("vue").parse(source).root_node
+        scripts = [n for n in template.named_children if n.type == "script_element"]
+        if template.has_error or len(scripts) != 1:
+            raise ValueError("Choose a parseable Vue component with one inline setup script")
+        tag = scripts[0].named_children[0]
+        attrs = {n.text.split(b"=")[0].strip() for n in tag.named_children if n.type == "attribute"}
+        if b"setup" not in attrs or b"src" in attrs:
+            raise ValueError("Use one inline Vue setup script")
+        masked, language = component_script_source(source)
+        root = get_parser(language).parse(masked).root_node
+        if root.has_error:
+            raise ValueError("Vue script syntax could not be resolved")
+        return visible_projection_work(root, masked, template, callee)
+    raise ValueError("Choose a Python, C++ or Vue setup file")
+
+
+def _review_work(ctx, paths, callee, limit):
+    import hashlib
+    import re
+    from pathlib import Path
+
+    from roam.parser_pack import DownloadError, LanguageNotFoundError
+
+    options = ctx.obj or {}
+    root = Path.cwd().resolve()
+    allowed = {"avoidable_work", "callee", "limit"}
+    findings, snapshots, issues = [], [], []
+    if options.get("sarif") or any(
+        ctx.get_parameter_source(k) == click.core.ParameterSource.COMMANDLINE for k in ctx.params.keys() - allowed
+    ):
+        issues.append({"reason": "Use --avoidable-work with optional --limit and --callee in text or JSON"})
+    elif len(paths) > 128 or limit < 0 or (callee is not None and not re.fullmatch(r"[a-zA-Z_]\w*", callee)):
+        issues.append({"reason": "Choose up to 128 files, a nonnegative limit and a bare callee"})
+    else:
+        remaining = 16 * 1024 * 1024
+        seen = set()
+        for filename in paths:
+            try:
+                relative = Path(filename)
+                if relative.anchor or ".." in relative.parts:
+                    raise ValueError("Use paths relative to the current directory")
+                file = relative.resolve()
+                if not file.is_relative_to(root) or not file.is_file():
+                    raise ValueError("Choose a regular file under the current directory")
+                if file in seen:
+                    raise ValueError("Supply each file once")
+                seen.add(file)
+                with file.open("rb") as stream:
+                    source = stream.read(min(remaining, 2 * 1024 * 1024) + 1)
+                remaining -= len(source)
+                if remaining < 0 or len(source) > 2 * 1024 * 1024:
+                    raise ValueError("Choose files up to 2 MiB each and 16 MiB combined")
+                if not source.strip():
+                    raise ValueError("Supply a nonempty source file")
+                rows = list(_work_sites(file, source, callee))
+                path = relative.as_posix()
+                snapshots.append({"path": path, "sha256": hashlib.sha256(source).hexdigest()})
+                findings.extend({"path": path, **row} for row in sorted(rows, key=lambda r: r["work_lines"][0]))
+            except (
+                OSError,
+                ValueError,
+                SyntaxError,
+                RecursionError,
+                RuntimeError,
+                DownloadError,
+                LanguageNotFoundError,
+                LookupError,
+            ) as exc:
+                reason = str(exc) if type(exc) is ValueError else f"Cannot review source ({type(exc).__name__})"
+                issues.append({"path": filename, "reason": reason})
+
+    shown = findings[:limit] if limit else findings
+    omitted = len(findings) - len(shown)
+    status = "invalid_work_review" if not snapshots else "partial" if issues else "reviewed"
+    sites = "site" if len(findings) == 1 else "sites"
+    files = "file" if len(paths) == 1 else "files"
+    verdict = f"Review {len(findings)} possible work {sites} in {len(snapshots)}/{len(paths)} {files}"
+    helpers = sum(row["basis"] == "imported_projection" for row in findings)
+    if helpers:
+        verdict += f" ({helpers} imported helper {'call' if helpers == 1 else 'calls'} with unknown cost)"
+    if issues:
+        verdict = ("Partial review. " + verdict if snapshots else "No files reviewed") + ". " + issues[0]["reason"]
+    if omitted:
+        verdict += f" ({omitted} omitted by --limit)"
+    summary = {
+        "verdict": verdict,
+        "status": status,
+        "partial_success": bool(issues),
+        "files_requested": len(paths),
+        "files_scanned": len(snapshots),
+        "candidates": len(findings),
+        "imported_projections": helpers,
+        "omitted": omitted,
+    }
+    definition = (
+        "Source candidates only. Measure cost and verify effects before changing execution. "
+        "One row per conditionally used assignment, gated recursive buffer or visibility binding and projection. "
+        "Lines are one-based. Consumer lines are branch reads, intervening references or direct visibility-bound props."
+    )
+    if options.get("json"):
+        click.echo(
+            to_json(
+                json_envelope(
+                    "algo",
+                    summary=summary,
+                    mode="avoidable_work",
+                    include_index_metadata=False,
+                    agent_contract={
+                        "facts": [verdict],
+                        "risks": ["Measure cost and check effects on every consumer before moving work."]
+                        if snapshots
+                        else [issues[0]["reason"]],
+                    },
+                    definition=definition,
+                    snapshots=snapshots,
+                    findings=shown,
+                    issues=issues,
+                    callee=callee,
+                    budget=options.get("budget", 0),
+                    persist_response=False,
+                    allow_cache=False,
+                )
+            )
+        )
+    else:
+        click.echo("VERDICT: " + verdict)
+        click.echo(definition)
+        for issue in issues:
+            click.echo(f"{issue.get('path', 'options')}: {issue['reason']}")
+        for row in shown:
+            click.echo(
+                f"{row['path']}:{row['work_lines'][0]} {row['kind']} {row['value']} "
+                f"work {row['work_lines']} gate {row['gate_line']} consumers {row['consumer_lines']}"
+            )
+            if row.get("input_rebound_lines"):
+                click.echo(f"  Inputs rebound on lines {row['input_rebound_lines']}. Preserve the original snapshot.")
+            if row.get("gate_defined_later"):
+                click.echo("  Gate assigned after the work. Verify evaluation order.")
+            if row.get("chain"):
+                click.echo("  Computed path " + " -> ".join(row["chain"]))
+                if row["helper"]:
+                    click.echo(f"  Check helper {row['helper']} ({row['basis']})")
+                if row["visibility_count"] > 1:
+                    click.echo(f"  Shared across {row['visibility_count']} visibility flags.")
+                if row["other_binding_lines"]:
+                    click.echo(f"  Other bindings on lines {row['other_binding_lines']}")
+                if row["script_lines"]:
+                    click.echo(f"  Check script references on lines {row['script_lines']}")
+            click.echo("  " + row["check"])
+    if not snapshots:
+        ctx.exit(2)
+
+
+def _review_compression(ctx, filename):
+    from pathlib import Path
+
+    from roam.commands.case_table_analysis import review_compression_trials
+
+    options = ctx.obj or {}
+    try:
+        if options.get("sarif") or any(
+            ctx.get_parameter_source(k) == click.core.ParameterSource.COMMANDLINE
+            for k in ctx.params.keys() - {"compression_trials"}
+        ):
+            raise ValueError("Use --compression-trials separately from other algo options, in text or JSON")
+        path = Path(filename)
+        if not path.is_file() or path.stat().st_size > 1_048_576:
+            raise ValueError("Supply a local JSON file up to 1 MiB")
+        with path.open("rb") as stream:
+            raw = stream.read(1_048_577)
+        if len(raw) > 1_048_576:
+            raise ValueError("Trial file exceeds 1 MiB")
+        summary, fields = review_compression_trials(raw.decode("utf-8-sig"))
+    except (OSError, ValueError, RecursionError) as exc:
+        reason = str(exc) if type(exc) is ValueError else "Supply a readable, valid UTF-8 JSON trial file"
+        summary = {"verdict": reason, "partial_success": True, "status": "invalid_compression_trials"}
+        fields = {"trials": []}
+    if options.get("json"):
+        click.echo(
+            to_json(
+                json_envelope(
+                    "algo",
+                    summary=summary,
+                    mode="compression_trials",
+                    budget=options.get("budget", 0),
+                    persist_response=False,
+                    allow_cache=False,
+                    **fields,
+                )
+            )
+        )
+    else:
+        click.echo("VERDICT: " + summary["verdict"])
+        if fields["trials"]:
+            click.echo(fields["definition"])
+            click.echo(f"Baseline {fields['baseline']}  context {fields['context']}  limits {fields['limits']}")
+            for row in fields["trials"]:
+                saved = "unavailable" if row["saved_bytes"] is None else f"{row['saved_bytes']} B"
+                click.echo(
+                    f"{row['name']}  total={row['total_bytes']} B  saved={saved}  "
+                    f"encode_us={row['encode_us']}  decode_us={row['decode_us']}  peak_bytes={row['peak_bytes']}"
+                )
+                if not row["roundtrip_match"]:
+                    click.echo("  Decoded digest differs from input")
+                for key in ("missing", "excess", "gap_after_removing"):
+                    if row[key]:
+                        click.echo(f"  {key}: {row[key]}")
+            if fields["ablation"]:
+                click.echo(f"Joint removal minus separate penalties: {fields['ablation']['interaction_bytes']} B")
+    if summary["status"] == "invalid_compression_trials":
+        ctx.exit(2)
+
+
+def _review_reuse(ctx, target, callee, input_slots, limit):
+    import re
+
+    options = ctx.obj or {}
+    allowed = {"reuse_calls", "callee", "input_slots", "limit"}
+    try:
+        if options.get("sarif") or any(
+            ctx.get_parameter_source(k) == click.core.ParameterSource.COMMANDLINE for k in ctx.params.keys() - allowed
+        ):
+            raise ValueError("Use --reuse-calls with --callee, --input-slots and optional --limit in text or JSON")
+        if not target or not re.fullmatch(r"[a-zA-Z_]\w*(?:::[a-zA-Z_]\w*)*", callee or ""):
+            raise ValueError("Supply --reuse-calls PATH:FUNCTION and --callee NAME for a direct call")
+        if not re.fullmatch(r"[1-9][0-9]?(?:,[1-9][0-9]?){0,63}", input_slots or ""):
+            raise ValueError("Supply --input-slots as comma-separated one-based positions such as 3,4,5")
+        slots = [int(value) for value in input_slots.split(",")]
+        if max(slots) > 64 or len(set(slots)) != len(slots):
+            raise ValueError("Supply distinct --input-slots positions from 1 to 64")
+        if limit < 0:
+            raise ValueError("Choose a nonnegative --limit")
+        body, digest, filename, language = _reuse_body(target)
+        summary, groups = _reuse_groups(body, callee, slots, limit, python=language == "python")
+        fields = {
+            "target": target,
+            "callee": callee,
+            "input_slots": slots,
+            "sha256": digest,
+            "definition": (
+                "Exact selected argument spellings and equal arity at direct call sites. Matching calls in nested "
+                "functions, lambdas, classes, structs and Python comprehensions or generators count separately "
+                "from total_sites and groups, and toward the traversal limits. Python keyword or unpacked "
+                "calls are skipped. Lines and byte columns are one-based. These are review candidates. Verify runtime "
+                "values, overloads, aliases, side effects, output capacity and error handling separately."
+            ),
+            "groups": groups,
+        }
+    except (ValueError, OSError, click.ClickException) as exc:
+        summary = {"verdict": str(exc), "partial_success": True, "status": "invalid_reuse_review"}
+        fields = {"groups": []}
+    if options.get("json"):
+        click.echo(
+            to_json(
+                json_envelope(
+                    "algo",
+                    summary=summary,
+                    mode="reuse_calls",
+                    budget=options.get("budget", 0),
+                    persist_response=False,
+                    allow_cache=False,
+                    **fields,
+                )
+            )
+        )
+    else:
+        click.echo("VERDICT: " + summary["verdict"])
+        if "definition" in fields:
+            click.echo(fields["definition"])
+            for group in fields["groups"]:
+                sites = ", ".join(f"{filename}:{s['line']}:{s['column']}" for s in group["sites"])
+                click.echo(
+                    f"{callee} ({group['arity']} arguments), differing slots {group['differing_slots']}: {sites}"
+                )
+    if summary.get("status") == "invalid_reuse_review":
+        ctx.exit(2)
+
+
 @roam_capability(
     name="algo",
     category="health",
@@ -104,7 +575,25 @@ def _apply_task_cap(findings: list[dict], limit: int, max_per_task: int) -> tupl
 )
 @click.command()
 @click.option(
-    "--counts-only", is_flag=True, help="With --cases, emit aggregate evidence only. Requires an existing index."
+    "--avoidable-work",
+    multiple=True,
+    metavar="FILE",
+    help="Review late decisions in Python, C++ or Vue setup source. Repeat for more files.",
+)
+@click.option(
+    "--compression-trials", metavar="FILE", help="Compare measured compression costs and limits on one input."
+)
+@click.option("--reuse-calls", metavar="PATH:FUNCTION", help="Review repeated inputs in one C, C++ or Python function.")
+@click.option(
+    "--callee",
+    metavar="NAME",
+    help="Match a direct callee for --reuse-calls or restrict --avoidable-work to a Python or Vue call.",
+)
+@click.option("--input-slots", metavar="N,N,...", help="Compare these one-based argument positions with --reuse-calls.")
+@click.option(
+    "--counts-only",
+    is_flag=True,
+    help="With --cases and an existing index, aggregate up to 4096 direct pairs or 256 with analysis options (1 MiB).",
 )
 @click.option(
     "--cases", metavar="FILE", help="Review paired observations against a catalog task and find a nearby agreeing case."
@@ -257,6 +746,11 @@ def math_cmd(
     scope_paths,
     cases=None,
     counts_only=False,
+    reuse_calls=None,
+    callee=None,
+    input_slots=None,
+    compression_trials=None,
+    avoidable_work=(),
 ):
     """Review algorithm choices and the assumptions behind alternatives.
 
@@ -278,11 +772,21 @@ def math_cmd(
       roam algo --task search-sorted
       roam algo --confidence high --max-per-task 3
       roam algo --framework django
+      roam algo --avoidable-work src/report.py
+      roam algo --compression-trials trials.json
+      roam algo --reuse-calls pack.cpp:pack --callee encode --input-slots 3,4,5
+      roam algo --reuse-calls scan.py:Scope.scan --callee lookup --input-slots 1
 
     See also ``smells`` (style + structural anti-patterns), ``n1``
     (implicit ORM N+1 patterns), and ``complexity`` (per-symbol
     cognitive metrics).
     """
+    if avoidable_work:
+        return _review_work(ctx, avoidable_work, callee, limit)
+    if compression_trials is not None:
+        return _review_compression(ctx, compression_trials)
+    if any(v is not None for v in (reuse_calls, callee, input_slots)):
+        return _review_reuse(ctx, reuse_calls, callee, input_slots, limit)
     if cases is not None or counts_only:
         from roam.commands.cmd_case_table import paired_report
 

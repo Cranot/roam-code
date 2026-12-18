@@ -235,15 +235,17 @@ class TestCreateView:
     def test_view_table_refs(self):
         code = "CREATE VIEW v AS SELECT * FROM users;"
         _, refs = _parse(code)
-        calls = _ref_names(refs, "call")
-        assert "users" in calls
+        tables = _ref_names(refs, "reference")
+        assert "users" in tables
+        assert "users" not in _ref_names(refs, "call")
 
     def test_view_multi_table_refs(self):
         code = "CREATE VIEW v AS SELECT * FROM users u JOIN orders o ON u.id = o.uid;"
         _, refs = _parse(code)
-        calls = _ref_names(refs, "call")
-        assert "users" in calls
-        assert "orders" in calls
+        tables = _ref_names(refs, "reference")
+        assert "users" in tables
+        assert "users" not in _ref_names(refs, "call")
+        assert "orders" in tables
 
 
 # ---- CREATE FUNCTION ----
@@ -295,8 +297,9 @@ class TestCreateTrigger:
     def test_trigger_table_ref(self):
         code = "CREATE TRIGGER t BEFORE UPDATE ON users FOR EACH ROW EXECUTE FUNCTION f();"
         _, refs = _parse(code)
-        calls = _ref_names(refs, "call")
-        assert "users" in calls
+        tables = _ref_names(refs, "reference")
+        assert "users" in tables
+        assert "users" not in _ref_names(refs, "call")
 
     def test_trigger_function_ref(self):
         code = "CREATE TRIGGER t BEFORE UPDATE ON users FOR EACH ROW EXECUTE FUNCTION update_ts();"
@@ -432,3 +435,252 @@ class TestRegistry:
         from roam.languages.registry import get_language_for_file
 
         assert get_language_for_file("schema.sql") == "sql"
+
+
+def test_pg_quoted_column_and_post_creation_foreign_key():
+    symbols, refs = _parse(
+        'CREATE TABLE app."units" ("key" integer PRIMARY KEY, "previous id" bigint NOT NULL);\n'
+        'ALTER TABLE ONLY app."units" ADD CONSTRAINT prev FOREIGN KEY ("previous id") REFERENCES app."units"("key");'
+    )
+    fields = [s for s in symbols if s["kind"] == "field"]
+    assert [s["name"] for s in fields] == ['"key"', '"previous id"']
+    assert fields[1]["signature"] == '"previous id" BIGINT NOT NULL'
+    assert fields[1]["qualified_name"] == 'app."units"."previous id"'
+    assert [(r["source_name"], r["target_name"], r["line"]) for r in refs] == [('app."units"', 'app."units"', 2)]
+
+
+def test_alter_add_constraint_fk_excludes_checks():
+    _, refs = _parse(
+        "ALTER TABLE ONLY app.orders ADD CONSTRAINT ref FOREIGN KEY (item) REFERENCES app.items(id);\n"
+        "ALTER TABLE app.orders ADD CONSTRAINT value CHECK (total > 0);"
+    )
+    assert [(r["source_name"], r["target_name"], r["kind"]) for r in refs] == [("app.orders", "app.items", "reference")]
+
+
+def test_pg_dollar_body_does_not_swallow_or_invent_ddl():
+    sql = """CREATE FUNCTION app.refresh() RETURNS void LANGUAGE plpgsql AS $proc$
+BEGIN
+  CREATE TABLE not_top_level (n int);
+  PERFORM 'a;''b';
+END
+$proc$;
+-- CREATE TABLE comment_only (x int);
+CREATE TABLE app.items (id integer PRIMARY KEY);
+CREATE TABLE app.orders (item int REFERENCES app.items(id), note text DEFAULT 'c;d');
+"""
+    symbols, refs = _parse(sql)
+    assert _sym_names(symbols, "class") == ["items", "orders"]
+    assert "refresh" in _sym_names(symbols, "function")
+    assert [s["line_start"] for s in symbols if s["kind"] == "class"] == [8, 9]
+    assert [(r["target_name"], r["line"]) for r in refs] == [("app.items", 9)]
+
+
+def test_pg_recovery_respects_dollar_literals_and_nested_comments():
+    sql = """CREATE FUNCTION f() RETURNS void AS $$ BEGIN
+    PERFORM 1;
+    END $$ LANGUAGE plpgsql;
+    /* outer /* inner */ CREATE TABLE hidden_a (x int); */
+    SELECT 'text; CREATE TABLE hidden_b (x int);';
+    SELECT $tag$ignored; CREATE TABLE hidden_c (x int);$tag$;
+    CREATE TABLE actual (id int);
+    """
+    symbols, _ = _parse(sql)
+    assert _sym_names(symbols, "class") == ["actual"]
+    assert next(s for s in symbols if s["name"] == "actual")["line_start"] == 7
+
+
+def test_pg_recovery_skips_copy_data_and_preserves_line_numbers():
+    sql = """SET check_function_bodies = false;
+CREATE FUNCTION f() RETURNS void AS $$ BEGIN perform 1; END $$ LANGUAGE plpgsql;
+CREATE TABLE records (note text);
+COPY public.records (note) FROM stdin;
+CREATE TABLE decoy (id integer);
+'the remainder of a data field
+\\.
+CREATE TABLE actual (id int);
+"""
+    symbols, _ = _parse(sql)
+    assert [(s["name"], s["line_start"]) for s in symbols if s["kind"] == "class"] == [("records", 3), ("actual", 8)]
+
+
+def test_pg_recovery_does_not_promote_incomplete_body_or_copy_text():
+    prefix = "SET check_function_bodies = false;\nCREATE TABLE actual (n int);\n"
+    for start in ("COPY records FROM stdin;\n", "DO $body$\n", "/* outer /* nested */\n"):
+        symbols, _ = _parse(prefix + start + "CREATE TABLE decoy (n int);")
+        assert _sym_names(symbols, "class") == ["actual"]
+
+
+def test_pg_foreign_key_matches_only_compatible_quoted_identifiers():
+    source = (
+        "SET check_function_bodies = false;\n"
+        'CREATE TABLE app."units" ("id" integer PRIMARY KEY);\n'
+        'CREATE TABLE app."Units" ("id" integer PRIMARY KEY);\n'
+        'CREATE TABLE app."orders" ("unit" integer);\n'
+        'ALTER TABLE app.orders ADD CONSTRAINT unit_fk FOREIGN KEY ("unit") REFERENCES app.UNITS(id);\n'
+        'ALTER TABLE app.orders ADD CONSTRAINT other FOREIGN KEY ("unit") REFERENCES app."Units"(id);\n'
+    )
+    _, refs = _parse(source)
+    assert [(r["source_name"], r["target_name"]) for r in refs] == [
+        ('app."orders"', 'app."units"'),
+        ('app."orders"', 'app."Units"'),
+    ]
+    # No PostgreSQL marker. Preserve the dialect's original spellings.
+    _, generic = _parse(source.partition("\n")[2])
+    assert generic[0]["target_name"] == "app.UNITS"
+    _, comment = _parse("-- LANGUAGE plpgsql\n" + source.partition("\n")[2])
+    assert comment[0]["target_name"] == "app.UNITS"
+
+
+def test_qualified_foreign_keys_do_not_link_indexes_or_neighboring_dump_tables(project_factory, cli_runner):
+    import json
+
+    from tests.conftest import invoke_cli
+
+    ddl = (
+        "SET check_function_bodies = false;\n"
+        'CREATE TABLE app."rates" (id integer PRIMARY KEY);\n'
+        "CREATE TABLE app.orders (rate integer);\n"
+        "CREATE TABLE app.unrelated (id integer);\n"
+        "CREATE INDEX idx_rates ON app.rates(id);\n"
+        "ALTER TABLE app.orders ADD CONSTRAINT fk FOREIGN KEY (rate) REFERENCES app.rates(id);\n"
+    )
+    root = project_factory(
+        {
+            "first.sql": ddl,
+            "other.sql": ddl,
+            "decoy.sql": "CREATE TABLE app.stray (n integer);\nCREATE INDEX idx_extra ON app.rates(id);\n",
+        }
+    )
+    for name in ("first.sql", "other.sql"):
+        result = invoke_cli(cli_runner, ["uses", name + ':app."rates"', "--consumer-paths"], cwd=root, json_mode=True)
+        assert result.exit_code == 0, result.output
+        report = json.loads(result.stdout)["consumer_paths"]
+        assert [(p["steps"][0]["symbol"], p["steps"][0]["location"]) for p in report["paths"]] == [
+            ("app.orders", name + ":6")
+        ]
+
+
+def test_sql_index_without_an_owner_does_not_create_a_phantom_caller(project_factory, cli_runner):
+    import json
+
+    from tests.conftest import invoke_cli
+
+    root = project_factory(
+        {
+            "tables.sql": (
+                "CREATE TABLE account (id integer);\n"
+                "CREATE TABLE other (id integer);\n"
+                "CREATE TABLE by_account (id integer);\n"
+                "CREATE INDEX by_account ON account(id);\n"
+            )
+        }
+    )
+    result = invoke_cli(cli_runner, ["uses", "tables.sql:account"], cwd=root, json_mode=True)
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout)["summary"]["total_consumers"] == 0
+
+
+def test_pg_foreign_key_prefers_local_quoted_table_over_another_dump(project_factory, cli_runner):
+    import json
+
+    from tests.conftest import invoke_cli
+
+    root = project_factory(
+        {
+            "first.sql": (
+                'CREATE TABLE app."rates" (id INT PRIMARY KEY);\n'
+                'CREATE TABLE app."orders" (rate INT);\n'
+                'ALTER TABLE app."orders" ADD CONSTRAINT fk FOREIGN KEY (rate) REFERENCES app.rates(id);\n'
+                "CREATE FUNCTION refresh() RETURNS void LANGUAGE plpgsql AS $$ BEGIN perform 1; END $$;\n"
+            ),
+            "second.sql": "CREATE TABLE app.rates (id INT PRIMARY KEY);\n",
+        }
+    )
+    for name, count in [('first.sql:app."rates"', 1), ("second.sql:app.rates", 0)]:
+        result = invoke_cli(cli_runner, ["uses", name], cwd=root, json_mode=True)
+        assert result.exit_code == 0, result.output
+        assert json.loads(result.stdout)["summary"]["total_consumers"] == count
+
+
+def test_sql_distinguishes_table_dependencies_from_trigger_invocations(project_factory, cli_runner):
+    import json
+
+    from tests.conftest import invoke_cli
+
+    root = project_factory(
+        {
+            "main.sql": (
+                "CREATE TABLE items (id INT);\n"
+                "CREATE VIEW inventory AS SELECT * FROM items;\n"
+                "CREATE FUNCTION sync_item() RETURNS void LANGUAGE plpgsql AS $$ BEGIN perform 1; END $$;\n"
+                "CREATE TRIGGER keep_current BEFORE UPDATE ON items FOR EACH ROW EXECUTE FUNCTION sync_item();\n"
+            ),
+        }
+    )
+
+    def uses(name):
+        result = invoke_cli(cli_runner, ["uses", "main.sql:" + name, "--consumer-paths"], cwd=root, json_mode=True)
+        assert result.exit_code == 0, result.output
+        return json.loads(result.stdout)["consumers"]
+
+    table = uses("items")
+    assert "call" not in table
+    assert {r["name"] for r in table["reference"]} == {"inventory", "keep_current"}
+    assert [r["name"] for r in uses("sync_item")["call"]] == ["keep_current"]
+
+
+def test_consumer_paths_flag_cross_file_sql_even_when_hidden(project_factory, cli_runner):
+    import json
+
+    from tests.conftest import invoke_cli
+
+    root = project_factory(
+        {
+            "local.sql": "CREATE TABLE app.items (id INT PRIMARY KEY);\n"
+            + "".join(f"CREATE TABLE app.t{i} (id INT REFERENCES app.items(id));\n" for i in range(22)),
+            "separate.sql": "CREATE TABLE app.orders (id INT PRIMARY KEY, item INT REFERENCES app.items(id));\n"
+            "CREATE TABLE app.details (id INT REFERENCES app.orders(id));\n",
+        }
+    )
+    for flags in ([], ["--full"]):
+        result = invoke_cli(
+            cli_runner, ["uses", "local.sql:app.items", "--consumer-paths", *flags], cwd=root, json_mode=True
+        )
+        assert result.exit_code == 0, result.output
+        payload = json.loads(result.stdout)
+        paths = payload["consumer_paths"]
+        assert paths["path_count"] == 24
+        assert paths["cross_file_sql_steps"] == 1
+        assert "load together" in payload["summary"]["verdict"]
+        assert paths["omitted"] == (0 if flags else 4)
+        chain = next(p["steps"] for p in paths["paths"] if p["depth"] == 2)
+        assert [(step["symbol"], step.get("cross_file_sql", False)) for step in chain] == [
+            ("app.orders", True),
+            ("app.details", False),
+        ]
+    local = invoke_cli(cli_runner, ["uses", "separate.sql:app.orders", "--consumer-paths"], cwd=root, json_mode=True)
+    assert json.loads(local.stdout)["consumer_paths"]["cross_file_sql_steps"] == 0
+
+
+def test_pg_duplicate_equivalent_table_names_are_ambiguous(project_factory, cli_runner):
+    import json
+
+    from tests.conftest import invoke_cli
+
+    root = project_factory(
+        {
+            "dump.sql": (
+                "SET check_function_bodies = false;\n"
+                "CREATE TABLE app.items (id INT PRIMARY KEY);\n"
+                'CREATE TABLE app."items" (id INT PRIMARY KEY);\n'
+                "CREATE TABLE app.orders (id INT PRIMARY KEY, item INT REFERENCES app.items(id));\n"
+                'CREATE TABLE app."Items" (id INT PRIMARY KEY);\n'
+                'CREATE TABLE app.other (item INT REFERENCES app."Items"(id));\n'
+                "ALTER TABLE app.items ADD CONSTRAINT fk FOREIGN KEY (id) REFERENCES app.orders(id);\n"
+            ),
+        }
+    )
+    for name, count in [('app."Items"', 1), ("app.items", 0), ('app."items"', 0), ("app.orders", 0)]:
+        result = invoke_cli(cli_runner, ["uses", "dump.sql:" + name, "--consumer-paths"], cwd=root, json_mode=True)
+        assert result.exit_code == 0, result.output
+        assert json.loads(result.stdout)["consumer_paths"]["path_count"] == count

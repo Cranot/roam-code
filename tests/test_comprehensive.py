@@ -1145,6 +1145,185 @@ class TestRust:
 
 
 class TestC:
+    def test_cpp_immediate_lambda_calls_keep_caller_and_arguments(self):
+        from roam.index.parser import parse_file
+        from roam.languages.c_lang import CppExtractor
+
+        source = b"""namespace stream {
+struct Reader {
+    int read() {
+        int a = [] { return fetch(); }();
+        int b = (/* deferred */ ([n = seed()](int x) { return combine(n, x); }))(argument());
+        const char* text = "[] { return ignored(); }()";
+        return finish(a, b);
+    }
+};
+}
+"""
+        tree, _, _ = parse_file(Path("stream.hpp"), source=source)
+        assert not tree.root_node.has_error
+        refs = CppExtractor().extract_references(tree, source, "stream.hpp")
+        assert [(r["source_name"], r["target_name"], r["line"]) for r in refs] == [
+            ("stream::Reader::read", "fetch", 4),
+            ("stream::Reader::read", "seed", 5),
+            ("stream::Reader::read", "combine", 5),
+            ("stream::Reader::read", "argument", 5),
+            ("stream::Reader::read", "finish", 7),
+        ]
+
+    def test_cpp_immediate_lambda_reaches_uses(self, project_factory, cli_runner, monkeypatch):
+        import json
+
+        from tests.conftest import invoke_cli
+
+        root = project_factory(
+            {
+                "config.cpp": """int probe() { return 7; }
+int policy() { static int value = []() -> int { return probe(); }(); return value; }
+int ordinary() { return probe(); }
+int unrelated() { return 9; }
+"""
+            }
+        )
+        monkeypatch.chdir(root)
+        result = invoke_cli(cli_runner, ["--json", "uses", "config.cpp:probe"])
+        assert result.exit_code == 0, result.output
+        assert sorted(row["name"] for row in json.loads(result.stdout)["consumers"]["call"]) == ["ordinary", "policy"]
+
+    def test_cpp_struct_inline_members_keep_fields_and_skip_unseen_bodies(self):
+        from roam.index.parser import parse_file
+        from roam.languages.c_lang import CExtractor, CppExtractor
+
+        source = b"""#ifndef STREAM_HPP
+#define STREAM_HPP
+namespace wire {
+template<int N> struct Stream {
+    int count;
+    Stream() : count(0) {}
+    template<class T> void write(T value) { count += N; }
+    int operator[](int index) const { return index; }
+    void declared_only();
+#if FEATURE
+    void conditional() {}
+#endif
+};
+}
+#endif
+"""
+        tree, _, _ = parse_file(Path("stream.hpp"), source=source)
+        assert not tree.root_node.has_error
+        symbols = CppExtractor().extract_symbols(tree, source, "stream.hpp")
+        members = [s for s in symbols if s["parent_name"] == "wire::Stream"]
+        assert [(s["qualified_name"], s["kind"], s["line_start"]) for s in members] == [
+            ("wire::Stream::count", "field", 5),
+            ("wire::Stream::Stream", "method", 6),
+            ("wire::Stream::write", "method", 7),
+            ("wire::Stream::operator[]", "method", 8),
+        ]
+        c_source = b"struct Stream { int count; void (*write)(int); };"
+        tree, _, _ = parse_file(Path("stream.h"), source=c_source)
+        assert not tree.root_node.has_error
+        assert [s["kind"] for s in CExtractor().extract_symbols(tree, c_source, "stream.h")] == ["struct", "field"]
+
+    def test_cpp_struct_member_calls_stay_with_their_owners(self, project_factory, cli_runner, monkeypatch):
+        import json
+
+        from roam.db.connection import open_db
+        from tests.conftest import invoke_cli
+
+        header = """namespace wire {
+int step() { return 7; }
+int next() { return 8; }
+struct Left { int read() { return step(); } int run() { return read(); } }; struct Right { int read() { return next(); } int run() { return read(); } };
+struct Variant {
+    int parse() { return 0; }
+    int parse(int x) { return x; }
+    int run() { return parse(); }
+};
+class Existing { public: int get() { return step(); } };
+struct Clock { static int ticks() { return 1; } };
+int query() { return wire::Clock::ticks(); }
+}
+"""
+        root = project_factory(
+            {
+                "stream.hpp": header,
+                "other.cpp": "int read();\nint unrelated() { return read(); }\n",
+                "foreign.cpp": "int absent() { return ticks(); }\n",
+                "plain.c": "int foreign() { return ticks(); }\n",
+            }
+        )
+        monkeypatch.chdir(root)
+        result = invoke_cli(cli_runner, ["--json", "uses", "stream.hpp:step"])
+        assert result.exit_code == 0, result.output
+        assert sorted(row["name"] for row in json.loads(result.stdout)["consumers"]["call"]) == ["get", "read"]
+        with open_db(readonly=True) as conn:
+            edges = {
+                tuple(row)
+                for row in conn.execute(
+                    "SELECT a.qualified_name, b.qualified_name FROM edges e "
+                    "JOIN symbols a ON a.id=e.source_id JOIN symbols b ON b.id=e.target_id WHERE e.kind='call'"
+                )
+            }
+        assert ("wire::Left::read", "wire::step") in edges
+        assert ("wire::Right::read", "wire::next") in edges
+        assert ("wire::Left::run", "wire::Left::read") in edges
+        assert ("wire::Right::run", "wire::Right::read") in edges
+        assert ("wire::query", "wire::Clock::ticks") in edges
+        assert ("wire::Existing::get", "wire::step") in edges
+        assert ("unrelated", "read") in edges
+        assert not any(a in {"absent", "foreign", "wire::Variant::run"} for a, _ in edges)
+
+    @pytest.mark.parametrize(
+        ("language", "body", "expected"),
+        [
+            ("c", b"int fetch(int n);\nint read(void) { int local = 1; return local; }", ["fetch", "read"]),
+            ("cpp", b"class Reader { public: int read() { return 1; } };", ["Reader", "Reader::read"]),
+        ],
+    )
+    def test_header_guard_preserves_declarations(self, language, body, expected):
+        from roam.index.parser import parse_file
+        from roam.languages.c_lang import CExtractor, CppExtractor
+
+        extractor = CExtractor() if language == "c" else CppExtractor()
+        header = Path("reader.h")
+        for prefix, suffix in [(b"", b""), (b"#ifndef READER_H\n/* guard */\n#define READER_H\n", b"#endif\n")]:
+            tree, source, _ = parse_file(header, language, source=prefix + body + b"\n" + suffix)
+            assert not tree.root_node.has_error
+            symbols = extractor.extract_symbols(tree, source, str(header))
+            assert [s["qualified_name"] for s in symbols] == expected
+            assert symbols[0]["line_start"] == prefix.count(b"\n") + 1
+            assert all(s["is_exported"] for s in symbols)
+
+    @pytest.mark.parametrize(
+        "directive",
+        [
+            b"#ifdef FEATURE\n#define FEATURE\nint hidden;\n#endif",
+            b"#ifndef FEATURE\n#define OTHER\nint hidden;\n#endif",
+            b"#ifndef FEATURE\n#define FEATURE\nint hidden;\n#else\nint alternative;\n#endif",
+            b"#if 0\nint hidden;\n#endif",
+            b"#ifndef FEATURE\n#define FEATURE\nint hidden;",
+        ],
+    )
+    def test_conditionals_are_not_header_guards(self, directive):
+        from roam.index.parser import parse_file
+        from roam.languages.c_lang import CExtractor
+
+        tree, source, _ = parse_file(Path("test.h"), source=b"int visible;\n" + directive + b"\n")
+        assert [s["name"] for s in CExtractor().extract_symbols(tree, source, "test.h")] == ["visible"]
+
+    @pytest.mark.parametrize("filename", ["reader.hh", "reader.hpp", "reader.hxx", "reader.cpp"])
+    def test_header_guard_limits(self, filename):
+        from roam.index.parser import parse_file
+        from roam.languages.c_lang import CppExtractor
+
+        source = b"#ifndef FILE_H\n#define FILE_H\n#if 0\nint hidden;\n#endif\nint visible;\n#endif\n"
+        tree, _, _ = parse_file(Path(filename), source=source)
+        assert not tree.root_node.has_error
+        symbols = CppExtractor().extract_symbols(tree, source, filename)
+        expected = [] if filename == "reader.cpp" else [("visible", True)]
+        assert [(s["name"], s["is_exported"]) for s in symbols] == expected
+
     def test_struct_extracted(self, polyglot):
         out, _ = roam("search", "Node", cwd=polyglot)
         assert "Node" in out

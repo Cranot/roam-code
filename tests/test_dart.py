@@ -184,3 +184,38 @@ def test_dart_in_supported_languages():
     assert ext is not None
     assert ext.language_name == "dart"
     assert ".dart" in ext.file_extensions
+
+
+def test_dart_direct_bases_not_generic_arguments_or_prefixes(parse, extractor):
+    src = """class Screen<T> extends State<Model> with Events<T>, Glue
+    implements Render<T>, Storage {
+      Model read() => model;
+    }
+    class Scoped extends ui.Page<Model> implements lib.Table<Row>, Visible {}
+    """
+    refs = extractor.extract_references(parse(src), src.encode(), "ui.dart")
+    assert {(r["source_name"], r["kind"], r["target_name"]) for r in refs} == {
+        ("Screen", "inherits", "State"),
+        ("Screen", "uses_trait", "Events"),
+        ("Screen", "uses_trait", "Glue"),
+        ("Screen", "implements", "Render"),
+        ("Screen", "implements", "Storage"),
+        ("Scoped", "implements", "Visible"),
+    }
+
+
+def test_dart_callable_ranges_follow_sibling_body_only(parse, extractor):
+    src = """abstract class Page {
+      void empty();
+      void refresh() {
+        draw();
+      }
+    }
+    int sum() =>
+        3;
+    """
+    syms = extractor.extract_symbols(parse(src), src.encode(), "page.dart")
+    lines = {s["qualified_name"]: (s["line_start"], s["line_end"]) for s in syms}
+    assert lines["Page.empty"] == (2, 2)
+    assert lines["Page.refresh"] == (3, 5)
+    assert lines["sum"] == (7, 8)

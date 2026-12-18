@@ -375,7 +375,9 @@ def _format_pct_list(pcts: list[float]) -> str:
 )
 @click.command()
 @click.option(
-    "--counts-only", is_flag=True, help="With --cases, emit aggregate evidence only. Requires an existing index."
+    "--counts-only",
+    is_flag=True,
+    help="With --cases and an existing index, aggregate up to 4096 direct pairs or 256 with analysis options (1 MiB).",
 )
 @click.option("--cases", metavar="FILE", help="Fingerprint paired input/output observations instead of graph topology.")
 @click.option("--compact", is_flag=True, help="Single-line summary output")

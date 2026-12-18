@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [14.4.0] — 2026-12-18
+
+A rewrite can issue the right number of refunds to the wrong accounts.
+Roam can compare the actual recipients, find a change behind a cited function
+and generate a regression test for the cases you reviewed.
+
+**After upgrading**, run `roam index --force` once per existing project to
+refresh language mappings and graph edges.
+
+### Added
+
+- **Revisit earlier reviews.** `evidence-diff --claims` reads cited ranges at two local Git commits, groups claims by the change they reach and reports incomplete PHP context. Include dependency files in the manifest. An unchanged input alone cannot establish behavior.
+- **Check membership and outcomes.** Use `case-table --cases` with a declared key, population and optional evidence fields. Compare the same IDs even when totals agree. Use `--emit-test` to generate a standalone Python regression for a complete population. The local harness supplies observations.
+- **Trace a migrated field.** `trace --field` connects candidate source fields, imports, schema declarations and consumers on supported source patterns. `uses --consumer-paths` follows indexed relationships beyond direct references. Verify the proposed links in source.
+- **Investigate unnecessary work.** `algo --avoidable-work` points to operations worth measuring. Use `--callee` to narrow the investigation. `algo --compression-trials` compares supplied measurements against your stated limits.
+
+### Changed
+
+- Improved source mapping for calls, types and declarations across PHP, JavaScript, TypeScript, Java, Python, SQL, Visual FoxPro and other supported languages. Indexing now considers changes to supported FoxPro memo companions.
+- Related-test selection, cross-repository API comparisons and migration checks expose more detail about which inputs were examined. Review missing inputs before treating an empty result as evidence.
+- Reused graph and source reads within analyses. Inspect the reported scope before applying a result to another revision or working tree.
+
 ## [14.3.0] — 2026-12-17
 
 When replacing a legacy workflow, two implementations can agree on the final total and still behave differently on the next action. Roam can now compare what happened after each step and help you choose which cases to run again.

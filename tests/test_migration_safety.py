@@ -134,8 +134,140 @@ def non_php_project(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# TestMigrationSafetySmoke
+# Migration coverage and smoke tests
 # ---------------------------------------------------------------------------
+
+
+class TestMigrationCoverage:
+    def test_mixed_sources_without_migrations_never_claim_idempotence(self, cli_runner, tmp_path, monkeypatch):
+        monkeypatch.setenv("ROAM_AGENT_CONTRACT_BLOCK", "1")
+        (tmp_path / "Example.php").write_text("<?php class Example {}")
+        (tmp_path / "schema.sql").write_text("CREATE TABLE invoices (id INT);")
+        (tmp_path / "app.ts").write_text("export function read() { return 1 }")
+        git_init(tmp_path)
+        index_in_process(tmp_path)
+        data = self._run(cli_runner, tmp_path)
+        summary = data["summary"]
+        assert "idempotent" not in summary["verdict"]
+        assert summary["state"] == "no_migrations" and summary["partial_success"] is True
+        assert summary["files_discovered"] == summary["files_scanned"] == 0
+        assert data["findings"] == []
+        assert data["agent_contract"]["facts"] == [summary["verdict"]]
+        text = invoke_cli(cli_runner, ["migration-safety"], cwd=tmp_path)
+        assert text.exit_code == 0
+        assert text.output.strip() == f"VERDICT: {summary['verdict']}"
+        assert "No eligible PHP migration files" in text.output
+
+    @staticmethod
+    def _run(cli_runner, project, *args):
+        result = invoke_cli(cli_runner, ["migration-safety", *args], cwd=project, json_mode=True)
+        assert result.exit_code == 0, result.output
+        return parse_json_output(result, "migration-safety")
+
+    @pytest.mark.parametrize(
+        ("source", "expected_state", "scanned"),
+        [
+            (_MIGRATION_CLEAN, "scanned", 1),
+            ("<?php class MigrationHelper {}", "no_up_methods", 0),
+            ("<?php class Broken {\n public function up() {\n", "incomplete", 0),
+        ],
+        ids=["guarded", "helper", "unclosed"],
+    )
+    def test_only_a_complete_up_body_counts_as_scanned(self, cli_runner, tmp_path, source, expected_state, scanned):
+        (tmp_path / "migration.php").write_text(source)
+        git_init(tmp_path)
+        index_in_process(tmp_path)
+        summary = self._run(cli_runner, tmp_path)["summary"]
+        assert summary["state"] == expected_state
+        assert summary["files_discovered"] == 1
+        assert summary["files_scanned"] == scanned
+        assert summary["partial_success"] is (scanned == 0)
+        assert "idempotent" not in summary["verdict"]
+        if scanned:
+            assert "No migration safety issues found" in summary["verdict"]
+        else:
+            assert "No migration safety issues found" not in summary["verdict"]
+
+    @pytest.mark.parametrize(
+        "decoy",
+        [
+            "// public function up() {}",
+            "/* example\npublic function up() {}\n*/",
+            "public $description = 'public function up() {}';",
+            "public $description = <<<'DOC'\npublic function up() {}\nDOC;",
+        ],
+    )
+    def test_up_declaration_ignores_non_code(self, decoy):
+        lines = f"<?php\nclass Example {{\n{decoy}\n public function helper() {{}}\n}}".splitlines()
+        assert _extract_up_block(lines) == (0, 0)
+
+    def test_up_declaration_ignores_commented_down(self, tmp_path):
+        path = tmp_path / "migration.php"
+        path.write_text(
+            "<?php class Example {\n // function up() {}\n public function up() {}\n // function down() {}\n}"
+        )
+        assert [(f["category"], f["line"]) for f in _analyze_file(path, path.name)] == [("missing_down", 3)]
+
+    def test_migration_coverage_skips_decoy_and_reads_real_up(self, cli_runner, tmp_path):
+        source = """<?php
+class Example {
+    // public function up() {}
+    public function helper() {}
+    public function up() {
+        Schema::create('orders', function (Blueprint $table) {});
+    }
+    public function down() {}
+}
+"""
+        (tmp_path / "migration.php").write_text(source)
+        git_init(tmp_path)
+        index_in_process(tmp_path)
+        data = self._run(cli_runner, tmp_path)
+        assert data["summary"]["files_scanned"] == 1
+        assert [f["category"] for f in data["findings"]] == ["create_without_check"]
+
+    def test_missing_up_does_not_count_as_a_second_clean_scan(self, cli_runner, tmp_path):
+        (tmp_path / "migration.php").write_text(_MIGRATION_CLEAN)
+        (tmp_path / "MigrationHelper.php").write_text("<?php class MigrationHelper {}")
+        git_init(tmp_path)
+        index_in_process(tmp_path)
+        summary = self._run(cli_runner, tmp_path)["summary"]
+        assert summary["state"] == "incomplete" and summary["partial_success"] is True
+        assert summary["files_discovered"] == 2
+        assert summary["files_scanned"] == summary["files_without_up"] == 1
+        assert "No migration safety issues found" not in summary["verdict"]
+
+    def test_unreadable_file_preserves_findings_and_denominator(self, cli_runner, php_migration_project, monkeypatch):
+        from roam.commands import cmd_migration_safety
+
+        def selective_open(path, *args, **kwargs):
+            if "create_users_table" in str(path):
+                raise PermissionError("test read refused")
+            return open(path, *args, **kwargs)
+
+        monkeypatch.setattr(cmd_migration_safety, "open", selective_open, raising=False)
+        data = self._run(cli_runner, php_migration_project)
+        summary = data["summary"]
+        assert summary["state"] == "incomplete" and summary["partial_success"] is True
+        assert summary["files_discovered"] == 2
+        assert summary["files_scanned"] == summary["files_unreadable"] == 1
+        assert "incomplete" in summary["verdict"].lower()
+        assert {f["category"] for f in data["findings"]} == {"create_without_check", "unsafe_drop"}
+
+    def test_filter_and_display_limit_do_not_erase_coverage(self, cli_runner, php_migration_project):
+        filtered = self._run(cli_runner, php_migration_project, "--confidence", "critical")["summary"]
+        assert filtered["state"] == "filtered_out"
+        assert filtered["files_scanned"] == filtered["files_discovered"] == 2
+        assert filtered["scanned_findings"] == filtered["filtered_out"] == 2
+        assert "critical" in filtered["verdict"] and "idempotent" not in filtered["verdict"]
+        limited = self._run(cli_runner, php_migration_project, "--limit", "1")
+        assert limited["summary"]["truncated"] is True
+        assert limited["summary"]["scanned_findings"] == 2
+        assert len(limited["findings"]) == 1
+        hidden = self._run(cli_runner, php_migration_project, "--limit", "0")
+        assert hidden["findings"] == []
+        assert hidden["summary"]["truncated"] is True
+        assert "showing 0 of 2" in hidden["summary"]["verdict"]
 
 
 class TestMigrationSafetySmoke:
@@ -479,6 +611,8 @@ class TestMigrationSafetyFilters:
         result_default = invoke_cli(cli_runner, ["migration-safety"], cwd=proj, json_mode=True)
         data_default = parse_json_output(result_default, "migration-safety")
         assert data_default["summary"]["total"] == 0, "Archive migrations should be excluded by default"
+        assert data_default["summary"]["state"] == "no_migrations"
+        assert data_default["summary"]["files_excluded"] == 1
 
         # With --include-archive: archived migration findings should appear
         result_archive = invoke_cli(
@@ -489,6 +623,8 @@ class TestMigrationSafetyFilters:
         )
         data_archive = parse_json_output(result_archive, "migration-safety")
         assert data_archive["summary"]["total"] >= 1, "Archive migrations should be included with --include-archive"
+        assert data_archive["summary"]["files_scanned"] == 1
+        assert data_archive["summary"]["partial_success"] is False
 
     def test_confidence_filter_exits_zero_no_matches(self, cli_runner, non_php_project, monkeypatch):
         """--confidence high on a project with no PHP files exits 0 with empty findings."""

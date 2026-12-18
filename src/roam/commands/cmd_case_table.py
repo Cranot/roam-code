@@ -9,6 +9,7 @@ SARIF is deliberately NOT emitted: proposed cases are not code violations.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import shlex
 import sqlite3
@@ -36,16 +37,33 @@ from roam.output.formatter import json_envelope, to_json
 SUPPORTED = {"python", "javascript", "typescript", "tsx", "vue", "svelte"}
 
 
+def _foxpro_method(source, packed, symbol):
+    """Confirm an indexed method against the same memo bytes used for its digest."""
+    from dataclasses import asdict
+
+    from roam.languages.foxpro_lang import FoxProMethodIndex
+
+    if symbol["kind"] != "method":
+        raise ValueError("Choose a qualified FoxPro method inside the form or class library")
+    method = FoxProMethodIndex(packed, str(source)).by_name(symbol["qualified_name"])
+    if method is None or method.qualified_name != symbol["qualified_name"]:
+        raise ValueError("Resolve one decoded FoxPro method in a complete table and memo pair")
+    if method.synthetic_line != symbol["line_start"]:
+        raise ValueError("FoxPro method location differs from the index. Refresh and rerun cases")
+    return asdict(method)
+
+
 def _bind_cases(conn, document, symbol):
     from roam.db.connection import batched_in
     from roam.index.incremental import file_hash
+    from roam.index.parser import FOXPRO_MEMO_SUFFIXES, _pack_scx_sct
 
     target = document["target"]
     path, _, name = target.rpartition(":")
     if not path or not name or (symbol is not None and target != symbol):
         raise ValueError("Use the same exact path:symbol for the command and cases")
     matches = conn.execute(
-        "SELECT f.hash, s.line_start FROM symbols s JOIN files f ON f.id=s.file_id "
+        "SELECT f.hash, s.line_start, s.kind, s.qualified_name FROM symbols s JOIN files f ON f.id=s.file_id "
         "WHERE f.path=? AND (s.name=? OR s.qualified_name=?) LIMIT 2",
         (path, name, name),
     ).fetchall()
@@ -59,13 +77,25 @@ def _bind_cases(conn, document, symbol):
     if dependencies:
         for row in batched_in(conn, "SELECT path, hash FROM files WHERE path IN ({ph})", list(dependencies)):
             indexed[row["path"]] = row["hash"]
+    location = {"line": matches[0]["line_start"]}
     for filename, digest in [(path, document["sha256"]), *dependencies.items()]:
         if indexed.get(filename) != digest:
             raise ValueError("Source differs from index or supplied SHA-256. Refresh and rerun cases")
         source = (root / filename).resolve()
-        if not source.is_relative_to(root) or not source.is_file() or file_hash(source) != digest:
+        if not source.is_relative_to(root) or not source.is_file():
             raise ValueError("Source unavailable or changed. Refresh and rerun cases")
-    return matches[0]["line_start"]
+        if Path(filename).suffix.lower() in FOXPRO_MEMO_SUFFIXES:
+            if source != root / filename:
+                raise ValueError("Use the indexed FoxPro table and memo in their original directory")
+            table = source.read_bytes()
+            packed = _pack_scx_sct(source, table, report=False)
+            if len(packed) <= len(table) + 4 or hashlib.sha256(packed).hexdigest() != digest:
+                raise ValueError("Check for a unique, unchanged FoxPro memo companion. Refresh and rerun cases")
+            if filename == path:
+                location.update(line_kind="synthetic", foxpro_method=_foxpro_method(source, packed, matches[0]))
+        elif file_hash(source) != digest:
+            raise ValueError("Source unavailable or changed. Refresh and rerun cases")
+    return location
 
 
 def _emit_counts(ctx, command, summary, counts):
@@ -147,7 +177,47 @@ def _include_followups(summary, report):
     summary["verdict"] += ". Rerun the full matrix after changes"
 
 
-def _case_counts(ctx, command, groups, probe, checks, state, plan, followups):
+def _missing_evidence(groups):
+    """Count each absent side independently. An explicit JSON null is a value."""
+    rows = groups["missing"]
+    counts = {
+        "missing_references": sum("reference" not in row for row in rows),
+        "missing_observations": sum("observed" not in row for row in rows),
+    }
+    labels = []
+    for key, count in counts.items():
+        if count:
+            label = key.removeprefix("missing_")
+            labels.append(f"{count} missing {label[:-1] if count == 1 else label}")
+    return counts, ", ".join(labels)
+
+
+def _membership_summary(summary, report):
+    unknown = report["unknown"]
+    left, right = report["reference_true"], report["observed_true"]
+    hidden = None if unknown else left == right and report["different_members"] > 0
+    summary["equal_counts_different_members"] = hidden
+    if unknown:
+        summary.update(status="incomplete", partial_success=True)
+        label = f"Membership incomplete ({unknown} unknown)"
+    elif hidden:
+        label = f"Equal counts ({left} vs {right}) hide {report['different_members']} different members"
+    else:
+        label = f"Membership {left} vs {right}"
+    violations, compared = report["violations"], report["compared"]
+    summary["verdict"] += (
+        f". {label}. {report['reference_only']} reference-only, {report['observed_only']} observed-only, "
+        f"{violations} rule violation{'s' if violations != 1 else ''} on "
+        f"{compared} complete pair{'s' if compared != 1 else ''}"
+    )
+    if "same_decision_different_evidence" in report:
+        hidden = report["same_decision_different_evidence"]
+        summary["verdict"] += (
+            f". {hidden} pair{'s' if hidden != 1 else ''} with the same decision and different evidence"
+        )
+
+
+def _case_counts(ctx, command, groups, probe, checks, state, plan, followups, membership):
     """Build only fixed names and aggregate values. Never project a full case report."""
     from roam.db.freshness import query_index_freshness
 
@@ -155,6 +225,7 @@ def _case_counts(ctx, command, groups, probe, checks, state, plan, followups):
     index = freshness.state if freshness is not None and not freshness.skipped else "unknown"
     compared = len(groups["different"]) + len(groups["equal"])
     missing = len(groups["missing"])
+    missing_counts, missing_label = _missing_evidence(groups)
     pending = probe["pending"] if probe else 0
     incomplete = bool(missing or pending or index != "fresh" or (plan and plan["status"] != "one_remaining"))
     differences = len(groups["different"])
@@ -164,7 +235,8 @@ def _case_counts(ctx, command, groups, probe, checks, state, plan, followups):
     if not compared:
         verdict = f"No complete reference comparisons in {missing} supplied rows"
     if missing or pending or index != "fresh":
-        verdict += f"; incomplete ({missing} missing, {pending} pending, index {index})"
+        detail = f"{missing_label}, " if missing_label else ""
+        verdict += f". Incomplete ({detail}{pending} pending, index {index})"
     summary = {
         "status": "incomplete" if incomplete else "compared",
         "partial_success": incomplete,
@@ -172,6 +244,7 @@ def _case_counts(ctx, command, groups, probe, checks, state, plan, followups):
         "total": compared + missing,
         "compared": compared,
         "missing": missing,
+        **missing_counts,
         "differences": differences,
         "equal": len(groups["equal"]),
     }
@@ -192,6 +265,18 @@ def _case_counts(ctx, command, groups, probe, checks, state, plan, followups):
             "tied_to_observed",
         )
         counts["translations"] = {**{k: plan[k] for k in keys}, "remaining": len(plan["remaining"])}
+        resilient = plan["resilient"]
+        counts["translations"]["resilient"] = {
+            "minimum_additional": resilient["minimum_additional"],
+            "protected_pairs": resilient["protected_pairs"],
+            "single_witness_pairs": len(resilient["single_witness_pairs"]),
+        }
+        if "least_cost" in plan:
+            low = plan["least_cost"]
+            counts["translations"]["least_cost"] = {
+                "selected": len(low["selected_ids"]),
+                "additional": len(low["resilient"]["additional_ids"]),
+            }
         verdict += ". " + _translation_verdict(plan)
     if probe:
         counts["probe"] = {"pairs": probe["pairs"], "pending": pending, **per_side(probe, ("checked", "changed"))}
@@ -230,13 +315,16 @@ def _case_counts(ctx, command, groups, probe, checks, state, plan, followups):
             if not pairs["compared"]:
                 summary.update(status="incomplete", partial_success=True)
     summary["verdict"] = verdict
+    if membership:
+        counts["membership"] = membership
+        _membership_summary(summary, membership)
     if followups:
         counts["followups"] = followups["counts"]
         _include_followups(summary, followups)
     return _emit_counts(ctx, command, summary, counts)
 
 
-def paired_report(ctx, command, cases, *, symbol=None, cap=256, counts_only=False):
+def paired_report(ctx, command, cases, *, symbol=None, cap=256, counts_only=False, emit_test=False):
     """Three views of the same observations. Never execute a target or infer an oracle."""
     from roam.catalog.tasks import REVIEW_EXAMPLES
     from roam.commands.case_table_analysis import (
@@ -244,6 +332,8 @@ def paired_report(ctx, command, cases, *, symbol=None, cap=256, counts_only=Fals
         compare_case_pairs,
         field_checks,
         followup_plan,
+        membership_report,
+        membership_test,
         read_case_pairs,
         state_groups,
         translation_plan,
@@ -273,9 +363,11 @@ def paired_report(ctx, command, cases, *, symbol=None, cap=256, counts_only=Fals
         if counts_only and command == "fingerprint":
             allowed.add("compact")
         if command == "case-table":
-            allowed.update(("symbol", "max_rows"))
+            allowed.update(("symbol", "max_rows", "emit_test"))
+        if emit_test and (counts_only or not options.get("json") or options.get("select")):
+            raise ValueError("Use --emit-test with --json and a full --cases report")
         if cases is None:
-            raise ValueError("Supply --cases with --counts-only")
+            raise ValueError("Supply --cases with --emit-test" if emit_test else "Supply --cases with --counts-only")
         if any(
             ctx.get_parameter_source(k) == click.core.ParameterSource.COMMANDLINE for k in ctx.params.keys() - allowed
         ):
@@ -287,7 +379,7 @@ def paired_report(ctx, command, cases, *, symbol=None, cap=256, counts_only=Fals
             raw = stream.read(1_048_577)
         if len(raw) > 1_048_576:
             raise ValueError("Case file exceeds 1 MiB")
-        document = read_case_pairs(raw.decode("utf-8-sig"))
+        document = read_case_pairs(raw.decode("utf-8-sig"), counts_only=counts_only)
         review = REVIEW_EXAMPLES.get(document["task"])
         if not review:
             raise ValueError("Choose an algo task with a review example, such as accumulation, membership or groupby")
@@ -299,12 +391,28 @@ def paired_report(ctx, command, cases, *, symbol=None, cap=256, counts_only=Fals
                 raise click.ClickException("Index unavailable")
         else:
             ensure_index()
-        with open_db(readonly=True) as conn:
-            line = _bind_cases(conn, document, symbol)
+        from roam.index.parser import memo_lookup_scope
+
+        with open_db(readonly=True) as conn, memo_lookup_scope():
+            location = _bind_cases(conn, document, symbol)
         rows = document.pop("cases")
-        plan = translation_plan(document["alternatives"], rows) if "alternatives" in document else None
+        membership = membership_report(rows, document.get("membership"), counts_only=counts_only)
+        if emit_test:
+            test_document = document.copy()
+            from roam.db.freshness import query_index_freshness
+
+            if "membership" not in document or not membership or membership["unknown"]:
+                raise ValueError("Test generation requires explicit membership keys and a complete population")
+            freshness = query_index_freshness()
+            if freshness is None or freshness.skipped or freshness.state != "fresh":
+                raise ValueError("Refresh the index before generating a regression test")
+        plan = (
+            translation_plan(document["alternatives"], rows, case_costs=document.pop("case_costs", None))
+            if "alternatives" in document
+            else None
+        )
         alternatives = document.pop("alternatives", {})
-        groups, contrast = compare_case_pairs(rows)
+        groups, contrast = compare_case_pairs(rows, find_contrast=not counts_only)
         fingerprints = None if counts_only else case_fingerprints(rows)
         probe = None
         if "probe" in document:
@@ -340,16 +448,17 @@ def paired_report(ctx, command, cases, *, symbol=None, cap=256, counts_only=Fals
         ctx.exit(2)
 
     if counts_only:
-        return _case_counts(ctx, command, groups, probe, checks, state, plan, followups)
+        return _case_counts(ctx, command, groups, probe, checks, state, plan, followups, membership)
     different = len(groups["different"])
     missing = len(groups["missing"])
+    missing_counts, missing_label = _missing_evidence(groups)
     omitted = max(len(rows) - cap, 0)
     compared = len(rows) - missing
     verdict = f"{different} difference{'s' if different != 1 else ''} in {compared}/{len(rows)} supplied pairs ({document['reference_kind']})"
     if not compared:
         verdict = f"No complete reference comparisons in {len(rows)} supplied rows ({document['reference_kind']})"
     if missing:
-        verdict += f", {missing} missing observations"
+        verdict += f", {missing_label}"
     if omitted:
         verdict += f", {omitted} rows omitted"
     summary = {
@@ -362,14 +471,20 @@ def paired_report(ctx, command, cases, *, symbol=None, cap=256, counts_only=Fals
         "differences": different,
         "equal": len(groups["equal"]),
         "missing": missing,
+        **missing_counts,
         "omitted": omitted,
     }
     data = {
         **document,
-        "line": line,
+        **location,
         "fingerprints": fingerprints,
         "definition": "Typed JSON on supplied inputs. Hashes bind the target and listed files. Reference and execution are caller-supplied.",
     }
+    if membership:
+        _membership_summary(summary, membership)
+        data["membership_report"] = membership
+    if emit_test:
+        data["regression_test"] = membership_test(test_document, rows)
     if plan:
         data["translation_plan"] = plan
         summary["verdict"] += ". " + _translation_verdict(plan)
@@ -427,6 +542,12 @@ def paired_report(ctx, command, cases, *, symbol=None, cap=256, counts_only=Fals
         return
     click.echo(f"VERDICT: {summary['verdict']}")
     click.echo(data["definition"])
+    if method := location.get("foxpro_method"):
+        click.echo(
+            f"FoxPro {method['qualified_name']} at zero-based record {method['record_index']}, "
+            f"procedure {method['procedure_index']} (synthetic line {location['line']})"
+        )
+        click.echo(f"Logical source SHA-256: {method['logical_source_sha256']}")
     if followups:
         click.echo(followups["definition"])
         step = followups["next"]
@@ -450,8 +571,29 @@ def paired_report(ctx, command, cases, *, symbol=None, cap=256, counts_only=Fals
             click.echo("Remaining candidates: " + ", ".join(plan["remaining"]))
         if plan["selected_ids"]:
             click.echo("Check next: " + ", ".join(plan["selected_ids"]))
+            resilient = plan["resilient"]
+            if resilient["additional_ids"]:
+                click.echo("Extra checks if one result may be missing: " + ", ".join(resilient["additional_ids"]))
+            click.echo(
+                f"{resilient['protected_pairs']}/{plan['separable_pairs']} separable pairs stay distinct "
+                "if any one check in the extended batch is lost."
+            )
+            for lone in resilient["single_witness_pairs"]:
+                click.echo(f"Only {lone['id']} separates {lone['pair'][0]} from {lone['pair'][1]}.")
         if plan["challenge_ids"] and plan["challenge_ids"] != plan["selected_ids"]:
             click.echo("To challenge observed only: " + ", ".join(plan["challenge_ids"]))
+        if "least_cost" in plan:
+            low = plan["least_cost"]
+            click.echo(f"Lowest supplied cost: {low['total_cost']} for {len(low['selected_ids'])} checks")
+            if low["selected_ids"]:
+                click.echo("Check at lowest cost: " + ", ".join(low["selected_ids"]))
+            reserve = low["resilient"]
+            if reserve["additional_ids"]:
+                click.echo(
+                    f"With reserves, total cost {reserve['total_cost']}. Add " + ", ".join(reserve["additional_ids"])
+                )
+            if low["challenge_ids"] and low["challenge_ids"] != low["selected_ids"]:
+                click.echo(f"Challenge observed at cost {low['challenge_cost']}: " + ", ".join(low["challenge_ids"]))
         for names in plan["unresolved"]:
             click.echo("Still tied: " + ", ".join(names))
         for name, key in plan["rejected"].items():
@@ -702,16 +844,21 @@ def build_table(conn, sym, root, cap, pairwise, call_sites):
 @click.command("case-table")
 @click.argument("symbol")
 @click.option(
-    "--counts-only", is_flag=True, help="With --cases, emit aggregate evidence only. Requires an existing index."
+    "--counts-only",
+    is_flag=True,
+    help="With --cases and an existing index, aggregate up to 4096 direct pairs or 256 with analysis options (1 MiB).",
 )
 @click.option(
     "--cases", metavar="FILE", help="Compare paired reference and observed JSON values for an exact path:symbol."
 )
 @click.option("--max-rows", type=click.IntRange(1, 256), default=64, show_default=True, help="Cap emitted rows.")
+@click.option(
+    "--emit-test", is_flag=True, help="Include a standalone Python membership regression in the full JSON case report."
+)
 @click.option("--pairwise", is_flag=True, help="Cover input-value pairs without expanding the full product.")
 @click.option("--call-sites", is_flag=True, help="Propose one property-check row per indexed helper call site.")
 @click.pass_context
-def case_table(ctx, symbol, max_rows, pairwise, call_sites, cases=None, counts_only=False):
+def case_table(ctx, symbol, max_rows, pairwise, call_sites, cases=None, counts_only=False, emit_test=False):
     """Propose a known-answer table for SYMBOL before editing code.
 
     Fill expected answers independently; static current returns are observations.
@@ -720,9 +867,16 @@ def case_table(ctx, symbol, max_rows, pairwise, call_sites, cases=None, counts_o
     separate competing translations on the supplied inputs.
     Add followups and checks to select a repeatable set of actions across
     distinct histories and identify the next missing observation.
+
+    Boolean pairs reveal equal counts with different members. Declare
+    membership.key and membership.population to check a business identity.
+    Use --emit-test with --json to include a standalone Python regression
+    for a complete, explicitly scoped membership comparison.
     """
-    if cases is not None or counts_only:
-        return paired_report(ctx, "case-table", cases, symbol=symbol, cap=max_rows, counts_only=counts_only)
+    if cases is not None or counts_only or emit_test:
+        return paired_report(
+            ctx, "case-table", cases, symbol=symbol, cap=max_rows, counts_only=counts_only, emit_test=emit_test
+        )
     ensure_index()
     with open_db(readonly=True) as conn:
         sym, alternatives = find_symbol_with_alternatives(conn, symbol)

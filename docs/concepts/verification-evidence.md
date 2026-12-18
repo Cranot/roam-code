@@ -785,6 +785,88 @@ Historical prompt-design observations can motivate interface conventions.
 They are not universal laws across current models, carriers, or tasks, and
 they do not by themselves qualify an automatic routing or promotion policy.
 
+## Review many source citations across two commits
+
+Use `roam --json evidence-diff --claims claims.json` in the repository
+that holds both commits. Use `--claims -` to pipe the same JSON over stdin.
+For two stored ChangeEvidence packets, keep using
+`roam --json evidence-diff old.json new.json`.
+
+A claim is a stable ID and one or more source ranges. Replace the sample
+IDs below with full lowercase Git object IDs from the local repository.
+Line numbers start at one and include both endpoints in **base**. Include
+the optional `base_blob` from the original citation whenever possible. A
+mismatch leaves that citation unknown. Use repository-relative paths with
+forward slashes. Add known dependencies to the optional `context` list.
+
+```json
+{
+  "base": "1111111111111111111111111111111111111111",
+  "head": "2222222222222222222222222222222222222222",
+  "context": ["src/TaxRules.php"],
+  "claims": [
+    {
+      "id": "invoice-17",
+      "citations": [
+        {
+          "path": "src/Invoice.php",
+          "start": 42,
+          "end": 45,
+          "base_blob": "3333333333333333333333333333333333333333"
+        }
+      ]
+    }
+  ]
+}
+```
+
+Roam reads the two trees with Git and parses each distinct path and blob
+combination once. This requires neither a checkout change nor a Roam index.
+For each range it finds the innermost unambiguous function or method at
+the base revision. It compares declarations and follows up to three call
+edges inside the supplied files. It can follow resolved PHP methods across
+files and selected bare calls to local functions in Python, JS, TS, TSX
+and Vue scripts. Imports, dynamic dispatch, templates, database state and
+omitted files can all hide effects.
+
+- Start with `review_groups`. Inspect the changed declaration or call
+  relation at each target once, then check the consequences for every
+  listed ID. A claim may appear in several groups. Each citation returns
+  at most one path to a change.
+- Reconcile `claims` by ID and inspect every citation. A `review` claim can
+  also contain unresolved ranges. `unknown` includes missing files,
+  ambiguous locations and edits outside the traced functions. Check
+  `summary.unresolved_citations`, `unexamined` and `summary.partial_success`.
+- Check `context_hints` for unresolved qualified PHP methods. Roam follows
+  each revision separately, counting the missing call as one of up to
+  three edges. Confirm the defining files, add them to `context` and rerun.
+  Start with the changed files when the diff is small.
+- Roam shows up to 20 targets ranked by distinct claim IDs, breaking ties
+  by name. Repeated citations count once per claim and target. An affected
+  claim carries `unresolved_php_context` even if its target falls outside
+  the list. `direct` means at least one cited owner has a missing target.
+  `indirect_only` means the missing targets were found via helpers alone.
+  The summary counts both kinds together in `context_claims` and reports
+  the latter subset in `indirect_only_claims`.
+- Check `context_hints_omitted` for display truncation. If
+  `context_search_limited` is true, the search reached its limit of
+  100,000 call and target visits per revision. Counts and rankings can
+  be incomplete. Both a cut search and a missing target set `partial_success`.
+  For large batches, pipe JSON to a local consumer. The claim and group
+  lists preserve IDs in full and can be large. Keep the same files in
+  scope when splitting the work by claim, including paths cited only
+  in another batch.
+- Even `unchanged_inputs` only describes identical supplied blobs.
+  An omitted service can change the outcome while its caller stays
+  byte-identical. Keep runtime checks and existing acceptance requirements.
+
+The CLI accepts up to 1 MiB of JSON, 2,048 unique claim IDs, 4,096 ranges
+and 512 distinct paths. Each blob can be up to 2 MiB with a 32 MiB total
+across unique path and blob pairs. Use separate batches per repository
+and commit pair. Keep the same relevant context in each batch. Exit code
+2 indicates an unavailable comparison or invalid invocation. A successful
+comparison can still leave evidence incomplete.
+
 ## Maintaining documentation claims
 
 The saved-file reader, `roam verdict`, rejects ambiguous or malformed input:

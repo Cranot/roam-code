@@ -63,7 +63,10 @@ audit memo + W1224-audit memo.
 
 from __future__ import annotations
 
+import hashlib
 import json
+import re
+import subprocess
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -310,6 +313,458 @@ def _build_verdict(
 # ---------------------------------------------------------------------------
 
 
+def _claim_manifest(raw):
+    """Validate all items before reading either tree. No last-key-wins evidence."""
+
+    def unique(pairs):
+        values = dict(pairs)
+        if len(values) != len(pairs):
+            raise ValueError("Duplicate JSON field")
+        return values
+
+    if len(raw) > 1024 * 1024:
+        raise ValueError("Supply at most 1 MiB of claim data")
+    doc = json.loads(raw, object_pairs_hook=unique)
+    if not isinstance(doc, dict) or set(doc) - {"context"} != {"base", "head", "claims"}:
+        raise ValueError("Supply base, head, claims and optionally context")
+    claims = doc["claims"]
+    paths = doc.get("context", [])
+    if not isinstance(claims, list) or not 1 <= len(claims) <= 2048 or not isinstance(paths, list):
+        raise ValueError("Supply 1 to 2048 claims and a list of context paths")
+    paths = list(paths)
+    seen = set()
+    count = 0
+    for claim in claims:
+        if not isinstance(claim, dict) or set(claim) != {"id", "citations"}:
+            raise ValueError("Each claim needs an id and citations")
+        key = claim["id"]
+        if not isinstance(key, str) or not re.fullmatch(r"[\w.-]{1,100}", key) or key in seen:
+            raise ValueError("Use distinct simple claim IDs")
+        seen.add(key)
+        cites = claim["citations"]
+        if not isinstance(cites, list) or not cites:
+            raise ValueError("Each claim needs a nonempty list of citations")
+        count += len(cites)
+        for cite in cites:
+            if (
+                not isinstance(cite, dict)
+                or set(cite) - {"base_blob"} != {"path", "start", "end"}
+                or (
+                    "base_blob" in cite
+                    and (
+                        not isinstance(cite["base_blob"], str)
+                        or not re.fullmatch(r"[a-f0-9]{40}(?:[a-f0-9]{24})?", cite["base_blob"])
+                    )
+                )
+                or not all(type(cite[k]) is int for k in ("start", "end"))
+                or not 1 <= cite["start"] <= cite["end"]
+            ):
+                raise ValueError("Supply path, start and end for each inclusive one-based range")
+            paths.append(cite["path"])
+    if count > 4096 or not all(isinstance(p, str) for p in paths):
+        raise ValueError("Use string paths and at most 4096 citations")
+    return doc, sorted(set(paths))
+
+
+def _python_shadows(src):
+    """Conservatively block a bare target if this scope binds it another way."""
+    import ast
+    from collections import defaultdict
+
+    shadows = defaultdict(list)
+    module = ast.parse(src)
+    for statement in module.body:
+        local = isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+        span = (statement.lineno, statement.end_lineno) if local else (0, len(src))
+        for node in ast.walk(statement):
+            if isinstance(node, ast.arg):
+                shadows[node.arg].append(span)
+            elif isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+                shadows[node.id].append(span)
+            elif isinstance(node, ast.alias):
+                shadows[node.asname or node.name.split(".")[0]].append(span)
+            elif isinstance(node, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)) and node.name:
+                shadows[node.name].append(span)
+    return shadows
+
+
+def _claim_declarations(tree, src, lang):
+    """Find exact declaration bytes and guard local calls against rebinding."""
+    from bisect import bisect_right
+    from collections import defaultdict
+
+    from roam.languages.js_module_use import _binding_scope
+
+    shadows = _python_shadows(src) if lang == "python" else defaultdict(list)
+    js = lang in {"javascript", "typescript", "tsx"}
+    declarations = {}
+    root = tree.root_node
+    if js:
+        starts = [0, *(m.end() for m in re.finditer(b"\n", src))]
+    stack = [root]
+    while stack:
+        node = stack.pop()
+        stack.extend(node.named_children)
+        if js and node.type in {"identifier", "shorthand_property_identifier_pattern"}:
+            scope = _binding_scope(node)
+            if scope and scope != (root.start_byte, root.end_byte):
+                shadows[node.text.decode("utf8")].append(
+                    (bisect_right(starts, scope[0]), bisect_right(starts, scope[1]))
+                )
+            if node.parent.type == "assignment_expression" and node.parent.child_by_field_name("left") == node:
+                shadows[node.text.decode("utf8")].append((1, len(starts)))
+        if node.type not in {
+            "function_definition",
+            "function_declaration",
+            "generator_function_declaration",
+            "method_definition",
+            "method_declaration",
+            "variable_declarator",
+        }:
+            continue
+        name = node.child_by_field_name("name")
+        if name is None:
+            continue
+        # Python indexes the decorator span. JS indexes the inner declaration
+        # even when the export keyword is on a separate line.
+        if node.parent and node.parent.type == "decorated_definition":
+            node = node.parent
+        key = (name.text.decode("utf8"), node.start_point.row + 1, node.end_point.row + 1)
+        declaration = node.parent if node.parent and node.parent.type == "export_statement" else node
+        digest = hashlib.sha256(declaration.text).digest()
+        declarations[key] = None if key in declarations else digest
+    return declarations, shadows
+
+
+def _claim_source(path, body):
+    """Use only the supplied Git bytes, including Vue script positions."""
+    from roam.commands.changed_files import parse_source_with_grammar
+    from roam.index.parser import detect_language
+    from roam.index.symbols import extract_references, extract_symbols
+    from roam.languages.registry import get_extractor
+
+    language = detect_language(path)
+    if language not in {"python", "javascript", "typescript", "tsx", "vue", "php"} or b"\0" in body:
+        return None
+    tree, src, lang = parse_source_with_grammar(body, language)
+    if tree is None or tree.root_node.has_error:
+        return None
+    ex = get_extractor(lang)
+    symbols = extract_symbols(tree, src, path, ex)
+    refs = extract_references(tree, src, path, ex)
+    try:
+        declarations, shadows = _claim_declarations(tree, src, lang)
+    except (SyntaxError, UnicodeError, RecursionError):
+        return None
+    owners = []
+    for s in symbols:
+        if s["kind"] in {"function", "method"}:
+            digest = declarations.get((s["name"], s["line_start"], s["line_end"]))
+            if s.get("line_start") and s.get("line_end"):
+                owners.append((s, digest))
+    calls = [
+        r
+        for r in refs
+        if r["kind"] == "call"
+        and r.get("source_name")
+        and not r.get("python_import_module")
+        and not any(a <= r["line"] <= b for a, b in shadows.get(r["target_name"], ()))
+    ]
+    return owners, calls
+
+
+class _ClaimGraph:
+    """Bounded, per-snapshot call graph without importing working-tree modules."""
+
+    def __init__(self, versions, parse):
+        from collections import defaultdict
+
+        from roam.index.relations import resolve_references
+
+        self.spans = defaultdict(list)
+        self.digests = {}
+        self.calls = defaultdict(set)
+        self.unreadable = []
+        self.pending = defaultdict(set)
+        php_refs = []
+        methods = defaultdict(list)
+        ids = {}
+        files = {}
+        for path, oid in versions.items():
+            parsed = parse(path, oid) if oid else None
+            if parsed is None:
+                self.unreadable.append(path)
+                continue
+            owners, refs = parsed
+            by_name = defaultdict(list)
+            for s, digest in owners:
+                name = s["qualified_name"] or s["name"]
+                key = (path, name)
+                self.spans[path].append((s["line_start"], s["line_end"], key))
+                self.digests[key] = None if key in self.digests else digest
+                by_name[s["name"]].append((key, s))
+                if path.lower().endswith(".php"):
+                    i = len(ids) + 1
+                    ids[i] = key
+                    methods[s["name"]].append(
+                        dict(s, id=i, file_path=path, file_id=files.setdefault(path, len(files) + 1))
+                    )
+            for ref in refs:
+                target = ref["target_name"]
+                if path.lower().endswith(".php"):
+                    # Qualified method receivers use the shared PHP resolver.
+                    # Exclude imports, which otherwise consult on-disk files.
+                    if "\\" in target or "." in target:
+                        php_refs.append(dict(ref, source_file=path))
+                        self.pending[path, ref["source_name"]].add(target.replace(".", "\\"))
+                    continue
+                # Only a plain, unique local function can extend this path.
+                if len(by_name.get(target, ())) != 1 or ref.get("binding_import_path") or ref.get("receiver"):
+                    continue
+                dest, s = by_name[target][0]
+                source = (path, ref["source_name"])
+                if s["kind"] != "function" or s.get("parent_name") or source not in self.digests:
+                    continue
+                if ref.get("local_target_line") not in (None, s["line_start"]):
+                    continue
+                self.calls[source].add(dest)
+        if php_refs:
+            for edge in resolve_references(php_refs, methods, files):
+                source = ids[edge["source_id"]]
+                dest = ids[edge["target_id"]]
+                self.calls[source].add(dest)
+                self.pending[source].discard(dest[1])
+
+    def owner(self, path, start, end):
+        spans = sorted((b - a, key) for a, b, key in self.spans[path] if a <= start <= end <= b)
+        if not spans or (len(spans) > 1 and spans[0][0] == spans[1][0]):
+            return None
+        return spans[0][1]
+
+
+_CLAIM_CONTEXT_BUDGET = 100_000
+_CLAIM_MAX_EDGES = 3
+
+
+def _claim_context(cited, old, new):
+    """Propagate claim IDs through each PHP snapshot, counting the missing edge too."""
+    # A bit per claim lets many callers share an expansion without materializing
+    # every (claim, path) pair. Keep the two graphs separate until reporting.
+    owners = {key: ids for key, ids in cited.items() if key[0].lower().endswith(".php")}
+    ids = sorted({cid for group in owners.values() for cid in group})
+    bits = {cid: 1 << i for i, cid in enumerate(ids)}
+    seeds = {key: sum(bits[cid] for cid in group) for key, group in owners.items()}
+    hints = {}
+    # Even if expansion is cut, a direct miss in either graph takes precedence.
+    direct = 0
+    for key, mask in seeds.items():
+        if old.pending.get(key) or new.pending.get(key):
+            direct |= mask
+    affected = direct
+    limited = False
+    for graph in (old, new):
+        frontier = seeds
+        budget = _CLAIM_CONTEXT_BUDGET
+        for depth in range(_CLAIM_MAX_EDGES):
+            following = {}
+            for key, mask in sorted(frontier.items()):
+                pending = graph.pending.get(key, ())
+                calls = graph.calls.get(key, ()) if depth + 1 < _CLAIM_MAX_EDGES else ()
+                budget -= len(pending) + len(calls)
+                if budget < 0:
+                    limited = True
+                    break
+                for target in pending:
+                    hints[target] = hints.get(target, 0) | mask
+                    affected |= mask
+                for dest in calls:
+                    following[dest] = following.get(dest, 0) | mask
+            if budget < 0 or not following:
+                break
+            frontier = following
+
+    shown = sorted(hints, key=lambda n: (-hints[n].bit_count(), n))[:20]
+    contexts = [{"target": n, "ids": [cid for cid in ids if bits[cid] & hints[n]]} for n in shown]
+    exposure = {cid: "direct" if mask & direct else "indirect_only" for cid, mask in bits.items() if mask & affected}
+    summary = dict(
+        unresolved_php_targets=len(hints),
+        context_hints_omitted=len(hints) - len(shown),
+        context_claims=affected.bit_count(),
+        indirect_only_claims=(affected & ~direct).bit_count(),
+        context_search_limited=limited,
+    )
+    return contexts, exposure, summary
+
+
+def _claim_trace(old, new, seed, same_inputs):
+    """Return one shortest review witness per owner. No inferred proof reuse."""
+    queue = [(seed, [seed])]
+    seen = {seed}
+    cut = False
+    for key, chain in queue:
+        steps = [f"{p}:{q}" for p, q in chain]
+        if old.digests.get(key) is None or new.digests.get(key) is None:
+            return dict(state="unknown", reason="unresolved_owner", chain=steps)
+        if old.digests[key] != new.digests[key]:
+            return dict(state="review", reason="owner_changed" if key == seed else "callee_changed", chain=steps)
+        if old.calls[key] != new.calls[key]:
+            return dict(state="review", reason="call_targets_changed", chain=steps)
+        for dest in sorted(old.calls[key] - seen):
+            if len(chain) > _CLAIM_MAX_EDGES or len(seen) >= 2000:
+                cut = True
+                break
+            queue.append((dest, [*chain, dest]))
+            seen.add(dest)
+    if same_inputs and not cut:
+        return dict(state="unchanged_inputs", reason="same_blobs")
+    return dict(state="unknown", reason="search_limit" if cut else "outside_owner")
+
+
+def _compare_claims(raw, root):
+    from collections import Counter
+    from functools import cache
+
+    from roam.git_utils import read_revision_blobs
+
+    doc, paths = _claim_manifest(raw)
+    before, after, blobs = read_revision_blobs(root, doc["base"], doc["head"], paths)
+
+    @cache
+    def parse(path, oid):
+        return _claim_source(path, blobs[oid])
+
+    old = _ClaimGraph(before, parse)
+    new = _ClaimGraph(after, parse)
+    identical = before == after and not old.unreadable and not new.unreadable
+
+    @cache
+    def trace(seed):
+        return _claim_trace(old, new, seed, identical)
+
+    def check(c):
+        path = c["path"]
+        if before[path] is None or after[path] is None:
+            return dict(state="unknown", reason="missing_base" if before[path] is None else "missing_head")
+        if "base_blob" in c and c["base_blob"] != before[path]:
+            return dict(state="unknown", reason="base_blob_mismatch")
+        owner = old.owner(path, c["start"], c["end"])
+        if owner is None:
+            return dict(state="unknown", reason="no_unique_owner")
+        return dict(owner=owner[1], **trace(owner))
+
+    results = []
+    grouped = {}
+    cited = {}
+    counts = Counter()
+    for claim in doc["claims"]:
+        cites = [dict(c, **check(c)) for c in claim["citations"]]
+        states = {c["state"] for c in cites}
+        state = "review" if "review" in states else "unknown" if "unknown" in states else "unchanged_inputs"
+        for target in sorted({c["chain"][-1] for c in cites if c["state"] == "review"}):
+            grouped.setdefault(target, []).append(claim["id"])
+        # Keep the identities of every claimant, but resolve each owner once.
+        for key in {(c["path"], c["owner"]) for c in cites if "owner" in c}:
+            cited.setdefault(key, set()).add(claim["id"])
+        counts[state] += 1
+        counts["citations"] += len(cites)
+        counts["unresolved_citations"] += sum(c["state"] == "unknown" for c in cites)
+        results.append(dict(id=claim["id"], state=state, citations=cites))
+    contexts, exposure, coverage = _claim_context(cited, old, new)
+    for result in results:
+        if result["id"] in exposure:
+            result["unresolved_php_context"] = exposure[result["id"]]
+    unknown = counts["unknown"]
+    unresolved = counts["unresolved_citations"]
+    incomplete = sorted(set(old.unreadable + new.unreadable))
+    verdict = f"{counts['review']} claims to review, {unknown} unknown, {counts['unchanged_inputs']} with unchanged inputs. {unresolved} unresolved citations"
+    if incomplete:
+        verdict += f", {len(incomplete)} unexamined files"
+    if exposure:
+        verdict += (
+            f", unresolved PHP context for {len(exposure)} claims ({coverage['unresolved_php_targets']} targets found)"
+        )
+        if coverage["indirect_only_claims"]:
+            verdict += f" ({coverage['indirect_only_claims']} only via helpers)"
+    if coverage["context_hints_omitted"]:
+        verdict += f", {coverage['context_hints_omitted']} additional PHP targets omitted"
+    if coverage["context_search_limited"]:
+        verdict += ", context search limited"
+    summary = dict(
+        verdict=verdict,
+        partial_success=bool(unresolved or incomplete or exposure or coverage["context_search_limited"]),
+        **coverage,
+        claims=len(results),
+        citations=counts["citations"],
+        review=counts["review"],
+        unknown=unknown,
+        unchanged_inputs=counts["unchanged_inputs"],
+        unresolved_citations=unresolved,
+        files=len(paths),
+        blobs_read=len(blobs),
+        git_processes=2,
+        owners_checked=trace.cache_info().currsize,
+        review_targets=len(grouped),
+        files_parsed=parse.cache_info().currsize,
+    )
+    return json_envelope(
+        "evidence-diff",
+        summary=summary,
+        uncapped=True,
+        allow_cache=False,
+        persist_response=False,
+        include_index_metadata=False,
+        mode="claims",
+        base=doc["base"],
+        head=doc["head"],
+        claims=results,
+        context_hints=contexts,
+        review_groups=[
+            {"target": name, "ids": ids} for name, ids in sorted(grouped.items(), key=lambda x: (-len(x[1]), x[0]))
+        ],
+        scope="Review hints over supplied files and up to three call edges. Unchanged inputs cannot establish behavior.",
+        files=[dict(path=p, base=before[p], head=after[p]) for p in paths],
+        unexamined=incomplete,
+    )
+
+
+def _run_claims(filename, json_mode):
+    from roam.db.connection import find_project_root
+
+    try:
+        if filename == "-":
+            raw = click.get_binary_stream("stdin").read(1024 * 1024 + 1)
+        else:
+            with open(filename, "rb") as source:
+                raw = source.read(1024 * 1024 + 1)
+        result = _compare_claims(raw, find_project_root())
+    except (OSError, ValueError, TypeError, subprocess.SubprocessError, RecursionError) as exc:
+        detail = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
+        verdict = f"Claim comparison unavailable ({detail})"
+        result = json_envelope(
+            "evidence-diff",
+            summary=dict(verdict=verdict, state="unavailable", partial_success=True),
+            mode="claims",
+            allow_cache=False,
+            persist_response=False,
+            include_index_metadata=False,
+        )
+        click.echo(to_json(result) if json_mode else "VERDICT: " + verdict)
+        raise click.exceptions.Exit(2) from exc
+    if json_mode:
+        click.echo(to_json(result))
+        return
+    click.echo("VERDICT: " + result["summary"]["verdict"])
+    click.echo(result["scope"])
+    for hint in result["context_hints"]:
+        click.echo(f"Check PHP target {hint['target']} ({len(hint['ids'])} claims)")
+    for row in result["claims"]:
+        note = row.get("unresolved_php_context")
+        suffix = f"  unresolved PHP context ({note})" if note else ""
+        click.echo(f"{row['id']}  {row['state']}{suffix}")
+        for c in row["citations"]:
+            click.echo(f"  {c['path']}:{c['start']}-{c['end']}  {c['reason']}  " + " -> ".join(c.get("chain", [])))
+
+
 @roam_capability(
     name="evidence-diff",
     category="review",
@@ -335,13 +790,20 @@ def _build_verdict(
 @click.argument(
     "old_path",
     type=click.Path(exists=True, dir_okay=False, readable=True),
+    required=False,
 )
 @click.argument(
     "new_path",
     type=click.Path(exists=True, dir_okay=False, readable=True),
+    required=False,
+)
+@click.option(
+    "--claims",
+    metavar="MANIFEST",
+    help="Review cited functions at two pinned Git commits. Use - to read JSON from stdin.",
 )
 @click.pass_context
-def evidence_diff(ctx, old_path, new_path):
+def evidence_diff(ctx, old_path, new_path, claims=None):
     """Diff two ``ChangeEvidence`` packets.
 
     Shows hash drift, schema drift, added/removed refs, missing
@@ -350,11 +812,22 @@ def evidence_diff(ctx, old_path, new_path):
     windows, or auditing whether a fresh evidence packet has improved
     or regressed against a stored baseline.
 
+    Alternatively run roam --json evidence-diff --claims claims.json. Supply
+    full base and head commit IDs, claims with id and citations (path, start,
+    end), and optional context paths. Each line range refers to the base
+    commit. This mode reports review candidates, never permission to reuse a proof.
+
     Both packets are loaded from disk as raw JSON — older / partial
     files load cleanly and missing optional fields are treated as
     absent (not as crashes).
     """
     json_mode = ctx.obj.get("json") if ctx.obj else False
+    if claims is not None:
+        if old_path or new_path:
+            raise click.UsageError("Choose a claim manifest or two evidence packets")
+        return _run_claims(claims, json_mode)
+    if not old_path or not new_path:
+        raise click.UsageError("Supply OLD_PATH and NEW_PATH or --claims MANIFEST")
     token_budget = ctx.obj.get("budget", 0) if ctx.obj else 0
 
     # --- W607-AX: substrate-CALL marker plumbing -------------------------

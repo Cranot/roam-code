@@ -64,7 +64,9 @@ def frontend_only_project(tmp_path):
     (proj / ".gitignore").write_text(".roam/\n")
     types = proj / "frontend" / "types"
     types.mkdir(parents=True)
-    (types / "user.ts").write_text("export interface User {\n  id: number;\n  name: string;\n}\n")
+    (types / "user.ts").write_text(
+        "export interface User {\n  id: number;\n  name: string;\n}\nexport interface Account {\n  id: number;\n}\n"
+    )
     git_init(proj)
     index_in_process(proj)
     return proj
@@ -133,7 +135,8 @@ class TestApiDriftJSON:
         assert data["summary"]["state"] == "no_backend_models"
         assert data["summary"]["partial_success"] is False
         assert data["unmatched"]["backend_only"] == []
-        assert data["unmatched"]["frontend_only"] == ["User"]
+        assert data["summary"]["interfaces_total_frontend"] == 2
+        assert data["unmatched"]["frontend_only"] == ["Account", "User"]
 
     def test_json_no_frontend_interfaces_has_closed_state(self, cli_runner, backend_only_project, monkeypatch):
         monkeypatch.chdir(backend_only_project)
@@ -148,6 +151,17 @@ class TestApiDriftJSON:
 
 
 class TestApiDriftText:
+    def test_skip_does_not_sort_unmatched_names(self, cli_runner, frontend_only_project, monkeypatch):
+        from roam.commands import cmd_api_drift
+
+        def unexpected_sort(*args, **kwargs):
+            pytest.fail("The skipped text verdict needs no sorted name lists")
+
+        monkeypatch.setattr(cmd_api_drift, "sorted", unexpected_sort, raising=False)
+        result = invoke_cli(cli_runner, ["api-drift"], cwd=frontend_only_project)
+        assert result.exit_code == 0
+        assert "VERDICT: api-drift skipped" in result.output
+
     def test_verdict_line(self, cli_runner, drift_project, monkeypatch):
         monkeypatch.chdir(drift_project)
         result = invoke_cli(cli_runner, ["api-drift"], cwd=drift_project)

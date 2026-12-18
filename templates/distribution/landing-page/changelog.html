@@ -88,6 +88,22 @@
 <p>All notable changes to <a href="https://github.com/Cranot/roam-code">roam-code</a> will be documented in this file.</p>
 <p>The format is based on <a href="https://keepachangelog.com/">Keep a Changelog</a>, and this project adheres to <a href="https://semver.org/">Semantic Versioning</a>.</p>
 <h2>[Unreleased]</h2>
+<h2>[14.4.0] — 2026-12-18</h2>
+<p>A rewrite can issue the right number of refunds to the wrong accounts. Roam can compare the actual recipients, find a change behind a cited function and generate a regression test for the cases you reviewed.</p>
+<p><strong>After upgrading</strong>, run <code>roam index --force</code> once per existing project to refresh language mappings and graph edges.</p>
+<h3>Added</h3>
+<ul>
+<li><strong>Revisit earlier reviews.</strong> <code>evidence-diff --claims</code> reads cited ranges at two local Git commits, groups claims by the change they reach and reports incomplete PHP context. Include dependency files in the manifest. An unchanged input alone cannot establish behavior.</li>
+<li><strong>Check membership and outcomes.</strong> Use <code>case-table --cases</code> with a declared key, population and optional evidence fields. Compare the same IDs even when totals agree. Use <code>--emit-test</code> to generate a standalone Python regression for a complete population. The local harness supplies observations.</li>
+<li><strong>Trace a migrated field.</strong> <code>trace --field</code> connects candidate source fields, imports, schema declarations and consumers on supported source patterns. <code>uses --consumer-paths</code> follows indexed relationships beyond direct references. Verify the proposed links in source.</li>
+<li><strong>Investigate unnecessary work.</strong> <code>algo --avoidable-work</code> points to operations worth measuring. Use <code>--callee</code> to narrow the investigation. <code>algo --compression-trials</code> compares supplied measurements against your stated limits.</li>
+</ul>
+<h3>Changed</h3>
+<ul>
+<li>Improved source mapping for calls, types and declarations across PHP, JavaScript, TypeScript, Java, Python, SQL, Visual FoxPro and other supported languages. Indexing now considers changes to supported FoxPro memo companions.</li>
+<li>Related-test selection, cross-repository API comparisons and migration checks expose more detail about which inputs were examined. Review missing inputs before treating an empty result as evidence.</li>
+<li>Reused graph and source reads within analyses. Inspect the reported scope before applying a result to another revision or working tree.</li>
+</ul>
 <h2>[14.3.0] — 2026-12-17</h2>
 <p>When replacing a legacy workflow, two implementations can agree on the final total and still behave differently on the next action. Roam can now compare what happened after each step and help you choose which cases to run again.</p>
 <p><strong>After upgrading</strong>, run <code>roam index --force</code> once in each existing project to refresh definitions, call edges and type references.</p>

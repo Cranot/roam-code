@@ -3,10 +3,16 @@
 from __future__ import annotations
 
 import sqlite3
+from threading import Lock
+from weakref import WeakKeyDictionary
 
 import networkx as nx
 
 from roam.db.connection import batched_in
+
+# One live graph at most, released when its last owner drops it.
+_last_layers = WeakKeyDictionary()
+_layer_lock = Lock()
 
 
 def detect_layers(G: nx.DiGraph) -> dict[int, int]:
@@ -21,29 +27,39 @@ def detect_layers(G: nx.DiGraph) -> dict[int, int]:
     if len(G) == 0:
         return {}
 
-    # Condense cycles into super-nodes to get a DAG
-    condensation = nx.condensation(G)
-    # condensation.graph["mapping"] maps original node -> SCC index
-    node_to_scc: dict[int, int] = condensation.graph["mapping"]
+    # Commands in one process often receive the same builder graph. Its
+    # identity alone cannot establish that its edges have stayed the same.
+    # Layering depends only on the directed topology, including isolates.
+    # Restrict retention to ordinary integer-ID graphs. A view can change
+    # with its parent and arbitrary node objects could keep a graph alive.
+    if type(G) is not nx.DiGraph or hasattr(G, "_graph") or any(type(n) is not int for n in G):
+        return _compute_layers(G)
 
-    # Compute layers on the condensed DAG
-    topo_order = list(nx.topological_sort(condensation))
-    pred_map = {n: list(condensation.predecessors(n)) for n in topo_order}
-    scc_layers: dict[int, int] = {}
-    for scc_node in topo_order:
-        preds = pred_map[scc_node]
-        if not preds:
-            scc_layers[scc_node] = 0
-        else:
-            scc_layers[scc_node] = max(scc_layers[p] for p in preds) + 1
+    topology = tuple((node, *targets) for node, targets in G.adjacency())
+    with _layer_lock:
+        cached = _last_layers.get(G)
+    if cached is not None and cached[0] == topology:
+        return cached[1].copy()
 
-    # Map back to original nodes
-    layers: dict[int, int] = {}
-    for node in G.nodes:
-        scc_id = node_to_scc[node]
-        layers[node] = scc_layers[scc_id]
-
+    layers = _compute_layers(G)
+    # Only a successful computation may replace the prior result. Callers
+    # own their returned dict, so a filter or annotation cannot pollute it.
+    with _layer_lock:
+        _last_layers.clear()
+        _last_layers[G] = (topology, layers.copy())
     return layers
+
+
+def _compute_layers(G: nx.DiGraph) -> dict[int, int]:
+    """The generation of an SCC is its longest distance from any source."""
+    condensation = nx.condensation(G)
+    mapping = condensation.graph["mapping"]
+    levels = {
+        component: level
+        for level, generation in enumerate(nx.topological_generations(condensation))
+        for component in generation
+    }
+    return {node: levels[mapping[node]] for node in G}
 
 
 def find_violations(G: nx.DiGraph, layers: dict[int, int]) -> list[dict]:

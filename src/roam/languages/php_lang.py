@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from .base import LanguageExtractor
 
@@ -12,6 +12,11 @@ class _ReferenceState:
     rows: list[dict] = field(default_factory=list)
     namespace: str = ""
     aliases: dict[str, str] = field(default_factory=dict)
+    imports_app: bool = False
+    defines_app: bool = False
+    methods: dict[str, str] = field(default_factory=dict)
+    property_types: dict[str, str | None] = field(default_factory=dict)
+    has_this: bool = False
 
     def class_path(self, name: str) -> str:
         if name.startswith("\\"):
@@ -31,7 +36,7 @@ class PhpExtractor(LanguageExtractor):
     constructor promotion (PHP 8.0+), and visibility modifiers.
     """
 
-    VERSION = "1.3.0"  # Resolve named static calls, including callbacks in fluent chains.
+    VERSION = "1.5.0"  # Retain named Laravel service receivers in app(Service::class)->method().
 
     @property
     def language_name(self) -> str:
@@ -500,25 +505,93 @@ class PhpExtractor(LanguageExtractor):
     # ---- Reference extraction ----
 
     def _walk_refs(self, node, source, refs, scope_name, namespace=None):
+        if node.type == "program" or (node.type == "compound_statement" and node.parent.type == "namespace_definition"):
+            # A local function can be declared after its caller. Conservatively
+            # decline the helper throughout a block that declares its own app().
+            refs.defines_app = any(
+                child.type == "function_definition" and (self._named_child_text(child, source) or "").lower() == "app"
+                for child in node.named_children
+            )
         for child in node.children:
             # A semicolon namespace owns subsequent declarations, which are
             # siblings in the tree. Leave file-scope imports and calls alone.
             if child.type == "namespace_definition":
                 refs.namespace = self._named_child_text(child, source) or ""
                 refs.aliases.clear()
+                refs.imports_app = False
                 if child.child_by_field_name("body") is None:
                     namespace = refs.namespace
                     continue
             if self._extract_reference_that_owns_recursion(child, source, refs, scope_name):
                 continue
             new_scope = self._scope_that_preserves_reference_owner(child, source, scope_name)
+            if child.type in ("class_declaration", "trait_declaration", "enum_declaration"):
+                local = self._class_context(child, source, refs)
+                self._walk_refs(child, source, local, new_scope, namespace)
+                continue
+            context = self._receiver_context(child, refs)
             # Call resolution matches qualified owners. Class-level references
             # resolve by short name, otherwise a property can steal the edge.
             if namespace and child.type in ("method_declaration", "function_definition") and new_scope:
                 new_scope = self._nested_reference_scope(namespace, new_scope)
-                self._walk_refs(child, source, refs, new_scope)
+                self._walk_refs(child, source, context, new_scope)
             else:
-                self._walk_refs(child, source, refs, new_scope, namespace)
+                self._walk_refs(child, source, context, new_scope, namespace)
+
+    @staticmethod
+    def _receiver_context(node, refs):
+        # A non-static closure inherits its enclosing method's receiver. A
+        # static closure retains access to self::, but does not bind $this.
+        if node.type == "anonymous_class" or (node.type == "function_definition" and refs.methods):
+            return replace(refs, methods={}, property_types={}, has_this=False)
+        if node.type in ("method_declaration", "arrow_function", "anonymous_function"):
+            if refs.has_this and _find_child_type(node, "static_modifier"):
+                return replace(refs, has_this=False)
+        return refs
+
+    def _class_context(self, node, source, refs):
+        """Collect direct $this bindings once per class, regardless of declaration order."""
+        local = replace(refs, methods={}, property_types={}, has_this=True)
+        body = node.child_by_field_name("body")
+        name = self._named_child_text(node, source)
+        if body is None or not name:
+            return local
+        owner = f"{refs.namespace}\\{name}" if refs.namespace else name
+        for member in body.named_children:
+            if member.type == "method_declaration":
+                method = self._named_child_text(member, source)
+                if not method:
+                    continue
+                local.methods[method.lower()] = f"{owner}\\{method}"
+                params = member.child_by_field_name("parameters")
+                if method.lower() == "__construct" and params:
+                    for param in params.named_children:
+                        if param.type == "property_promotion_parameter":
+                            self._remember_property(param, param, source, local)
+            elif member.type == "property_declaration":
+                for prop in member.named_children:
+                    if prop.type == "property_element":
+                        self._remember_property(member, prop, source, local)
+        return local
+
+    def _remember_property(self, declaration, prop, source, refs):
+        name = self._named_child_text(prop, source)
+        if not name:
+            return
+        key = name.lstrip("$")
+        # A known property with no single named receiver must never fall
+        # through to a repository-wide method match.
+        refs.property_types[key] = None
+        node = declaration.child_by_field_name("type")
+        if node is None or _find_child_type(declaration, "static_modifier"):
+            return
+        if node.type == "optional_type":
+            node = _find_child_type(node, "named_type")
+        if node is None or node.type != "named_type" or node.has_error:
+            return
+        raw = self.node_text(node, source)
+        if raw.lower() not in ("self", "parent", "static"):
+            refs.property_types[key] = refs.class_path(raw)
 
     def _extract_reference_that_owns_recursion(self, node, source, refs, scope_name):
         """Extract terminal reference nodes whose helpers recurse into arguments."""
@@ -531,7 +604,7 @@ class PhpExtractor(LanguageExtractor):
             self._extract_trait_use(node, source, refs, scope_name)
             return True
         if ntype == "nullsafe_member_access_expression":
-            self._extract_nullsafe_read(node, source, refs, scope_name)
+            self._refs_in_skipped_expression(node, source, refs, scope_name)
             return True
         if ntype in ("member_call_expression", "nullsafe_member_call_expression"):
             self._extract_member_call(node, source, refs, scope_name)
@@ -621,7 +694,10 @@ class PhpExtractor(LanguageExtractor):
                 continue
             path = prefix + path
             # PHP keeps class, function and constant imports in different tables.
-            if not any(n.type in ("function", "const") for n in (*node.children, *child.children)):
+            kinds = {n.type for n in (*node.children, *child.children)}
+            if "function" in kinds and target.lower() == "app":
+                refs.imports_app = True
+            if "function" not in kinds and "const" not in kinds:
                 refs.aliases[target.lower()] = path.lstrip("\\")
             refs.rows.append(
                 self._make_reference(
@@ -648,94 +724,123 @@ class PhpExtractor(LanguageExtractor):
                     )
                 )
 
-    def _class_refs_in_skipped_expression(self, node, source, refs, scope_name):
-        """Recover static class names without guessing calls on unknown receivers.
+    def _refs_in_skipped_expression(self, node, source, refs, scope_name):
+        """Recover explicit owners without guessing calls on intermediate receivers.
 
         A call handler normally owns only the final call and its arguments.
         For app(Service::class)->run(), the receiver still references Service.
         Search only the subtree the handler skips, once per chain.
         """
         # A chained receiver can contain a static call inside a callback.
-        if node is None or source.find(b"::", node.start_byte, node.end_byte) < 0:
+        if node is None or (
+            source.find(b"::", node.start_byte, node.end_byte) < 0
+            and source.find(b"->", node.start_byte, node.end_byte) < 0
+        ):
             return
-        pending = [(node, scope_name)]
+        pending = [(node, scope_name, refs)]
         while pending:
-            current, owner = pending.pop()
+            current, owner, context = pending.pop()
             if current.type == "class_constant_access_expression":
-                if self._extract_class_constant_ref(current, source, refs, owner):
+                if self._extract_class_constant_ref(current, source, context, owner):
                     continue
             elif current.type == "scoped_call_expression":
                 # This walk already visits the arguments and receiver exactly once.
-                self._record_scoped_call(current, source, refs, owner, named_only=True)
+                self._record_scoped_call(current, source, context, owner, named_only=True)
+            elif current.type in ("member_call_expression", "nullsafe_member_call_expression"):
+                self._record_member_call(current, source, context, owner, named_only=True)
             owner = self._scope_that_preserves_reference_owner(current, source, owner)
-            pending.extend((child, owner) for child in reversed(current.named_children))
-
-    def _extract_nullsafe_read(self, node, source, refs, scope_name):
-        """A property read isn't a call. Preserve explicit class literals and local method receivers."""
-        self._class_refs_in_skipped_expression(node, source, refs, scope_name)
-        call = node.child_by_field_name("object")
-        if (
-            not scope_name
-            or call is None
-            or call.type not in ("member_call_expression", "nullsafe_member_call_expression")
-        ):
-            return
-        receiver = call.child_by_field_name("object")
-        name_node = call.child_by_field_name("name")
-        if (
-            receiver is None
-            or self.node_text(receiver, source) != "$this"
-            or name_node is None
-            or name_node.type != "name"
-        ):
-            return
-        # A short name alone can turn $request->user()?->id into a call
-        # to an unrelated user() elsewhere. Require a local declaration.
-        body = call.parent
-        while body is not None and body.type != "declaration_list":
-            body = body.parent
-        if body is None or body.parent is None or body.parent.type not in ("class_declaration", "trait_declaration"):
-            return
-        owner = scope_name.rpartition("\\")[0]
-        if not owner or owner.rsplit("\\", 1)[-1] != self._named_child_text(body.parent, source):
-            return
-        name = self.node_text(name_node, source)
-        if any(
-            c.type == "method_declaration" and self._named_child_text(c, source) == name for c in body.named_children
-        ):
-            refs.rows.append(
-                self._make_reference(
-                    target_name=f"{owner}\\{name}",
-                    kind="call",
-                    line=name_node.start_point[0] + 1,
-                    source_name=scope_name,
-                )
-            )
+            context = self._receiver_context(current, context)
+            pending.extend((child, owner, context) for child in reversed(current.named_children))
 
     def _extract_member_call(self, node, source, refs, scope_name):
         """Extract $obj->method() calls."""
-        self._class_refs_in_skipped_expression(node.child_by_field_name("object"), source, refs, scope_name)
-        name_node = node.child_by_field_name("name")
-        if name_node is None:
-            return
-        name = self.node_text(name_node, source)
-        refs.rows.append(
-            self._make_reference(
-                target_name=name,
-                kind="call",
-                line=node.start_point[0] + 1,
-                source_name=scope_name,
-            )
-        )
-        # Recurse into arguments
+        self._refs_in_skipped_expression(node.child_by_field_name("object"), source, refs, scope_name)
+        self._record_member_call(node, source, refs, scope_name, named_only=False)
         args = node.child_by_field_name("arguments")
         if args:
             self._walk_refs(args, source, refs, scope_name)
 
+    def _laravel_app_receiver(self, receiver, source, refs):
+        """Infer the requested service for a direct Laravel app(Service::class) call."""
+        fn = receiver.child_by_field_name("function")
+        if fn is None or fn.type not in ("name", "qualified_name") or refs.defines_app:
+            return None
+        helper = self.node_text(fn, source).lower()
+        if helper not in ("app", "\\app") or (helper == "app" and refs.imports_app):
+            return None
+        # A class literal in a factory argument alone says nothing about its
+        # return type. Require evidence of Illuminate in this namespace section.
+        if not any(path.lower().startswith("illuminate\\") for path in refs.aliases.values()):
+            return None
+        args = receiver.child_by_field_name("arguments")
+        if args is None or args.has_error or args.named_child_count != 1:
+            return None
+        arg = args.named_children[0]
+        if arg.type != "argument" or arg.named_child_count != 1:
+            return None
+        literal = arg.named_children[0]
+        if literal.type != "class_constant_access_expression":
+            return None
+        name = self._class_literal_name(literal, source)
+        return refs.class_path(name) if name else None
+
+    def _record_member_call(self, node, source, refs, scope_name, *, named_only):
+        receiver = node.child_by_field_name("object")
+        name_node = node.child_by_field_name("name")
+        if receiver is None or name_node is None or name_node.type != "name":
+            return
+        name = self.node_text(name_node, source)
+        target = None
+        while receiver.type == "parenthesized_expression" and receiver.named_child_count == 1:
+            receiver = receiver.named_children[0]
+        if receiver.type == "variable_name" and self.node_text(receiver, source) == "$this":
+            if not refs.has_this:
+                return
+            target = refs.methods.get(name.lower())
+        elif receiver.type == "function_call_expression":
+            cls = self._laravel_app_receiver(receiver, source, refs)
+            if cls:
+                target = f"{cls}\\{name}"
+        elif receiver.type == "object_creation_expression":
+            cls = next(
+                (
+                    child
+                    for child in receiver.named_children
+                    if child.type in ("name", "qualified_name", "relative_name")
+                ),
+                None,
+            )
+            if cls is not None:
+                target = f"{refs.class_path(self.node_text(cls, source))}\\{name}"
+        elif receiver.type in ("member_access_expression", "nullsafe_member_access_expression"):
+            owner = receiver.child_by_field_name("object")
+            prop = receiver.child_by_field_name("name")
+            if owner and owner.type == "variable_name" and self.node_text(owner, source) == "$this":
+                if not refs.has_this or prop is None or prop.type != "name":
+                    return
+                key = self.node_text(prop, source)
+                if key in refs.property_types:
+                    cls = refs.property_types[key]
+                    if not cls:
+                        return
+                    target = f"{cls}\\{name}"
+        if named_only and not target:
+            return
+        args = node.child_by_field_name("arguments")
+        as_callable = args is not None and _find_child_type(args, "variadic_placeholder") is not None
+        refs.rows.append(
+            self._make_reference(
+                target_name=target or name,
+                kind="reference" if as_callable else "call",
+                line=name_node.start_point[0] + 1,
+                source_name=scope_name,
+            )
+        )
+
     def _extract_scoped_call(self, node, source, refs, scope_name):
         """Extract ClassName::method() static calls."""
         scope_node = node.child_by_field_name("scope")
-        self._class_refs_in_skipped_expression(scope_node, source, refs, scope_name)
+        self._refs_in_skipped_expression(scope_node, source, refs, scope_name)
         self._record_scoped_call(node, source, refs, scope_name, named_only=False)
         args = node.child_by_field_name("arguments")
         if args:
@@ -753,6 +858,12 @@ class PhpExtractor(LanguageExtractor):
         if scope_node.type in ("name", "qualified_name", "relative_name"):
             owner = refs.class_path(self.node_text(scope_node, source))
             name = f"{owner}.{name}"
+        elif (
+            scope_node.type == "relative_scope"
+            and self.node_text(scope_node, source).lower() == "self"
+            and name.lower() in refs.methods
+        ):
+            name = refs.methods[name.lower()]
         elif named_only or as_callable or scope_node.type != "relative_scope":
             return
         refs.rows.append(
@@ -763,6 +874,15 @@ class PhpExtractor(LanguageExtractor):
                 source_name=scope_name,
             )
         )
+
+    def _class_literal_name(self, node, source):
+        """Return the written class name in a literal X::class, excluding dynamic and relative scopes."""
+        children = node.children
+        if not children or children[0].type not in ("name", "qualified_name"):
+            return None
+        if children[-1].type != "name" or self.node_text(children[-1], source) != "class":
+            return None
+        return self.node_text(children[0], source)
 
     def _extract_class_constant_ref(self, node, source, refs, scope_name) -> bool:
         """Extract the ``ClassName::class`` constant-expression reference.
@@ -794,19 +914,9 @@ class PhpExtractor(LanguageExtractor):
         recursing into this node); returns False for every other form so the
         walk proceeds untouched.
         """
-        children = node.children
-        if not children:
+        target = self._class_literal_name(node, source)
+        if not target:
             return False
-        const_node = children[-1]
-        # Fire ONLY on the magic `::class` constant, never `X::SOME_CONST`.
-        if const_node.type != "name" or self.node_text(const_node, source) != "class":
-            return False
-        scope_node = children[0]
-        # `relative_scope` covers self/static/parent; anything that isn't a
-        # static class name (e.g. a variable for `$obj::class`) is skipped.
-        if scope_node.type not in ("name", "qualified_name"):
-            return False
-        target = self.node_text(scope_node, source)
         short = target.rsplit("\\", 1)[-1] if "\\" in target else target
         if not short:
             return False
@@ -841,7 +951,7 @@ class PhpExtractor(LanguageExtractor):
             self._walk_refs(args, source, refs, scope_name)
         else:
             # Some PHP grammars leave constructor arguments unlabelled.
-            self._class_refs_in_skipped_expression(_find_child_type(node, "arguments"), source, refs, scope_name)
+            self._refs_in_skipped_expression(_find_child_type(node, "arguments"), source, refs, scope_name)
 
     def _extract_function_call(self, node, source, refs, scope_name):
         """Extract free function calls like helper(), view(), etc."""
@@ -851,7 +961,7 @@ class PhpExtractor(LanguageExtractor):
         name = self.node_text(fn_node, source)
         # Skip variable function calls like $callback()
         if name.startswith("$"):
-            self._class_refs_in_skipped_expression(node, source, refs, scope_name)
+            self._refs_in_skipped_expression(node, source, refs, scope_name)
             return
         short = name.rsplit("\\", 1)[-1] if "\\" in name else name
         refs.rows.append(

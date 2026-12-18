@@ -18,6 +18,7 @@ behind a recommendation before deciding what ships.
 
 **[Connect your agent](#connect-your-agent)** · **[Try the CLI](#terminal)** ·
 [See a result without installing](#why-roam-is-different) ·
+[Compare a rewrite](#did-the-rewrite-change-who-gets-a-refund) ·
 [Review a change](#check-the-work-after-an-edit) · [Docs](https://roam-code.com/docs/)
 
 <sub>Free under Apache 2.0 · No account or API key for local analysis · Static checks run without model calls</sub>
@@ -221,6 +222,48 @@ For `roam_algo` over MCP, choose the [`review` preset](#mcp-server) and
 restart the server. The default `core` preset omits it.
 [Algorithm checks](https://roam-code.com/docs/command-reference#algorithm-choices)
 · [Detector limits](docs/concepts/detector-evidence.md)
+
+### Did the rewrite change who gets a refund?
+
+A team moves a refund rule into a helper. The public function still has
+the same signature, and the test still counts one refund. Look at who
+receives it.
+
+| Account | Original | Rewrite |
+| --- | --- | --- |
+| A | Refund | Keep payment |
+| B | Keep payment | Refund |
+| **Refunds** | **1** | **1** |
+
+**Two decisions changed.** Roam can help an agent find the edited helper,
+compare the decisions by account ID and turn the example into a regression
+test. Your harness runs the two implementations and supplies the observations.
+
+[Run the example with two local commits](https://roam-code.com/docs/command-reference#review-claims)
+· [Give the task to an agent](https://roam-code.com/docs/agent-contract#review-claims)
+
+| What you have | What to run | What to inspect |
+| --- | --- | --- |
+| Source ranges cited in earlier reviews | `roam --json evidence-diff --claims ../claims.json` | Group claims that lead to the same change. Check unresolved dependencies before reusing a result. |
+| Observations keyed by account ID | `roam --json --budget 0 case-table refunds.py:refund --cases ../cases.json --emit-test` | Inspect the changed IDs and the generated Python test. Run it on a fresh capture after the fix. |
+| An expensive operation on a rarely used path | `roam algo --avoidable-work src/report.py` | Check whether the work can move behind a decision without changing effects. Measure the whole operation. |
+
+The examples use the CLI. Replace sample paths with your own.
+The [claim format](docs/concepts/verification-evidence.md#review-many-source-citations-across-two-commits)
+uses local Git objects. The [case comparison](docs/concepts/detector-evidence.md#compare-the-same-inputs-across-two-implementations)
+uses an indexed function and a declared population. Missing observations
+stay unknown. A passing test covers the inputs you supplied.
+
+### Trace a field across a migration
+
+A database flag can drive both a disabled button and a column in an export.
+To investigate a mismatch, start from the original field and the proposed
+destination. In a tree containing the relevant sources and schema, try
+`roam --json trace --field PAPERS.USED app.docs.has_rows` with your own names.
+
+[Follow the field across FoxPro, PHP, SQL and Vue](docs/concepts/detector-evidence.md#trace-a-migrated-field-to-a-screen-or-export).
+Check each suggested link against the code, then run the same case through
+the screen and export. Static links alone cannot tell you what a user saw.
 
 ### Check the work after an edit
 
@@ -679,6 +722,11 @@ the maintained workflow.
 <a id="v132-released-2026-05-16--evidence-freshness--resolution-disclosure"></a>
 <a id="v131-released-2026-05-15--pattern-2-propagation--shared-yaml-helper--3-flagship-silent-fallback-seals"></a>
 <a id="v130-released-2026-05-13--agent-os-substrate--laravel-idioms--vue-sfc"></a>
+
+**In 14.4** you can [compare a rewrite by ID](#did-the-rewrite-change-who-gets-a-refund),
+[follow a field to a screen or export](#trace-a-field-across-a-migration)
+and [look for work a decision could prevent](docs/concepts/detector-evidence.md#check-whether-a-decision-could-prevent-work).
+After upgrading, run `roam index --force` once per existing project.
 
 Read the [changelog](CHANGELOG.md) for released changes and the `Unreleased`
 section for work awaiting a release. A source checkout may be ahead of the

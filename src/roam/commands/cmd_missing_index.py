@@ -1619,6 +1619,7 @@ def _count_missing_index_confidence(findings: list[dict]) -> defaultdict[str, in
 
 def _name_missing_index_scan_state(
     migration_count: int,
+    source_count: int,
     total_findings: int,
     by_confidence: defaultdict[str, int],
 ) -> tuple[str, bool, str]:
@@ -1632,6 +1633,8 @@ def _name_missing_index_scan_state(
                 "missing-index detection requires Laravel-style migration files)"
             ),
         )
+    if source_count == 0:
+        return "no_source_files", True, "0 PHP source files to check against migration indexes"
     if total_findings == 0:
         return "scanned", False, "No missing indexes detected"
 
@@ -2161,6 +2164,7 @@ def missing_index_cmd(ctx, limit, confidence_filter, table_filter, persist):
         # the no-input scenario from consumers.
         state, partial_success, verdict_floor_str = _name_missing_index_scan_state(
             len(migration_paths),
+            len(source_paths),
             total_findings,
             by_confidence,
         )
@@ -2182,6 +2186,9 @@ def missing_index_cmd(ctx, limit, confidence_filter, table_filter, persist):
             default={"state": "DEGRADED", "scanned": 0},
             warning_bucket=_w607dx_warnings_out,
         )
+
+        if state == "no_source_files" and _score_dict["state"] == "NO_MISSING_INDEX":
+            _score_dict = {**_score_dict, "state": "NO_SOURCE_FILES"}
 
         # W607-DX -- compute_predicate boundary. Rollup metrics dict
         # surfacing aggregate dimensions (total_count / by_kind /

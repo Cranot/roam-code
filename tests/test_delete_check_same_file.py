@@ -50,6 +50,37 @@ def _run_case(case: dict, cli_runner, project_factory, monkeypatch) -> dict:
     return parse_json_output(result, "delete-check")
 
 
+@pytest.mark.parametrize(
+    "code,expected",
+    [
+        ({}, ("BREAK-RISK", "1 surviving reachable code reference(s)")),
+        ({"reachable": False}, ("LIKELY-SAFE", "1 reference(s) only in unreachable code")),
+    ],
+)
+def test_code_verdict_avoids_unused_test_and_doc_scans(code, expected):
+    from roam.commands.cmd_delete_check import _verdict
+
+    class Survivor(dict):
+        reads = 0
+
+        def __getitem__(self, key):
+            if key == "surface":
+                self.reads += 1
+            return super().__getitem__(key)
+
+    rows = [Survivor(surface="test"), Survivor(surface="code", **code), Survivor(surface="docs")]
+    assert _verdict(rows) == expected
+    assert [row.reads for row in rows] == [1, 1, 1]
+
+
+def test_noncode_verdict_preserves_specific_counts_and_unknown_surfaces():
+    from roam.commands.cmd_delete_check import _verdict
+
+    rows = [{"surface": surface} for surface in ("test", "docs", "test", "other")]
+    assert _verdict(rows) == ("LIKELY-SAFE", "2 test / 1 doc reference(s)")
+    assert _verdict(rows[-1:]) == ("LIKELY-SAFE", "1 reference(s) in non-code surfaces")
+
+
 def test_live_same_file_caller_makes_deletion_unsafe(cli_runner, project_factory, monkeypatch):
     """A surviving caller in the edited file must block deletion."""
     expected = CASES["same_file_live_caller"]

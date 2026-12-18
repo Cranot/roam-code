@@ -402,6 +402,69 @@ def test_staged_paths_use_exact_index_matches(project_factory, cli_runner, stage
     assert data["test_files"] == (["tests/test_known.py"] if stage_known else [])
 
 
+def test_staged_tests_survive_missing_index_and_keep_helpers_separate(mixed_tests, cli_runner):
+    files = {
+        "tests/orders.test.ts": "it('saves', () => {})\n",
+        "tests/Feature/OrderTest.php": "<?php class OrderTest { function testSave() {} }\n",
+        "tests/Support/Writer.php": "<?php class Writer {}\n",
+        "tests/helpers.ts": "export const id = 1\n",
+        "tests/test_lost.py": "def test_lost(): pass\n",
+    }
+    for path, body in files.items():
+        file = mixed_tests / path
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text(body, encoding="utf-8")
+    subprocess.run(["git", "add", "--", *files], check=True)
+    (mixed_tests / "tests/test_lost.py").unlink()
+    result = invoke_cli(cli_runner, ["--json", "affected-tests", "--staged"])
+    assert result.exit_code == 0, result.output
+    data = json.loads(result.stdout)
+    assert data["test_files"] == ["tests/Feature/OrderTest.php", "tests/orders.test.ts"]
+    assert data["summary"]["changed_test"] == 2
+    assert data["summary"]["partial_success"]
+    assert data["summary"]["unindexed_staged_files"] == 5
+    assert "2 test candidates" in data["summary"]["verdict"]
+    assert all(t["kind"] == "CHANGED_TEST" and t["hops"] == 0 and t["via"] for t in data["tests"])
+    assert {r["file"]: r["reason"] for r in data["staged_test_reviews"]} == {
+        "tests/Support/Writer.php": "support_or_unclassified",
+        "tests/helpers.ts": "support_or_unclassified",
+        "tests/test_lost.py": "unavailable",
+    }
+    assert data["unknown_runner_files"] == ["tests/Feature/OrderTest.php"]
+    text = invoke_cli(cli_runner, ["affected-tests", "--staged"]).stdout
+    assert "CHANGED_TEST" in text and "tests/test_lost.py" in text
+    commands = invoke_cli(cli_runner, ["affected-tests", "--staged", "--command"]).stdout
+    assert "vitest" in commands and "orders.test.ts" in commands
+    assert "helpers.ts" not in commands and "test_lost.py" not in commands
+
+
+def test_staged_deletion_excludes_restored_file_from_graph_candidates(mixed_tests, cli_runner):
+    # A removed Git path can still exist in the working tree.
+    subprocess.run(["git", "rm", "--cached", "--", "test_main.py"], check=True)
+    (mixed_tests / "main.py").write_text("def transform(): return 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "--", "main.py"], check=True)
+    data = json.loads(invoke_cli(cli_runner, ["--json", "affected-tests", "--staged"]).stdout)
+    assert data["summary"]["partial_success"]
+    assert data["test_files"] == data["test_commands"] == []
+    assert data["staged_test_reviews"] == [{"file": "test_main.py", "reason": "deleted"}]
+
+
+def test_staged_test_precedes_graph_expansion_and_bounds_review_list(mixed_tests, cli_runner):
+    for path in ["main.py", "storage.ts", "storage.test.ts"]:
+        with (mixed_tests / path).open("a", encoding="utf-8") as handle:
+            handle.write("\n")
+    (mixed_tests / "tests").mkdir()
+    for i in range(10):
+        (mixed_tests / "tests" / f"helper{i}.ts").write_text("export const id = 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "--", "main.py", "storage.ts", "storage.test.ts", "tests"], check=True)
+    data = json.loads(invoke_cli(cli_runner, ["--json", "affected-tests", "--staged"]).stdout)
+    assert data["test_files"] == ["storage.test.ts", "test_main.py"]
+    assert [t["kind"] for t in data["tests"]] == ["CHANGED_TEST", "DIRECT"]
+    assert data["summary"]["staged_test_reviews"] == 10
+    assert data["summary"]["staged_test_reviews_omitted"] == 2
+    assert len(data["staged_test_reviews"]) == 8
+
+
 def test_affected_tests_git_read_failure_is_distinct_from_empty(mixed_tests, cli_runner):
     # Break only this disposable project's Git index. Roam's SQLite index remains intact.
     (mixed_tests / ".git/index").write_bytes(b"invalid index")

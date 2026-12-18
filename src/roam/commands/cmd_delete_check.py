@@ -802,12 +802,12 @@ def _verdict(survivors: list[dict]) -> tuple[str, str]:
         return _validate_verdict("SAFE"), "no surviving references"
     code = [m for m in survivors if m["surface"] in ("code",)]
     reachable = [m for m in code if m.get("reachable", True)]
-    test = [m for m in survivors if m["surface"] == "test"]
-    docs = [m for m in survivors if m["surface"] == "docs"]
     if reachable:
         return _validate_verdict("BREAK-RISK"), f"{len(reachable)} surviving reachable code reference(s)"
     if code:
         return _validate_verdict("LIKELY-SAFE"), f"{len(code)} reference(s) only in unreachable code"
+    test = [m for m in survivors if m["surface"] == "test"]
+    docs = [m for m in survivors if m["surface"] == "docs"]
     if test or docs:
         return _validate_verdict("LIKELY-SAFE"), f"{len(test)} test / {len(docs)} doc reference(s)"
     return _validate_verdict("LIKELY-SAFE"), f"{len(survivors)} reference(s) in non-code surfaces"

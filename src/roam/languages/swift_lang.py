@@ -6,6 +6,8 @@ from .generic_lang import GenericExtractor
 class SwiftExtractor(GenericExtractor):
     """Swift dedicated extractor (Tier 1)."""
 
+    VERSION = "1.1.0"
+
     def __init__(self):
         super().__init__(language="swift")
 
@@ -16,6 +18,79 @@ class SwiftExtractor(GenericExtractor):
     @property
     def file_extensions(self) -> list[str]:
         return [".swift"]
+
+    def _local_functions(self, root, source):
+        """Admit only unique file-level functions without competing bindings."""
+        declared = set()
+        excluded = set()
+        for node in self._iter_all_descendants(root):
+            if node.type not in ("simple_identifier", "type_identifier"):
+                continue
+            parent = node.parent
+            if parent.type == "call_expression" and parent.named_child(0) == node:
+                continue
+            name = self.node_text(node, source)
+            if (
+                parent.type == "function_declaration"
+                and parent.parent == root
+                and parent.child_by_field_name("name") == node
+                and name not in declared
+            ):
+                declared.add(name)
+            else:
+                # Conservative, even an unrelated use can mask an overload,
+                # method, closure parameter or local binding of this name.
+                excluded.add(name)
+        return declared - excluded
+
+    def _walk_refs(self, node, source, refs, scope_name, local_functions=None):
+        if local_functions is None:
+            local_functions = self._local_functions(node, source)
+        for child in node.named_children:
+            scope = scope_name
+            if child.type == "import_declaration":
+                path = self._find_child_text(child, source, "identifier")
+                if path and not child.has_error:
+                    refs.append(
+                        self._make_reference(
+                            target_name=path.rsplit(".", 1)[-1],
+                            kind="import",
+                            import_path=path,
+                            line=child.start_point[0] + 1,
+                            source_name=scope,
+                        )
+                    )
+                continue
+            if child.type == "call_expression":
+                # Swift uses call_expression for both f(x) and array[x].
+                # Keep nested argument calls even on an unknown receiver.
+                callee = child.named_child(0)
+                suffix = child.named_child(1)
+                if (
+                    scope
+                    and callee is not None
+                    and callee.type == "simple_identifier"
+                    and self.node_text(callee, source) in local_functions
+                    and suffix is not None
+                    and suffix.type == "call_suffix"
+                    and source[suffix.start_byte : suffix.start_byte + 1] == b"("
+                    and not child.has_error
+                ):
+                    refs.append(
+                        self._make_reference(
+                            target_name=self.node_text(callee, source),
+                            kind="call",
+                            line=callee.start_point[0] + 1,
+                            source_name=scope,
+                        )
+                    )
+            elif kind := self._classify_node(child):
+                name = self._get_name(child, source)
+                if name:
+                    scope = f"{scope}.{name}" if scope else name
+                    if kind in ("class", "interface", "struct"):
+                        self._extract_inheritance_refs(child, source, refs, scope)
+            self._walk_refs(child, source, refs, scope, local_functions)
 
     def _classify_node(self, node) -> str | None:
         if node.type == "protocol_declaration":

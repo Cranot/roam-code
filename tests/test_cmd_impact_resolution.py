@@ -102,6 +102,38 @@ def test_impact_keeps_indirect_refs_around_unreadable_files(cli_runner, tmp_path
         assert any("django.mo" in message for message in data["warnings_out"])
 
 
+def test_impact_uses_read_only_reverse_view_with_same_capped_order(cli_runner, project_factory, monkeypatch):
+    """The first caller and full total must survive skipping the graph copy."""
+    from copy import deepcopy
+
+    import networkx as nx
+
+    from roam.commands import cmd_impact
+
+    project = project_factory(
+        {"api.py": "def pay(): pass\ndef zebra(): pay()\ndef alpha(): pay()\ndef outer(): alpha()\n"}
+    )
+    observed = []
+    collect = cmd_impact._collect_dependents
+
+    def observe(graph, reverse, target, *args, **kwargs):
+        observed.append((graph, reverse, target, deepcopy(graph)))
+        return collect(graph, reverse, target, *args, **kwargs)
+
+    monkeypatch.setattr(cmd_impact, "_collect_dependents", observe)
+    result = invoke_cli(cli_runner, ["impact", "pay", "--max-callers", "1"], cwd=project, json_mode=True)
+    data = parse_json_output(result, "impact")
+    ((graph, reverse, target, before),) = observed
+    copied = before.reverse()
+    first = next(copied.successors(target))
+    assert data["direct_dependents"]["call"][0]["name"] == before.nodes[first]["name"]
+    assert data["displayed"] == 1 and data["total"] == 3 and data["cap_applied"]
+    assert data["summary"]["state"] == "caller_cap"
+    assert list(reverse.edges) == list(copied.edges)
+    assert nx.utils.graphs_equal(graph, before)
+    assert nx.is_frozen(reverse)
+
+
 def test_impact_partial_flags_agree_without_a_git_commit(cli_runner, tmp_path):
     """A usable direct edge can coexist with unknown index freshness."""
     subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
@@ -116,6 +148,88 @@ def test_impact_partial_flags_agree_without_a_git_commit(cli_runner, tmp_path):
     assert data["_meta"]["index_state"] == "unknown"
     assert data["summary"]["partial_success"] is True
     assert data["partial_success"] is True
+
+
+@pytest.fixture(scope="module")
+def typed_callers(tmp_path_factory):
+    root = tmp_path_factory.mktemp("impact_typed_callers")
+    (root / ".gitignore").write_text(".roam/\n")
+    (root / "Worker.php").write_text(r"<?php namespace Lib; class Worker { function process() {} }")
+    (root / "Clients.php").write_text(
+        r"""<?php namespace App;
+use Lib\Worker;
+class First {
+    private Worker $worker;
+    function run() { $this->worker->process(); }
+}
+class Second {
+    function __construct(private Worker $worker) {}
+    function run() { $this->worker->process(); }
+}
+class processTest {}
+"""
+    )
+    (root / "runTest.cls").write_text("public class runTest {}")
+    git_init(root)
+    output, status = index_in_process(root)
+    assert status == 0, output
+    return root
+
+
+def test_impact_php_method_callers_retain_exact_followup_targets(cli_runner, typed_callers):
+    def impact(target):
+        result = invoke_cli(cli_runner, ["impact", target], cwd=typed_callers, json_mode=True)
+        assert result.exit_code == 0, result.output
+        return parse_json_output(result, "impact")
+
+    data = impact(r"Worker.php:Lib\Worker\process")
+    rows = data["direct_dependents"]["call"]
+    assert sorted(row["name"] for row in rows) == [r"App\First\run", r"App\Second\run"]
+    for row in rows:
+        followup = impact(f"{row['file']}:{row['name']}")
+        assert followup["resolution"] == "symbol"
+        assert followup["symbol"] == row["name"]
+    assert impact("Clients.php:run")["summary"]["state"] == "ambiguous"
+
+
+def test_impact_php_methods_do_not_suggest_salesforce_tests(cli_runner, typed_callers):
+    result = invoke_cli(cli_runner, ["impact", r"Worker.php:Lib\Worker\process"], cwd=typed_callers, json_mode=True)
+    data = parse_json_output(result, "impact")
+    assert data["sf_convention_tests"] == []
+    assert data["summary"]["sf_convention_tests"] == 0
+
+
+def test_impact_salesforce_test_lookup_uses_owners_and_batches_queries():
+    import sqlite3
+    from contextlib import closing
+
+    import networkx as nx
+
+    from roam.commands.cmd_impact import _collect_dependents
+
+    graph = nx.DiGraph()
+    graph.add_node(0, kind="class", name="Job", file_path="Job.cls")
+    for i in range(1, 21):
+        graph.add_node(i, kind="method", name="run", qualified_name=f"Runner{i}.run", file_path=f"Runner{i}.cls")
+        graph.add_edge(i, 0, kind="call")
+
+    with closing(sqlite3.connect(":memory:")) as conn:
+        conn.row_factory = sqlite3.Row
+        conn.executescript(
+            """
+            CREATE TABLE files (id INTEGER, path TEXT, language TEXT);
+            CREATE TABLE symbols (file_id INTEGER, name TEXT, kind TEXT);
+            INSERT INTO files VALUES (1, 'JobTest.cls', 'apex'), (2, 'Runner1_Test.cls', 'apex'),
+                                     (3, 'runTest.cls', 'apex'), (4, 'Runner2Test.php', 'php');
+            INSERT INTO symbols VALUES (1, 'JobTest', 'class'), (2, 'Runner1_Test', 'class'),
+                                       (3, 'runTest', 'class'), (4, 'Runner2Test', 'class');
+            """
+        )
+        statements = []
+        conn.set_trace_callback(statements.append)
+        _, _, _, _, tests, _ = _collect_dependents(graph, graph.reverse(), 0, conn)
+    assert tests == {"JobTest.cls", "Runner1_Test.cls"}
+    assert len(statements) == 1
 
 
 @pytest.fixture(scope="module")

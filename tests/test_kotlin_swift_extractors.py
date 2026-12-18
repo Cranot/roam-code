@@ -95,6 +95,57 @@ class TestKotlinExtractor:
 
 
 class TestSwiftExtractor:
+    def test_swift_imports_include_attributes_and_scoped_names(self):
+        source = (
+            "import Core\n"
+            "@testable import Library\n"
+            "import struct Shapes.Point\n"
+            "// import Comment\n"
+            'let example = "import Text"\n'
+        )
+        _, refs = _parse_and_extract(source, "swift", "imports.swift")
+        assert [(r["target_name"], r["import_path"], r["line"]) for r in refs if r["kind"] == "import"] == [
+            ("Core", "Core", 1),
+            ("Library", "Library", 2),
+            ("Point", "Shapes.Point", 3),
+        ]
+
+    def test_swift_direct_calls_preserve_scope_without_guessing_receiver_or_subscript(self):
+        source = (
+            "struct Reader {\n"
+            "  init() { configure() }\n"
+            "  func run() {\n"
+            "    client.send(build())\n"
+            "    let _ = entries[index()]\n"
+            "    consume(value: parse())\n"
+            '    let _ = "fake()" // ignored()\n'
+            "  }\n"
+            "}\n"
+            "func build() {}\n"
+            "func configure() {}\n"
+            "func index() -> Int { 0 }\n"
+            "func parse() -> Int { 1 }\n"
+            "func consume(value: Int) {}\n"
+        )
+        _, refs = _parse_and_extract(source, "swift", "reader.swift")
+        assert [(r["source_name"], r["target_name"], r["line"]) for r in refs if r["kind"] == "call"] == [
+            ("Reader.init", "configure", 2),
+            ("Reader.run", "build", 4),
+            ("Reader.run", "index", 5),
+            ("Reader.run", "consume", 6),
+            ("Reader.run", "parse", 6),
+        ]
+
+    def test_swift_skips_external_overloaded_and_shadowed_targets(self):
+        source = (
+            "func format(_ x: String) {}\n"
+            "func format(_ x: Int) {}\n"
+            "func done() {}\n"
+            "func run(done: () -> Void) { format(1); external(); done() }\n"
+        )
+        _, refs = _parse_and_extract(source, "swift", "overloads.swift")
+        assert not [r for r in refs if r["kind"] == "call"]
+
     def test_swift_protocol_struct_enum_constructor_and_properties(self):
         source = (
             "protocol Walkable {}\n"

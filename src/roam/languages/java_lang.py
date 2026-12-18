@@ -11,6 +11,8 @@ _INHERITANCE_NODE_TYPES = frozenset({"superclass", "super_interfaces", "extends_
 class JavaExtractor(LanguageExtractor):
     """Java symbol and reference extractor."""
 
+    VERSION = "1.1.0"
+
     @property
     def language_name(self) -> str:
         return "java"
@@ -463,6 +465,52 @@ class JavaExtractor(LanguageExtractor):
                 )
                 break
 
+    def _local_factory_owner(self, receiver, call, method, source):
+        """Recognize create().draw() only with unambiguous declarations in this class."""
+        if receiver.type != "method_invocation" or receiver.child_by_field_name("object") is not None:
+            return None
+        for invocation in (receiver, call):
+            args = invocation.child_by_field_name("arguments")
+            if args is None or args.named_child_count or invocation.has_error:
+                return None
+        body = call.parent
+        while body is not None and body.type != "class_body":
+            body = body.parent
+        if body is None or body.parent.type != "class_declaration":
+            return None
+        owner = body.parent
+        if owner.child_by_field_name("type_parameters") is not None or owner.parent.type != "program":
+            return None
+        factory_node = receiver.child_by_field_name("name")
+        owner_node = owner.child_by_field_name("name")
+        if factory_node is None or owner_node is None:
+            return None
+        factory = self.node_text(factory_node, source)
+        owner_name = self.node_text(owner_node, source)
+        found = set()
+        for member in body.named_children:
+            name = member.child_by_field_name("name")
+            if member.type != "method_declaration" or name is None:
+                continue
+            key = self.node_text(name, source)
+            if key not in (factory, method):
+                continue
+            params = member.child_by_field_name("parameters")
+            if key in found or params is None or params.named_child_count or member.has_error:
+                return None
+            if key == factory:
+                result = member.child_by_field_name("type")
+                if (
+                    member.child_by_field_name("type_parameters") is not None
+                    or member.child_by_field_name("dimensions") is not None
+                    or result is None
+                    or result.type != "type_identifier"
+                    or self.node_text(result, source) != owner_name
+                ):
+                    return None
+            found.add(key)
+        return owner_name if found == {factory, method} else None
+
     def _extract_method_call(self, node, source, refs, scope_name):
         name_node = node.child_by_field_name("name")
         obj_node = node.child_by_field_name("object")
@@ -470,17 +518,26 @@ class JavaExtractor(LanguageExtractor):
             return
         name = self.node_text(name_node, source)
         if obj_node:
-            name = f"{self.node_text(obj_node, source)}.{name}"
+            owner = self._local_factory_owner(obj_node, node, name, source)
+            name = f"{owner or self.node_text(obj_node, source)}.{name}"
 
         refs.append(
             self._make_reference(
                 target_name=name,
                 kind="call",
-                line=node.start_point[0] + 1,
+                line=name_node.start_point[0] + 1,
                 source_name=scope_name,
             )
         )
-        # Recurse into arguments
+        # The receiver can also execute a constructor, a factory or
+        # another call. Visit it once, separately from this call's arguments.
+        if obj_node:
+            if obj_node.type == "method_invocation":
+                self._extract_method_call(obj_node, source, refs, scope_name)
+            elif obj_node.type == "object_creation_expression":
+                self._extract_new(obj_node, source, refs, scope_name)
+            else:
+                self._walk_refs(obj_node, source, refs, scope_name)
         args = node.child_by_field_name("arguments")
         if args:
             self._walk_refs(args, source, refs, scope_name)

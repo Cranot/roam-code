@@ -2187,6 +2187,175 @@ def _separator_digest(literal: bytes) -> str:
     return hashlib.sha256(literal).hexdigest()
 
 
+def _collection_input(value):
+    """Recognize the direct collection that bounds the outer traversal."""
+    if isinstance(value, ast.Call) and value.args:
+        value = value.args[0]
+    if isinstance(value, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+        value = value.generators[0].iter
+    if (
+        isinstance(value, ast.Call)
+        and isinstance(value.func, ast.Attribute)
+        and value.func.attr in {"keys", "items", "values"}
+    ):
+        value = value.func.value
+    return value.id if isinstance(value, ast.Name) else None
+
+
+def _work_gate(suite, assignment, first, last):
+    """Find a simple decision that dominates every observed read in this suite."""
+    for gate in suite:
+        if (gate.lineno, gate.col_offset) > first:
+            break
+        if gate.lineno <= assignment.end_lineno:
+            continue
+        if isinstance(gate, ast.If):
+            condition = gate.test
+            if (condition.end_lineno, condition.end_col_offset) <= first and last < (
+                gate.body[-1].end_lineno,
+                gate.body[-1].end_col_offset,
+            ):
+                kind = "branch_only"
+            elif (
+                (gate.end_lineno, gate.end_col_offset) <= first
+                and not gate.orelse
+                and len(gate.body) == 1
+                and isinstance(gate.body[0], ast.Return)
+            ):
+                kind = "early_exit"
+            else:
+                continue
+            needs_true = kind == "branch_only"
+        elif isinstance(gate, (ast.Assign, ast.Return)) and isinstance(gate.value, ast.BoolOp):
+            rhs = gate.value.values[1]
+            if last >= (gate.value.end_lineno, gate.value.end_col_offset) or first < (rhs.lineno, rhs.col_offset):
+                continue
+            condition = gate.value.values[0]
+            needs_true = isinstance(gate.value.op, ast.And)
+            kind = "short_circuit"
+        else:
+            continue
+        if isinstance(condition, ast.UnaryOp) and isinstance(condition.op, ast.Not):
+            condition = condition.operand
+            needs_true = not needs_true
+        if isinstance(condition, ast.Name) and condition.id != assignment.targets[0].id:
+            return gate, condition, kind, needs_true
+    return None
+
+
+def branch_only_work(tree: ast.Module, callee: str | None = None):
+    """Eager local assignments with visible reads gated by a branch or early return.
+
+    Account for the whole function, including references in closures and
+    rebinding. A candidate is a reason to compare both outcomes, never a
+    license to reorder a call. A requested spelling adds no purity evidence.
+    """
+    eager = {"sorted", "list", "tuple", "dict", "set", "frozenset", "sum", "min", "max"}
+    eager.difference_update(_bound_name(n) for n in tree.body)
+    eager.difference_update(
+        _bound_name(x) for n in tree.body for x in ast.iter_child_nodes(n) if isinstance(x, (ast.Name, ast.alias))
+    )
+    for fn in ast.walk(tree):
+        if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        reads = defaultdict(list)
+        writes = defaultdict(list)
+        blocked = set()
+        parents = {}
+        assignments = []
+        todo = [fn]
+        while todo:
+            node = todo.pop()
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)) and node is not fn:
+                # A deferred read could run after the apparent last use.
+                blocked.update(n.id for n in ast.walk(node) if isinstance(n, ast.Name))
+                blocked.add(getattr(node, "name", None))
+                continue
+            if isinstance(node, ast.Name):
+                (reads if isinstance(node.ctx, ast.Load) else writes)[node.id].append(node)
+            elif (binding := _bound_name(node)) is not None:
+                blocked.add(binding)
+            elif isinstance(node, (ast.Global, ast.Nonlocal)):
+                blocked.update(node.names)
+            elif isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+                assignments.append(node)
+            for child in ast.iter_child_nodes(node):
+                parents[child] = node
+                todo.append(child)
+
+        for assignment in assignments:
+            value = assignment.value
+            name = assignment.targets[0].id
+            uses = reads[name]
+            if name in blocked or len(writes[name]) != 1 or not uses:
+                continue
+            if not callee and isinstance(value, (ast.ListComp, ast.SetComp, ast.DictComp)):
+                basis = "eager_comprehension"
+            elif isinstance(value, ast.Call) and isinstance(value.func, ast.Name):
+                op = value.func.id
+                if callee:
+                    if op != callee:
+                        continue
+                    basis = "requested_call"
+                elif op in eager and op not in blocked and op not in writes and value.args:
+                    # Multi-argument min/max and fixed literal containers give
+                    # little evidence of a data-dependent traversal.
+                    if op in {"min", "max"} and len(value.args) != 1:
+                        continue
+                    if isinstance(value.args[0], (ast.List, ast.Dict, ast.Tuple, ast.Set, ast.Constant)):
+                        continue
+                    basis = op
+                else:
+                    continue
+            else:
+                continue
+            # Keep reads inside the same suite. In particular a read in
+            # finally or after a loop can defeat an apparent branch guard.
+            owner = parents[assignment]
+            suite = next((b for _, b in ast.iter_fields(owner) if isinstance(b, list) and assignment in b), ())
+            if not suite or any(n.lineno <= assignment.end_lineno or n.lineno > suite[-1].end_lineno for n in uses):
+                continue
+            positions = [(n.lineno, n.col_offset) for n in uses]
+            first = min(positions)
+            decision = _work_gate(suite, assignment, first, max(positions))
+            if not decision:
+                continue
+            gate, test, kind, rejects_empty = decision
+            # A rejected empty collection has no items to traverse.
+            if not callee and rejects_empty and test.id == _collection_input(value):
+                continue
+            inputs = {n.id for n in ast.walk(value) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)}
+            # A comprehension target belongs to its own scope. The outer
+            # iterable can still use the same spelling, as in [x for x in x].
+            for clause in ast.walk(value):
+                if isinstance(clause, ast.comprehension):
+                    outer = {n.id for n in ast.walk(clause.iter) if isinstance(n, ast.Name)}
+                    inputs.difference_update(
+                        n.id for n in ast.walk(clause.target) if isinstance(n, ast.Name) and n.id not in outer
+                    )
+            rebound = {
+                n.lineno
+                for key in inputs
+                for n in writes.get(key, ())
+                if assignment.end_lineno < n.lineno and (n.lineno, n.col_offset) < first
+            }
+            yield {
+                "kind": kind,
+                "input_rebound_lines": sorted(rebound),
+                "value": name,
+                "basis": basis,
+                "work_lines": [value.lineno],
+                "assignment_line": assignment.lineno,
+                "gate_line": gate.lineno,
+                "gate_defined_later": any(
+                    assignment.end_lineno < n.lineno and (n.lineno, n.col_offset) < (gate.lineno, gate.col_offset)
+                    for n in writes.get(test.id, ())
+                ),
+                "consumer_lines": sorted({n.lineno for n in uses}),
+                "check": "Compare both paths, including exceptions, mutations and iterator consumption before moving work.",
+            }
+
+
 def partial_result_sites(tree: ast.Module):
     """Return exact count/first-field consumers, leaving ambiguous bindings alone."""
     shadowed = Counter(_bound_name(n) for n in ast.walk(tree))

@@ -11,6 +11,95 @@ pytestmark = pytest.mark.usefixtures("pinned_index_freshness_budget")
 
 
 @pytest.fixture
+def foxpro_comparison(tmp_path, cli_runner, monkeypatch):
+    from roam.index.incremental import file_hash
+    from tests.conftest import git_init, index_in_process
+    from tests.test_foxpro import _build_synthetic_scx_sct
+
+    root = tmp_path / "source"
+    root.mkdir()
+    methods = "PROCEDURE Init\nRETURN 3\nENDPROC\nPROCEDURE Total\nRETURN 8 && note\nENDPROC\n"
+    table, memo = _build_synthetic_scx_sct(
+        [
+            {"objname": "Panel"},
+            {"objname": "Button", "parent": "Panel", "methods": methods},
+            {"objname": "Other", "methods": "PROCEDURE Total\nRETURN 0\nENDPROC\n"},
+        ]
+    )
+    for extension, companion in (("scx", "sct"), ("vcx", "vct")):
+        (root / f"demo.{extension}").write_bytes(table)
+        (root / f"demo.{companion}").write_bytes(memo)
+    (root / "menu.mpr").write_text("PROCEDURE Total\nRETURN 8\nENDPROC\n")
+    git_init(root)
+    assert (root / ".git" / "HEAD").is_file(), "FoxPro comparison requires a Git repository"
+    out, rc = index_in_process(root)
+    assert rc == 0, out
+    monkeypatch.chdir(root)
+    hashes = {p.name: file_hash(p) for p in root.glob("*") if p.suffix in {".scx", ".vcx", ".mpr"}}
+
+    def run(target, command="case-table", *flags):
+        doc = {
+            "target": target,
+            "sha256": hashes[target.split(":")[0]],
+            "task": "accumulation",
+            "reference_kind": "agreed",
+            "reference": "Reviewed example",
+            "cases": [{"id": "test", "inputs": {}, "reference": 8, "observed": 7}],
+        }
+        cases = tmp_path / "pairs.json"
+        cases.write_text(json.dumps(doc))
+        args = [command, *([target] if command == "case-table" else []), "--cases", str(cases), *flags]
+        result = invoke_cli(cli_runner, args, json_mode=True)
+        return json.loads(result.stdout)
+
+    return root, run
+
+
+def test_foxpro_case_target_confirms_decoded_method(foxpro_comparison):
+    root, run = foxpro_comparison
+    digest = hashlib.sha256(b"PROCEDURE Total\nRETURN 8\nENDPROC").hexdigest()
+    raw = b"PROCEDURE Total\nRETURN 8 && note\nENDPROC\n"
+    offset = (root / "demo.sct").read_bytes().index(raw)
+    for extension, command in (("scx", "case-table"), ("vcx", "algo"), ("scx", "fingerprint")):
+        target = f"demo.{extension}:demo.Panel.Button.Total"
+        data = run(target, command)
+        assert data["summary"]["differences"] == 1
+        assert data["line"] == 1001 and data["line_kind"] == "synthetic"
+        assert data["foxpro_method"] == {
+            "record_index": 1,
+            "procedure_index": 1,
+            "qualified_name": "demo.Panel.Button.Total",
+            "logical_source_sha256": digest,
+            "memo_byte_start": offset,
+            "memo_byte_end_exclusive": offset + len(raw),
+        }
+        counts = run(target, command, "--counts-only")
+        assert counts["summary"]["differences"] == 1
+        assert digest not in str(counts) and "demo" not in str(counts) and "memo_byte" not in str(counts)
+    text = run("menu.mpr:Total")
+    assert text["line"] == 1 and "foxpro_method" not in text
+
+
+def test_foxpro_cases_require_one_method_and_complete_memo(foxpro_comparison, monkeypatch):
+    from pathlib import Path
+
+    root, run = foxpro_comparison
+    for target in ("demo.scx:demo", "demo.vcx:demo.Panel", "demo.vcx:Total"):
+        assert run(target)["summary"]["status"] == "invalid_cases"
+    target = "demo.scx:demo.Panel.Button.Total"
+    memo = root / "demo.sct"
+    original = memo.read_bytes()
+    listing = Path.iterdir
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "iterdir", lambda self: iter([*listing(self), memo] if self == root else listing(self)))
+        assert run(target)["summary"]["status"] == "invalid_cases"
+    memo.write_bytes(original.replace(b"RETURN 8", b"RETURN 9"))
+    assert run(target, "algo", "--counts-only")["summary"]["status"] == "invalid_cases"
+    memo.unlink()
+    assert run(target, "case-table", "--counts-only")["summary"]["status"] == "invalid_cases"
+
+
+@pytest.fixture
 def comparison(project_factory, cli_runner, monkeypatch):
     root = project_factory({"billing.py": "def total(net, side): return net\n", "rates.py": "rate = 3\n"})
     monkeypatch.chdir(root)
@@ -91,6 +180,398 @@ def test_private_remediation_review_preserves_unknowns_and_controls(comparison):
         assert run("algo", *flags, "--select", "._meta.cacheable")["data"] is False
 
 
+def _membership_document(doc):
+    doc["task"] = "membership"
+    doc["cases"] = [
+        {
+            "id": f"private-{i}",
+            "inputs": {"tenant": tenant, "code": code, "extra": i},
+            "reference": ref,
+            "observed": obs,
+        }
+        for i, (tenant, code, ref, obs) in enumerate(
+            [
+                ("one", "01", True, False),
+                ("one", "1", True, True),
+                ("two", "01", False, True),
+                ("two", "1", False, False),
+            ]
+        )
+    ]
+    doc["membership"] = {"key": ["tenant", "code"], "group_by": ["tenant"], "population": 4, "rule": "covers"}
+
+
+def test_membership_key_projections_show_hidden_collisions(comparison):
+    doc, run = comparison
+    _membership_document(doc)
+    for row in doc["cases"]:
+        row["inputs"]["cycle"] = 1
+    doc["membership"]["key"].append("cycle")
+    report = run("case-table", "--max-rows", "1")["membership_report"]
+    risk = report["key_projections"]
+    assert risk[0]["field"] == "tenant"
+    assert risk[0]["without"] == {"distinct": 2, "conflated": 2, "mixed_reference": 2, "mixed_observed": 2}
+    assert risk[1]["without"]["mixed_observed"] == 2
+    assert risk[2]["without"]["conflated"] == 0
+    assert risk[2]["alone"]["conflated"] == 3
+    for cmd in ("case-table", "algo", "math", "fingerprint"):
+        counts = run(cmd, "--counts-only")["counts"]["membership"]
+        assert counts["key_projections"][0]["without"] == risk[0]["without"]
+        assert "tenant" not in json.dumps(counts) and "cycle" not in json.dumps(counts)
+    doc["cases"][0].pop("reference")
+    partial = run("case-table")["membership_report"]
+    assert partial["unknown"] == 1
+    assert partial["key_projections"][0]["without"]["mixed_reference"] == 1
+
+
+def test_membership_key_projections_match_grouping_on_all_complete_five_row_maps():
+    from itertools import product
+
+    from roam.commands.case_table_analysis import membership_report
+
+    keys = [("1", 1, "a"), ("1", 1, "b"), (1, 1, "a"), ("01", 2, "a"), (1, 2, "a")]
+    fields = ["company", "period", "code"]
+    spec = {"key": fields, "population": len(keys)}
+    for values in product([True, False, None], repeat=len(keys)):
+        rows = []
+        for i, (key, value) in enumerate(zip(keys, values)):
+            row = {"id": str(i), "inputs": dict(zip(fields, key)), "observed": i % 2 == 0}
+            if value is not None:
+                row["reference"] = value
+            rows.append(row)
+        report = membership_report(rows, spec)
+        for i, pair in enumerate(report["key_projections"]):
+            for choice in ("alone", "without"):
+                groups = {}
+                for key, row in zip(keys, rows):
+                    reduced = key[i] if choice == "alone" else key[:i] + key[i + 1 :]
+                    groups.setdefault(reduced, []).append(row)
+                assert pair[choice]["distinct"] == len(groups)
+                assert pair[choice]["conflated"] == len(keys) - len(groups)
+                for side in ("reference", "observed"):
+                    mixed = sum(len({r[side] for r in group if side in r}) == 2 for group in groups.values())
+                    assert pair[choice][f"mixed_{side}"] == mixed
+
+
+def _decision_document(doc):
+    _membership_document(doc)
+    doc["membership"].update(rule="equal", decision="blocked", evidence=["reason", "unchanged"])
+    for row in doc["cases"]:
+        output = {"blocked": True, "reason": "expected-rule", "unchanged": True}
+        row.update(reference=output, observed=output.copy())
+    doc["cases"][0]["observed"]["reason"] = "other-rule"
+    doc["cases"][1]["observed"]["unchanged"] = False
+    doc["cases"][2]["observed"] = {"blocked": False, "reason": "ok", "unchanged": False}
+
+
+def test_membership_checks_actual_decision_evidence(comparison):
+    doc, run = comparison
+    _decision_document(doc)
+    doc["checks"] = ["blocked"]
+    for cmd in ("case-table", "algo", "math", "fingerprint"):
+        reply = run(cmd, "--counts-only")
+        report = reply["counts"]["membership"]
+        assert report["different_members"] == 1
+        assert report["same_decision_different_evidence"] == 2
+        assert report["violations"] == 3
+        assert reply["counts"]["checks"]["direct"]["hidden"] == 2
+        assert "other-rule" not in json.dumps(reply) and "unchanged" not in json.dumps(reply)
+        assert "same decision" in reply["summary"]["verdict"]
+    doc.pop("checks")
+    doc["cases"][2]["observed"] = doc["cases"][2]["reference"]
+    full = run("case-table")
+    assert full["membership_report"]["violations"] == 2
+    assert full["summary"]["equal_counts_different_members"] is False
+    assert full["membership_report"]["witnesses"]["evidence"] == "private-0"
+    doc["cases"][1]["observed"].pop("unchanged")
+    partial = run("case-table", "--counts-only")
+    assert partial["summary"]["partial_success"]
+    assert partial["counts"]["membership"]["unknown"] == 1
+    assert partial["summary"]["equal_counts_different_members"] is None
+    assert "regression_test" not in run("case-table", "--emit-test")
+
+
+@pytest.mark.parametrize("bad", ["empty", "overlap", "duplicate", "object", "covers", "extra", "type", "blank"])
+def test_membership_rejects_ambiguous_decision_contracts(comparison, bad):
+    doc, run = comparison
+    _decision_document(doc)
+    spec = doc["membership"]
+    observed = doc["cases"][0]["observed"]
+    if bad == "empty":
+        spec["evidence"] = []
+    elif bad == "overlap":
+        spec["evidence"] = ["blocked"]
+    elif bad == "duplicate":
+        spec["evidence"] = ["reason", "reason"]
+    elif bad == "object":
+        observed["reason"] = {}
+    elif bad == "covers":
+        spec["rule"] = "covers"
+    elif bad == "extra":
+        observed["other"] = 1
+    elif bad == "type":
+        observed["blocked"] = 1
+    else:
+        observed["reason"] = " "
+    assert run("case-table")["summary"]["status"] == "invalid_cases"
+
+
+@pytest.mark.parametrize("kind", ["top", "row", "id", "context", "duplicate", "nonfinite"])
+def test_membership_generated_rejects_scope_drift(comparison, tmp_path, kind):
+    import runpy
+
+    doc, run = comparison
+    _membership_document(doc)
+    for row in doc["cases"]:
+        row["observed"] = row["reference"]
+    script = tmp_path / "test_identity.py"
+    script.write_text(run("case-table", "--emit-test")["regression_test"], encoding="utf-8")
+    evaluate = runpy.run_path(str(script))["evaluate"]
+    path = tmp_path / "capture.json"
+    path.write_text(json.dumps(doc), encoding="utf-8")
+    assert evaluate(path) == 0
+    row = doc["cases"][0]
+    if kind == "top":
+        doc["partial_success"] = True
+    elif kind == "row":
+        row["observed_reason"] = "wrong error"
+    elif kind == "id":
+        row["id"] = " "
+    elif kind == "context":
+        row["inputs"]["extra"] = 42
+    elif kind == "duplicate":
+        row["id"] = doc["cases"][1]["id"]
+    else:
+        row["inputs"]["extra"] = float("nan")
+    path.write_text(json.dumps(doc), encoding="utf-8")
+    with pytest.raises(ValueError):
+        evaluate(path)
+
+
+def test_membership_generated_decision_test(comparison, tmp_path):
+    import runpy
+
+    doc, run = comparison
+    _decision_document(doc)
+    code = run("case-table", "--emit-test")["regression_test"]
+    assert "expected-rule" not in code and "private-0" not in code
+    script = tmp_path / "test_decision.py"
+    script.write_text(code, encoding="utf-8")
+    evaluate = runpy.run_path(str(script))["evaluate"]
+    path = tmp_path / "capture.json"
+
+    def replay():
+        path.write_text(json.dumps(doc), encoding="utf-8")
+        return evaluate(path)
+
+    assert replay() == 3
+    doc["cases"].reverse()
+    for row in doc["cases"]:
+        row["observed"] = dict(reversed(list(row["reference"].items())))
+    assert replay() == 0
+    row["observed"]["unchanged"] = 1
+    assert replay() == 1
+    row["observed"].pop("reason")
+    with pytest.raises(ValueError):
+        replay()
+    row["observed"] = {"blocked": True, "reason": "other-rule", "unchanged": True}
+    row["reference"] = row["observed"].copy()
+    with pytest.raises(ValueError):
+        replay()
+
+
+def test_membership_detects_cancellation_before_display_limit(comparison):
+    doc, run = comparison
+    _membership_document(doc)
+    spec = doc.pop("membership")
+    auto = run("case-table", "--max-rows", "1")
+    assert auto["summary"]["equal_counts_different_members"]
+    assert auto["membership_report"]["different_members"] == 2
+    assert len(auto["rows"]) == 1
+    assert "equal counts" in auto["summary"]["verdict"].lower()
+    doc["membership"] = spec
+    full = run("case-table")["membership_report"]
+    assert full["reference_true"] == full["observed_true"] == 2
+    assert full["both_true"] == full["both_false"] == 1
+    assert full["reference_only"] == full["observed_only"] == full["violations"] == 1
+    assert full["group_count"] == 2 and full["groups_with_differences"] == 2
+    assert full["cancelled_within_groups"] == 0 and full["cancelled_across_groups"] == 2
+    assert full["witnesses"] == {"observed_only": "private-2", "reference_only": "private-0"}
+    for command in ("case-table", "algo", "math", "fingerprint"):
+        counts = run(command, "--counts-only")
+        assert counts["summary"]["equal_counts_different_members"]
+        assert counts["counts"]["membership"]["violations"] == 1
+        assert not any(word in json.dumps(counts) for word in ("private-", "tenant", "billing.py", "archive.prg"))
+        doc["cases"].reverse()
+        assert run(command, "--counts-only") == counts
+    spec["rule"] = "equal"
+    spec["group_by"] = ["code"]
+    strict = run("case-table")["membership_report"]
+    assert strict["violations"] == 2
+    assert strict["cancelled_within_groups"] == 2 and strict["cancelled_across_groups"] == 0
+
+
+def test_membership_keeps_unequal_incomplete_and_exact_separate(comparison):
+    doc, run = comparison
+    _membership_document(doc)
+    rows = doc["cases"]
+    rows[2]["observed"] = False
+    result = run("case-table", "--counts-only")
+    assert not result["summary"]["equal_counts_different_members"]
+    assert result["counts"]["membership"]["reference_only"] == 1
+    rows[0]["observed"] = True
+    assert run("case-table")["membership_report"]["violations"] == 0
+    rows[0]["observed"] = False
+    rows[2]["observed"] = True
+    rows[3].pop("observed")
+    partial = run("case-table", "--counts-only")
+    assert partial["summary"]["partial_success"]
+    assert partial["summary"]["equal_counts_different_members"] is None
+    assert partial["counts"]["membership"]["different_members"] == 2
+    assert partial["counts"]["membership"]["unknown"] == 1
+    assert "regression_test" not in run("case-table", "--emit-test")
+    rows.pop()
+    short = run("case-table")
+    assert short["summary"]["partial_success"]
+    assert short["membership_report"]["unknown"] == 1
+    assert short["summary"]["equal_counts_different_members"] is None
+
+
+@pytest.mark.parametrize("kind", ["duplicate", "missing", "float", "null", "string", "group", "bool", "zero", "short"])
+def test_membership_rejects_bad_keys_or_non_boolean_observations(comparison, kind):
+    doc, run = comparison
+    _membership_document(doc)
+    if kind == "duplicate":
+        doc["cases"][1]["inputs"]["code"] = "01"
+    elif kind == "missing":
+        doc["cases"][1]["inputs"].pop("tenant")
+    elif kind == "group":
+        doc["membership"]["group_by"] = ["extra"]
+    elif kind in {"zero", "short"}:
+        doc["membership"]["population"] = 0 if kind == "zero" else 3
+    elif kind == "bool":
+        doc["cases"][1]["inputs"]["code"] = True
+    else:
+        doc["cases"][1]["observed"] = {"float": 1.0, "null": None, "string": "false"}[kind]
+    reply = run("case-table", "--counts-only")
+    assert reply["summary"]["status"] == "invalid_cases" and reply["counts"] == {}
+
+
+def test_membership_aggregate_checks_last_of_4096(comparison):
+    doc, run = comparison
+    _membership_document(doc)
+    doc["membership"]["population"] = 4096
+    doc["cases"] = [
+        {"id": str(i), "inputs": {"tenant": "a", "code": i}, "observed": i == 4095, "reference": i == 0}
+        for i in range(4096)
+    ]
+    report = run("case-table", "--counts-only")
+    assert report["summary"]["equal_counts_different_members"]
+    assert report["counts"]["membership"]["different_members"] == 2
+
+
+def test_membership_emits_independent_executable_test(comparison, tmp_path):
+    import subprocess
+    import sys
+
+    doc, run = comparison
+    _membership_document(doc)
+    script = run("case-table", "--emit-test")["regression_test"]
+    assert "private-" not in script and "billing.py" not in script and "archive.prg" not in script
+    assert "regression_test" not in run("case-table", "--counts-only", "--emit-test")
+    check = tmp_path / "test_identity.py"
+    check.write_text(script, encoding="utf-8")
+    capture = tmp_path / "capture.json"
+
+    def replay(code, raw=None):
+        capture.write_text(raw if raw is not None else json.dumps(doc), encoding="utf-8")
+        p = subprocess.run([sys.executable, "-I", "-B", str(check), str(capture)], capture_output=True)
+        assert p.returncode == code, p.stdout + p.stderr
+
+    replay(1)
+    doc["cases"].reverse()
+    replay(1)
+    doc["cases"][-1]["observed"] = True
+    replay(0)
+    replay(3, raw='{"cases":[], "cases":[]}')
+    doc["cases"][0]["reference"] = True
+    replay(3)
+    doc["cases"][0]["reference"] = False
+    doc["cases"][0]["inputs"]["code"] = "different"
+    replay(3)
+    doc["cases"].pop()
+    replay(3)
+
+
+def test_emitted_membership_test_checks_dependency_scope_and_sanitizes_errors(comparison, tmp_path):
+    import runpy
+
+    doc, run = comparison
+    _membership_document(doc)
+    for row in doc["cases"]:
+        row["observed"] = row["reference"]
+    from pathlib import Path
+
+    doc["dependencies"] = {"rates.py": hashlib.sha256(Path("rates.py").read_bytes()).hexdigest()}
+    code = run("case-table", "--emit-test")["regression_test"]
+    script = tmp_path / "test_scope.py"
+    script.write_text(code, encoding="utf-8")
+    capture = tmp_path / "private_key.json"
+    executable = runpy.run_path(str(script))
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("ROAM_CASES", str(capture))
+        for replacement in (
+            {"sha256": "bad"},
+            {"dependencies": {}},
+            {"dependencies": {"rates.py": "bad"}},
+            {"membership": {"key": ["private-key"]}},
+            {"cases": []},
+            {"cases": None},
+        ):
+            capture.write_text(json.dumps({**doc, **replacement}), encoding="utf-8")
+            with pytest.raises(AssertionError, match="UNKNOWN") as error:
+                executable["test_membership"]()
+            assert "private" not in str(error.value)
+        capture.write_text(
+            json.dumps({**doc, "sha256": "5" * 64, "dependencies": {"rates.py": "b" * 64}}), encoding="utf-8"
+        )
+        executable["test_membership"]()
+
+
+@pytest.mark.parametrize(("total", "positive", "off"), [(206, 56, 6), (31, 10, 1), (8, 4, 0)])
+def test_membership_equal_counts_disclose_exact_affected_population(comparison, total, positive, off):
+    doc, run = comparison
+    _membership_document(doc)
+    doc["membership"]["population"] = total
+    doc["cases"] = [
+        {
+            "id": f"item-{i}",
+            "inputs": {"tenant": "a" if i < positive else "b", "code": i},
+            "reference": i < positive,
+            "observed": off <= i < positive + off,
+        }
+        for i in range(total)
+    ]
+    reply = run("case-table", "--counts-only")
+    counts = reply["counts"]["membership"]
+    assert reply["summary"]["equal_counts_different_members"] is bool(off)
+    assert counts["observed_true"] == counts["reference_true"] == positive
+    assert counts["both_true"] == positive - off
+    assert counts["different_members"] == counts["cancelled_across_groups"] == off * 2
+    assert counts["violations"] == off
+
+
+def test_membership_does_not_infer_integer_or_null_flags(comparison):
+    doc, run = comparison
+    assert "membership_report" not in run("case-table")
+    _membership_document(doc)
+    doc["cases"][1]["inputs"]["code"] = 1
+    doc["cases"][0]["inputs"]["code"] = "1"
+    assert run("case-table")["membership_report"]["population"] == 4
+    doc["cases"][1]["inputs"]["code"] = "1"
+    assert run("case-table")["summary"]["status"] == "invalid_cases"
+
+
 def test_counts_only_discloses_aggregate_evidence_and_no_case_details(comparison):
     doc, run = comparison
     doc.update(
@@ -128,6 +609,46 @@ def test_counts_only_discloses_aggregate_evidence_and_no_case_details(comparison
         assert all(s not in json.dumps(reply) for s in ("private-", "billing.py", doc["sha256"], "other", "actions"))
         renamed = json.dumps(doc).replace("private-", "renamed-").replace("other", "newfield")
         assert run(command, "--counts-only", "--compact", raw=renamed) == reply, command
+
+
+def test_counts_only_large_direct_comparisons_cover_the_last_row(comparison):
+    doc, run = comparison
+    doc["checks"] = ["linked"]
+    doc["cases"] = [
+        {
+            "id": f"private-{i}",
+            "inputs": {"position": i},
+            "reference": {"linked": True, "target": i},
+            "observed": {"linked": True, "target": i if i % 2 else -1},
+        }
+        for i in range(4096)
+    ]
+    doc["cases"][-1].pop("observed")
+    for command in ("case-table", "algo", "fingerprint"):
+        reply = run(command, "--counts-only")
+        summary = reply["summary"]
+        assert summary["status"] == "incomplete"
+        assert summary["partial_success"] and summary["missing"] == 1
+        assert summary["compared"] == 4095 and summary["total"] == 4096
+        assert reply["counts"]["checks"]["direct"] == {"checked": 4095, "different": 2048, "hidden": 2048}
+        assert "private-" not in json.dumps(reply) and "billing.py" not in json.dumps(reply)
+    doc["cases"].append({"id": "extra", "inputs": {}})
+    assert run("case-table", "--counts-only")["summary"]["status"] == "invalid_cases"
+
+
+def test_large_case_limits_and_cross_batch_duplicates(comparison):
+    doc, run = comparison
+    doc["cases"] = [{"id": str(i), "inputs": {"n": i}, "reference": i, "observed": i} for i in range(257)]
+    assert run("fingerprint")["summary"]["status"] == "invalid_cases"
+    assert run("fingerprint", "--counts-only")["summary"]["status"] == "compared"
+    doc["state_key"] = ["n"]
+    assert run("fingerprint", "--counts-only")["summary"]["status"] == "invalid_cases"
+    del doc["state_key"]
+    for field in ("inputs", "id"):
+        original = doc["cases"][-1][field]
+        doc["cases"][-1][field] = doc["cases"][0][field]
+        assert run("algo", "--counts-only")["summary"]["status"] == "invalid_cases"
+        doc["cases"][-1][field] = original
 
 
 def test_counts_only_keeps_missing_and_unknown_separate(comparison):
@@ -259,6 +780,206 @@ def test_translation_plan_reuses_answers_and_preserves_unknowns(comparison, monk
     assert run("algo", "--counts-only")["summary"]["partial_success"]
     del doc["alternatives"]
     assert run("fingerprint")["fingerprints"] == none["fingerprints"]
+
+
+def test_translation_plan_one_removal_uses_unanswered_distinct_inputs(comparison, cli_runner):
+    from pathlib import Path
+
+    doc, run = comparison
+    doc["cases"] = [{"id": k, "inputs": {"key": k}, "observed": 0} for k in "abc"]
+    doc["alternatives"] = {
+        "first": {"a": 1, "b": 0, "c": 1},
+        "second": {"a": 0, "b": 1, "c": 1},
+    }
+    plan = run("case-table")["translation_plan"]
+    guard = plan["resilient"]
+    assert plan["selected_ids"] == ["c", "a"]
+    assert guard["selected_ids"] == ["c", "a", "b"]
+    assert guard["additional_ids"] == ["b"] and guard["minimum_additional"] == 1
+    assert guard["survives_one_removal"] is True and guard["protected_pairs"] == 3
+    assert guard["single_witness_pairs"] == []
+    path = Path.cwd().parent / (Path.cwd().name + "-pairs.json")
+    result = invoke_cli(cli_runner, ["case-table", doc["target"], "--cases", str(path)], json_mode=False)
+    assert result.exit_code == 0 and "Extra checks if one result may be missing: b" in result.stdout
+    for mode in ("algo", "fingerprint"):
+        assert run(mode)["translation_plan"] == plan
+        compact = run(mode, "--counts-only")["counts"]["translations"]["resilient"]
+        assert compact == {"protected_pairs": 3, "single_witness_pairs": 0, "minimum_additional": 1}
+
+    doc["cases"][0]["reference"] = 0
+    reduced = run("case-table")["translation_plan"]["resilient"]
+    assert set(reduced["selected_ids"]) == {"b", "c"}
+    assert reduced["protected_pairs"] == 1
+    doc["cases"][1]["reference"] = 0
+    done = run("case-table")["translation_plan"]["resilient"]
+    assert done["survives_one_removal"] is None and not done["selected_ids"]
+    doc["cases"][0].pop("reference")
+    doc["cases"][1].pop("reference")
+    doc["cases"].pop()
+    for prediction in doc["alternatives"].values():
+        prediction.pop("c")
+    fragile = run("case-table")["translation_plan"]["resilient"]
+    assert fragile["protected_pairs"] == 1 and fragile["survives_one_removal"] is False
+    assert fragile["single_witness_pairs"] == [
+        {"pair": ["first", "observed"], "id": "a"},
+        {"pair": ["observed", "second"], "id": "b"},
+    ]
+    result = invoke_cli(cli_runner, ["case-table", doc["target"], "--cases", str(path)], json_mode=False)
+    assert result.exit_code == 0 and "Only a separates first from observed." in result.stdout
+
+
+def test_translation_plan_one_removal_matches_exhaustive_conditional_cover():
+    from itertools import combinations, product
+
+    from roam.commands.case_table_analysis import translation_plan
+
+    keys = "abcd"
+    rows = [{"id": k, "inputs": {"key": k}, "observed": 0} for k in keys]
+    for flags in product(range(4), repeat=len(keys)):
+        values = {name: {k: (v >> i) & 1 for k, v in zip(keys, flags)} for i, name in enumerate(("x", "y"))}
+        plan = translation_plan(values, rows)
+        values["observed"] = dict.fromkeys(keys, 0)
+        pairs = {
+            pair: {k for k in keys if values[pair[0]][k] != values[pair[1]][k]}
+            for pair in combinations(sorted(values), 2)
+        }
+        guard = plan["resilient"]
+        singles = {p: next(iter(ids)) for p, ids in pairs.items() if len(ids) == 1}
+        assert {tuple(row["pair"]): row["id"] for row in guard["single_witness_pairs"]} == singles
+        protected = {p for p, ids in pairs.items() if len(ids) >= 2}
+        assert guard["protected_pairs"] == len(protected)
+        assert guard["survives_one_removal"] is (not singles if any(pairs.values()) else None)
+        selected = guard["selected_ids"]
+        assert selected == plan["selected_ids"] + guard["additional_ids"]
+        assert len(selected) == len(set(selected))
+        for lost in selected:
+            kept = set(selected) - {lost}
+            assert all(pairs[p] & kept for p in protected)
+        base = set(plan["selected_ids"])
+        extra = set(keys) - base
+        optimum = next(
+            n
+            for n in range(len(extra) + 1)
+            for more in combinations(extra, n)
+            if all(len(ids & (base | set(more))) >= min(len(ids), 2) for ids in pairs.values())
+        )
+        assert len(guard["additional_ids"]) == guard["minimum_additional"] == optimum
+
+
+@pytest.mark.parametrize("flags", [(), ("--counts-only",)])
+def test_missing_reference_is_distinct_from_missing_observation(comparison, flags):
+    doc, run = comparison
+    for row in doc["cases"]:
+        del row["reference"]
+    summary = run("case-table", *flags)["summary"]
+    assert summary["missing"] == 3 and summary["partial_success"]
+    assert "3 missing references" in summary["verdict"]
+    assert "missing observations" not in summary["verdict"]
+    assert summary["missing_references"] == 3 and summary["missing_observations"] == 0
+
+    # False and null are supplied observations. A row can lack both sides.
+    doc["cases"][0]["reference"] = 3
+    del doc["cases"][0]["observed"]
+    del doc["cases"][1]["observed"]
+    summary = run("case-table", *flags)["summary"]
+    assert summary["missing"] == 3
+    assert summary["missing_references"] == 2 and summary["missing_observations"] == 2
+    assert "2 missing references" in summary["verdict"] and "2 missing observations" in summary["verdict"]
+
+
+def test_translation_plan_prices_distinct_inputs_across_commands(comparison, cli_runner):
+    from pathlib import Path
+
+    doc, run = comparison
+    doc["reference_kind"] = "unavailable"
+    doc["cases"] = [{"id": k, "inputs": {"key": k}, "observed": 0} for k in "abcde"]
+    doc["alternatives"] = {
+        "first": dict(zip("abcde", [1, 1, 0, 1, 0])),
+        "second": dict(zip("abcde", [2, 0, 1, 0, 1])),
+    }
+    default = run("case-table")["translation_plan"]
+    assert default["selected_ids"] == ["a"] and "least_cost" not in default
+    doc["case_costs"] = {"a": 99, "b": 4, "c": 3, "d": 2, "e": 6}
+    data = run("case-table")
+    assert "translation_plan" in data, data
+    plan = data["translation_plan"]
+    assert {k: v for k, v in plan.items() if k != "least_cost"} == default
+    low = plan["least_cost"]
+    assert set(low["selected_ids"]) == set(low["challenge_ids"]) == {"c", "d"}
+    assert low["total_cost"] == low["challenge_cost"] == 5
+    assert low["resilient"]["total_cost"] == 15
+    assert low["resilient"]["survives_one_removal"]
+    assert set(low["resilient"]["additional_ids"]) == {"b", "e"}
+    assert "minimum_additional" not in low["resilient"]
+    path = Path.cwd().parent / (Path.cwd().name + "-pairs.json")
+    text = invoke_cli(cli_runner, ["case-table", doc["target"], "--cases", str(path)])
+    assert text.exit_code == 0 and "Lowest supplied cost: 5" in text.stdout
+    for cmd in ("math", "fingerprint"):
+        assert run(cmd)["translation_plan"] == plan
+        counts = run(cmd, "--counts-only")["counts"]["translations"]["least_cost"]
+        assert counts == {"selected": 2, "additional": 2}
+    doc["reference_kind"] = "runtime"
+    doc["cases"][3]["reference"] = 1
+    reduced = run("case-table")["translation_plan"]["least_cost"]
+    assert reduced["challenge_cost"] is None and reduced["challenge_ids"] is None
+    assert reduced["total_cost"] == 0 and not reduced["selected_ids"]
+    assert reduced["resilient"]["survives_one_removal"] is None
+    for bad in (
+        None,
+        {},
+        {"a": 2},
+        12,
+        dict(doc["case_costs"], extra=2),
+        *(dict(doc["case_costs"], a=v) for v in [True, -1, 0.1, "1", 2**60]),
+    ):
+        assert run("case-table", raw=json.dumps(dict(doc, case_costs=bad)))["summary"]["status"] == "invalid_cases"
+    del doc["alternatives"]
+    doc["reference_kind"] = "runtime"
+    assert run("case-table")["summary"]["status"] == "invalid_cases"
+
+
+def test_translation_plan_cost_matches_exhaustive_subsets():
+    import itertools
+    import random
+
+    from roam.commands.case_table_analysis import translation_plan
+
+    rng = random.Random(1712)
+    ids = list("abcdef")
+    rows = [dict(id=k, observed=0) for k in ids]
+    subsets = [set(batch) for n in range(7) for batch in itertools.combinations(ids, n)]
+    for _ in range(200):
+        costs = {k: rng.randrange(6) for k in ids}
+        values = {s: {k: rng.randrange(2) for k in ids} for s in ("x", "y", "z")}
+        plan = translation_plan(values, rows, case_costs=costs)["least_cost"]
+        values["observed"] = dict.fromkeys(ids, 0)
+        pairs = {p: {k for k in ids if values[p[0]][k] != values[p[1]][k]} for p in itertools.combinations(values, 2)}
+
+        def score(batch):
+            return sum(costs[k] for k in batch), len(batch)
+
+        for key in ("selected_ids", "challenge_ids"):
+            cuts = [v for p, v in pairs.items() if v and (key == "selected_ids" or "observed" in p)]
+            assert score(plan[key]) == min(score(s) for s in subsets if all(s & v for v in cuts))
+        fixed = set(plan["selected_ids"])
+        guard = plan["resilient"]
+        full = set(guard["selected_ids"])
+        assert full >= fixed and guard["total_cost"] == score(full)[0]
+        assert all(len(full & cut) >= min(2, len(cut)) for cut in pairs.values())
+        assert score(full) == min(
+            score(s) for s in subsets if s >= fixed and all(len(s & cut) >= min(2, len(cut)) for cut in pairs.values())
+        )
+
+
+def test_translation_plan_one_removal_retains_repeated_partition_at_limit():
+    from roam.commands.case_table_analysis import translation_plan
+
+    rows = [{"id": str(i), "inputs": {"n": i}, "observed": 0} for i in range(256)]
+    values = {f"x{i}": {row["id"]: i for row in rows} for i in range(1, 8)}
+    plan = translation_plan(values, rows)
+    assert plan["minimum"] == 1
+    assert plan["resilient"]["selected_ids"] == ["0", "1"]
+    assert plan["resilient"]["protected_pairs"] == 28
 
 
 def test_translation_plan_challenges_observed_with_one_combined_input(comparison):

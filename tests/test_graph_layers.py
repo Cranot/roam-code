@@ -24,6 +24,50 @@ from roam.graph.layers import detect_layers, format_layers
 class TestDetectLayers:
     """Verify detect_layers contract: longest-path-from-sources on a DAG of SCCs."""
 
+    def test_reuses_only_exact_topology_and_protects_results(self, monkeypatch):
+        original = nx.condensation
+        calls = []
+
+        def observe(graph):
+            calls.append(len(graph))
+            return original(graph)
+
+        monkeypatch.setattr(nx, "condensation", observe)
+        graph = nx.DiGraph([(1, 2), (2, 3)])
+        first = detect_layers(graph)
+        first[3] = 900
+        graph[1][2]["kind"] = "import"
+        assert detect_layers(graph) == {1: 0, 2: 1, 3: 2}
+        assert calls == [3]
+        # Same object, same size and same number of edges. Different topology.
+        graph.remove_edge(2, 3)
+        graph.add_edge(2, 1)
+        assert detect_layers(graph) == {1: 0, 2: 0, 3: 0}
+        assert calls == [3, 3]
+        graph.remove_node(3)
+        graph.add_node(4)
+        assert detect_layers(graph) == {1: 0, 2: 0, 4: 0}
+        assert calls == [3, 3, 3]
+
+    def test_failed_computation_retries_and_cache_does_not_pin_graph(self, monkeypatch):
+        import gc
+        import weakref
+
+        graph = nx.DiGraph([(1, 2)])
+        ref = weakref.ref(graph)
+        with monkeypatch.context() as patch:
+
+            def fail(_graph):
+                raise nx.NetworkXError("interrupted")
+
+            patch.setattr(nx, "condensation", fail)
+            with pytest.raises(nx.NetworkXError):
+                detect_layers(graph)
+        assert detect_layers(graph) == {1: 0, 2: 1}
+        del graph
+        gc.collect()
+        assert ref() is None
+
     def test_empty_graph_returns_empty_dict(self):
         assert detect_layers(nx.DiGraph()) == {}
 

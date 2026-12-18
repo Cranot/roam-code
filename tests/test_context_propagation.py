@@ -412,6 +412,62 @@ class TestMergeRankings:
 
 
 class TestPropagationScoresDB:
+    def test_skip_bridge_edges_that_cannot_propagate(self):
+        from roam.commands.context_helpers import _get_propagation_scores_for_paths
+
+        conn = _make_test_db()
+        conn.execute("DELETE FROM edges")
+        # 1 -> 2 <- 4 and 1 <- 3 -> 4. Neither path to 4 has a single direction.
+        conn.executemany("INSERT INTO edges(source_id, target_id) VALUES (?, ?)", [(1, 2), (4, 2), (3, 1), (3, 4)])
+        fetched = []
+
+        def count_rows(cursor, row):
+            fetched.append(row)
+            return row
+
+        conn.row_factory = count_rows
+        scores = _get_propagation_scores_for_paths(conn, [1], True)
+        assert scores == {"src/a.py": 1.0, "src/b.py": 0.5, "src/c.py": 0.25}
+        assert len(fetched) <= 5  # two useful edges and three file lookups
+
+    def test_cycle_keeps_shortest_distance_in_each_direction(self):
+        from roam.commands.context_helpers import _get_propagation_scores_for_paths
+
+        conn = _make_test_db()
+        conn.executemany("INSERT INTO edges(source_id, target_id) VALUES (?, ?)", [(4, 1), (1, 1), (1, 2)])
+        # 4 is three hops forward and one hop backward. Its caller score wins.
+        assert _get_propagation_scores_for_paths(conn, [1, 1], True) == {
+            "src/a.py": 1.0,
+            "src/b.py": 0.5,
+            "src/c.py": 0.25,
+            "src/d.py": 0.25,
+        }
+        assert _get_propagation_scores_for_paths(conn, [1, 3], True, max_depth=1, decay=0.8) == {
+            "src/a.py": 1.0,
+            "src/b.py": 0.8,
+            "src/c.py": 1.0,
+            "src/d.py": 0.8,
+        }
+
+    @pytest.mark.parametrize("reverse", [False, True])
+    def test_batch_wide_frontiers_beyond_first_hop(self, reverse):
+        import sqlite3
+
+        from roam.commands.context_helpers import _get_propagation_scores_for_paths
+
+        conn = _make_test_db()
+        conn.execute("DELETE FROM edges")
+        leaves = range(5, 406)
+        conn.executemany("INSERT INTO symbols(id, file_id, name) VALUES (?, 2, 'leaf')", [(i,) for i in leaves])
+        edges = [(1, i) for i in leaves] + [(405, 3)]
+        if reverse:
+            edges = [(target, source) for source, target in edges]
+        conn.executemany("INSERT INTO edges(source_id, target_id) VALUES (?, ?)", edges)
+        conn.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 400)
+        scores = _get_propagation_scores_for_paths(conn, [1], True, max_depth=2)
+        step = 0.25 if reverse else 0.5
+        assert scores == {"src/a.py": 1.0, "src/b.py": step, "src/c.py": step**2}
+
     def test_callee_files_get_scores(self):
         from roam.commands.context_helpers import _get_propagation_scores_for_paths
 

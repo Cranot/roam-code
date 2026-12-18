@@ -518,9 +518,9 @@ def _emit_skipped_api_drift(
 ) -> None:
     """Emit the canonical skipped/no-op envelope for missing API sides."""
     verdict = f"api-drift skipped — {msg}"
-    backend_names = sorted(backend_models or {})
-    frontend_names = sorted(frontend_interfaces or {})
     if json_mode:
+        backend_names = sorted(backend_models or {})
+        frontend_names = sorted(frontend_interfaces or {})
         click.echo(
             to_json(
                 json_envelope(

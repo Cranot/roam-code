@@ -85,7 +85,7 @@
     <p class="eyebrow">Working with an agent</p>
     <h1>The Agent Contract</h1>
     <p class="subtitle">Tell your agent which behavior must survive an edit. Ask for the source it inspected, the inputs it tried and the result a reviewer can reproduce.</p>
-    <nav class="route-jumps" aria-label="On this page"><a href="#choose-check">Choose a check</a><a href="#compare-cases">Compare cases</a><a href="#handoff">Hand off the result</a><a href="#canonical-envelope">Read JSON</a><a href="#eight-evidence-questions">Review evidence</a><a href="#mcp-boundary-security">MCP details</a></nav>
+    <nav class="route-jumps" aria-label="On this page"><a href="#choose-check">Choose a check</a><a href="#compare-cases">Compare cases</a><a href="#review-claims">Recheck a rule</a><a href="#handoff">Hand off the result</a><a href="#canonical-envelope">Read JSON</a><a href="#eight-evidence-questions">Review evidence</a><a href="#mcp-boundary-security">MCP details</a></nav>
 
     <article>
       <div class="callout">
@@ -102,7 +102,7 @@
         registered Model Context Protocol (MCP) tools even when the optional
         server is unavailable. Check <code>summary.mcp_introspection_available</code>
         and inspect the connected client’s tool list and argument schemas.
-        The table describes the source snapshot (v14.3.0).
+        The table describes the source snapshot (v14.4.0).
         Your installation may differ.
       </p>
       <div class="table-wrap" tabindex="0" role="group" aria-label="Scrollable reference table"><table>
@@ -322,6 +322,46 @@
         Confirm <code>summary.mode</code> is <code>paired_counts</code> and
         review even small counts before sharing.
       </p>
+
+      <h2 id="review-claims">Recheck the source behind a decision</h2>
+      <p>Which claims need a fresh look after a change? Check for
+        <code>--claims</code> in <code>roam evidence-diff --help</code>.
+        Use the CLI in the repository containing both commits. This mode
+        reads Git objects directly, so it works without an index.</p>
+      <pre class="terminal" aria-label="Compare source citations at two commits"><code>roam --json evidence-diff --claims ../claims.json</code></pre>
+      <p>Prepare the <a href="https://github.com/Cranot/roam-code/blob/main/docs/concepts/verification-evidence.md#review-many-source-citations-across-two-commits">claim manifest</a>
+        with full base and head commit IDs. Give each claim a stable ID.
+        Cite lines in the base revision, including the original
+        <code>base_blob</code> when known. Group claims by repository,
+        commit pair and file scope.</p>
+      <ol>
+        <li>Start with <code>review_groups</code>. Inspect each changed
+          target once, then check its consequences for every linked ID.
+          Look at every citation, even when the claim already needs review.</li>
+        <li>Read <code>context_hints</code> for unresolved PHP methods.
+          A claim marked <code>unresolved_php_context</code> can have a
+          direct gap or one reached only through helpers. Confirm the
+          defining file, add it to <code>context</code> and compare again.</li>
+        <li>Report <code>unknown</code> results, unexamined files and
+          <code>summary.partial_success</code>. A positive
+          <code>context_hints_omitted</code> count means some names are
+          hidden. If <code>context_search_limited</code> is true, the
+          search itself was incomplete.</li>
+      </ol>
+      <p>Roam follows selected calls up to three edges inside the files
+        you supply. <code>unchanged_inputs</code> only describes those
+        source bytes. Test the behavior with fresh observations.</p>
+
+      <h3>Check which records changed</h3>
+      <p>For example, one refund before and one after can still mean the
+        wrong customer got paid. Use an explicit <code>membership.key</code>
+        and declare the full population. Compare
+        <code>membership_report.different_members</code> and
+        <code>membership_report.unknown</code> with the totals. If your
+        CLI supports <code>--emit-test</code>, review the returned
+        <code>regression_test</code> source before saving or running it.
+        Keep the original test when checking a repair.
+        <a href="/docs/command-reference#review-claims">Run the two-commit refund exercise</a>.</p>
 
       <h2 id="handoff">Leave a check the next person can repeat</h2>
       <p>

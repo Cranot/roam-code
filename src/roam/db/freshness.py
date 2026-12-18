@@ -456,16 +456,19 @@ def _read_freshness(conn: sqlite3.Connection, root: Path, deadline: _CheckDeadli
     )
     changed_paths = None
     if paths is not None:
-        changed_paths, reason = _compare_indexed_files(
-            conn,
-            root,
-            paths,
-            compare_all=compare_all,
-            ignored_paths=ignored_paths,
-            include_excluded=include_excluded,
-            config_changed=config_changed,
-            deadline=deadline,
-        )
+        from roam.index.parser import memo_lookup_scope
+
+        with memo_lookup_scope():
+            changed_paths, reason = _compare_indexed_files(
+                conn,
+                root,
+                paths,
+                compare_all=compare_all,
+                ignored_paths=ignored_paths,
+                include_excluded=include_excluded,
+                config_changed=config_changed,
+                deadline=deadline,
+            )
     if time.monotonic() >= deadline.end:
         changed_paths, reason = None, _BUDGET_EXCEEDED
     return QueryIndexFreshness(

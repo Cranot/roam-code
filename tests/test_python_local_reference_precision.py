@@ -499,6 +499,67 @@ def test_python_subscript_receiver_keeps_the_producer_once():
     assert ("build", 3) not in calls
 
 
+def test_python_receiver_operands_preserve_calls_once_with_their_exact_binding():
+    refs = _refs(
+        "import labels\n"
+        "from source import key as pick\n"
+        "def build(): return []\n"
+        "def choose(items):\n"
+        "    build()[pick():labels.end()].clear()\n"
+        "    items[labels.offset(pick()), pick()].append(0)\n"
+        "    return {'label': pick(), 'fallback': labels.text() + '!'}.get('label')\n"
+        "def text(): return ('%s' % (pick(),)).encode()\n"
+    )
+    targets = sorted(
+        (r["line"], r["python_import_module"], r["target_name"])
+        for r in refs
+        if r["kind"] == "call" and "python_import_module" in r
+    )
+    assert targets == [
+        (5, "", "build"),
+        (5, "labels", "end"),
+        (5, "source", "key"),
+        (6, "labels", "offset"),
+        (6, "source", "key"),
+        (6, "source", "key"),
+        (7, "labels", "text"),
+        (7, "source", "key"),
+        (8, "source", "key"),
+    ]
+
+
+def test_python_receiver_preserves_existing_callable_fallback_and_its_arguments():
+    refs = _refs(
+        "from api import parse\n"
+        "def read(f, text): return (f or (lambda x: len(parse(x)[0])))(text)\n"
+        "def shadow(f, text): return (f or (lambda parse: parse(text)))(text)\n"
+    )
+    assert [(r["source_name"], r["line"]) for r in refs if r.get("python_import_module") == "api"] == [("read", 2)]
+
+
+def test_python_receiver_indices_and_dict_values_are_not_global_method_guesses(project_factory, cli_runner):
+    root = project_factory(
+        {
+            "api.py": "def key(row): return row\n",
+            "decoy.py": "def key(row): return 0\ndef choose(): return 1\n",
+            "caller.py": (
+                "from api import key\n"
+                "def add(rows, row): rows[key(row)].append(row)\n"
+                "def table(row): return {'x': key(row)}.get('x')\n"
+                "def shadow(rows, row, key): rows[key(row)].append(row)\n"
+                "def comp(row, keys): return [{1: key(row)}.get(1) for key in keys]\n"
+                "def unknown(rows): rows[choose()].append(0)\n"
+                "def foreign(rows, row, service): rows[service.key(row)].append(row)\n"
+            ),
+        }
+    )
+    for symbol, callers in (("api.py:key", {"add", "table"}), ("decoy.py:key", set()), ("decoy.py:choose", set())):
+        result = invoke_cli(cli_runner, ["--json", "impact", symbol], cwd=root)
+        assert result.exit_code == 0, result.output
+        rows = json.loads(result.stdout)["direct_dependents"].get("call", [])
+        assert {row["name"] for row in rows} == callers, symbol
+
+
 def test_python_receiver_calls_do_not_rebind_nested_parameters(project_factory, cli_runner):
     root = project_factory(
         {

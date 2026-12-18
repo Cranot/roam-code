@@ -73,8 +73,9 @@ SKIP_EXTENSIONS = frozenset(
         ".dat",
         ".pak",
         ".wasm",
-        # Visual FoxPro companion files (read as part of .scx processing)
+        # Visual FoxPro companion files (read with their .scx or .vcx table)
         ".sct",
+        ".vct",
     }
 )
 

@@ -25,6 +25,8 @@ from .generic_lang import GenericExtractor
 class DartExtractor(GenericExtractor):
     """Dart dedicated extractor (Tier 1)."""
 
+    VERSION = "1.1.0"
+
     def __init__(self):
         super().__init__(language="dart")
 
@@ -35,6 +37,41 @@ class DartExtractor(GenericExtractor):
     @property
     def file_extensions(self) -> list[str]:
         return [".dart"]
+
+    def _symbol_end_line(self, node) -> int:
+        # In Dart the executable body is a sibling of the signature.
+        if node.type in ("method_signature", "function_signature"):
+            following = node.next_named_sibling
+            while following is not None and following.type in ("comment", "documentation_comment"):
+                following = following.next_named_sibling
+            if following is not None and following.type == "function_body":
+                return following.end_point[0] + 1
+        return super()._symbol_end_line(node)
+
+    def _extract_inheritance_refs(self, class_node, source, refs, class_name):
+        """Read direct bases without treating type arguments as parents."""
+        kinds = {"superclass": "inherits", "mixins": "uses_trait", "interfaces": "implements"}
+        for clause in class_node.named_children:
+            if clause.type not in kinds or clause.has_error:
+                continue
+            # A mixin list may be nested below the superclass clause.
+            groups = [clause, *(n for n in clause.named_children if n.type == "mixins")]
+            for group in groups:
+                for name in group.children:
+                    if name.type != "type_identifier":
+                        continue
+                    # Prefix-qualified names require import resolution. Neither
+                    # side of a dotted pair is an unqualified local declaration.
+                    if any(n is not None and n.type == "." for n in (name.prev_sibling, name.next_sibling)):
+                        continue
+                    refs.append(
+                        self._make_reference(
+                            target_name=self.node_text(name, source),
+                            kind=kinds[group.type],
+                            line=name.start_point[0] + 1,
+                            source_name=class_name,
+                        )
+                    )
 
     def _classify_node(self, node) -> str | None:
         """Map Dart node types to Roam's symbol kinds."""

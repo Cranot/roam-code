@@ -872,7 +872,7 @@ def _ws_understand_text(config: dict, data: dict) -> None:
 
 
 def _ws_context_summary(_config: dict, data: dict, symbol: str) -> dict:
-    found_repos = [found["repo"] for found in data["found_in"]]
+    found_repos = list(dict.fromkeys(found["repo"] for found in data["found_in"]))
     edge_count = len(data["cross_repo_edges"])
     return {
         "symbol": symbol,

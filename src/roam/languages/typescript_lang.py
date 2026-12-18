@@ -118,7 +118,7 @@ _TS_TYPE_CONTEXT_NODES = frozenset(
 class TypeScriptExtractor(JavaScriptExtractor):
     """TypeScript extractor extending JavaScript with TS-specific constructs."""
 
-    VERSION = "2.3.1"
+    VERSION = "2.3.2"
 
     @property
     def language_name(self) -> str:
@@ -565,23 +565,28 @@ class TypeScriptExtractor(JavaScriptExtractor):
         if imported is not None:
             if imported[1] == "*" or self._lexical_binding(node, name, source, local_only=True, type_only=True):
                 return
-        elif hasattr(self, "_binding_cache"):
-            # A bare alias (including the head of Box<T>) must not resolve
-            # to an unrelated module just because the spelling is unique.
-            value = node.parent if node.parent.type == "generic_type" else node
-            if value.parent.type == "type_alias_declaration" and value == value.parent.child_by_field_name("value"):
-                binding = self._lexical_binding(node, name, source, type_only=True)
-                if binding is None:
-                    return
-                parent = binding.declaration.parent
-                if parent is not None and parent.type == "export_statement":
-                    parent = parent.parent
-                if parent is None or parent.type != "program":
-                    return
+        # A bare alias (including the head of Box<T>) or a nested payload
+        # must not resolve to an unrelated module by unique spelling alone.
+        value = node.parent if node.parent.type == "generic_type" else node
+        require_binding = value.parent.type == "type_alias_declaration" and value == value.parent.child_by_field_name(
+            "value"
+        )
         # A type parameter on an interface, alias or callback doesn't
         # introduce a JavaScript value scope. It still hides an import.
         ancestor = node.parent
         while ancestor is not None and ancestor.type != "program":
+            if (
+                ancestor.type == "default_type"
+                or (
+                    ancestor.type in {"property_signature", "method_signature", "call_signature", "construct_signature"}
+                    and ancestor.parent.type == "object_type"
+                )
+                or (
+                    ancestor.type in {"required_parameter", "optional_parameter"}
+                    and ancestor.parent.type == "tuple_type"
+                )
+            ):
+                require_binding = True
             params = ancestor.child_by_field_name("type_parameters")
             if params is not None:
                 for param in params.named_children:
@@ -589,6 +594,15 @@ class TypeScriptExtractor(JavaScriptExtractor):
                     if declared is not None and self.node_text(declared, source) == name:
                         return
             ancestor = ancestor.parent
+        if require_binding and imported is None and hasattr(self, "_binding_cache"):
+            binding = self._lexical_binding(node, name, source, type_only=True)
+            if binding is None:
+                return
+            parent = binding.declaration.parent
+            if parent is not None and parent.type == "export_statement":
+                parent = parent.parent
+            if parent is None or parent.type != "program":
+                return
         ref = self._make_reference(
             target_name=name, kind="type_ref", line=node.start_point[0] + 1, source_name=scope_name
         )
@@ -634,6 +648,20 @@ class TypeScriptExtractor(JavaScriptExtractor):
                 self._annotation_reference(child, source, refs, scope_name)
             elif ctype == "generic_type":
                 self._walk_type_node(child, source, refs, scope_name)
+            elif ctype in {
+                "property_signature",
+                "method_signature",
+                "call_signature",
+                "construct_signature",
+                "default_type",
+            }:
+                # Inline object members and generic defaults carry types but
+                # their labels are not references. Preserve the enclosing owner.
+                self._walk_type_node(child, source, refs, scope_name)
+            elif ntype == "tuple_type" and ctype in {"required_parameter", "optional_parameter"}:
+                type_ann = child.child_by_field_name("type")
+                if type_ann is not None:
+                    self._walk_type_node(type_ann, source, refs, scope_name)
             elif ctype == "formal_parameters":
                 # Parameter list inside function_type / constructor_type.
                 # Each parameter may carry a type_annotation; walk those.
@@ -714,7 +742,7 @@ class TypeScriptExtractor(JavaScriptExtractor):
             if (
                 node.type == "type_alias_declaration"
                 and child == node.child_by_field_name("value")
-                and ctype in {"type_identifier", "generic_type"}
+                and (ctype in {"type_identifier", "generic_type"} or ctype in _TS_TYPE_CONTEXT_NODES)
             ):
                 declared = node.child_by_field_name("name")
                 owner = self.node_text(declared, source) if declared is not None else scope_name

@@ -128,7 +128,7 @@ def _normalize_reference(ref: dict) -> dict | None:
         "line": line,
         "import_path": ref.get("import_path"),
     }
-    # Preserve receiver evidence across the extractor/indexer boundary.
+    # Preserve receiver and SQL ownership evidence through normalization.
     for key in (
         "receiver",
         "receiver_owner",
@@ -144,6 +144,8 @@ def _normalize_reference(ref: dict) -> dict | None:
         "python_base_module",
         "python_import_module",
         "python_constructor_module",
+        "sql_index",
+        "sql_ambiguous_relation",
     ):
         if key in ref:
             result[key] = ref[key]

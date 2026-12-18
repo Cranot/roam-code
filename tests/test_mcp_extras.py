@@ -371,6 +371,11 @@ class TestWatcherClassification:
     def test_code_file_python(self):
         assert watcher._is_code_file("src/foo.py") is True
 
+    def test_watches_mapped_sources_and_both_foxpro_companions(self):
+        for suffix in ("PRG", "mpr", "SCX", "sct", "vcx", "VcT", "mts", "cts", "dart", "sh", "css"):
+            assert watcher._is_code_file("src/part." + suffix), suffix
+        assert not watcher._is_code_file("data.dbf")
+
     def test_non_code_lockfile(self):
         assert watcher._is_code_file("yarn.lock") is False
         assert watcher._is_code_file("Pipfile.lock") is False

@@ -28,13 +28,166 @@ def _checked_float(text):
     return value
 
 
-def read_case_pairs(raw):
+_COSTS = ("total_bytes", "encode_us", "decode_us", "peak_bytes")
+
+
+def _trial_label(value):
+    return isinstance(value, str) and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,47}", value)
+
+
+def _cost(value, minimum=0):
+    return type(value) is int and minimum <= value <= 2**53 - 1
+
+
+def _compression_row(trial, limits):
+    columns = {"name", "context", "input_sha256", "decoded_sha256", "archive_bytes", "overhead", *_COSTS[1:]}
+    if not isinstance(trial, dict) or set(trial) != columns or not _trial_label(trial["name"]):
+        raise ValueError("Supply the required compression trial fields and a short name")
+    if not _trial_label(trial["context"]) or not all(
+        isinstance(trial[key], str) and re.fullmatch("[a-f0-9]{64}", trial[key])
+        for key in ("input_sha256", "decoded_sha256")
+    ):
+        raise ValueError("Supply a context label and lowercase input and decoded SHA-256 digests")
+    overhead = trial["overhead"]
+    if (
+        not isinstance(overhead, dict)
+        or len(overhead) > 12
+        or any(not _trial_label(k) or k == "archive" or not _cost(v) for k, v in overhead.items())
+        or not _cost(trial["archive_bytes"], 1)
+        or not _cost(trial["archive_bytes"] + sum(overhead.values()))
+    ):
+        raise ValueError("Supply positive archive_bytes and up to 12 named, nonnegative overhead byte counts")
+    if any(trial[k] is not None and not _cost(trial[k], 1) for k in _COSTS[1:]):
+        raise ValueError("Report time and memory as positive integers or null when unavailable")
+
+    total = trial["archive_bytes"] + sum(overhead.values())
+    costs = {"total_bytes": total, **{k: trial[k] for k in _COSTS[1:]}}
+    excess = {k: costs[k] - cap for k, cap in limits.items() if costs[k] is not None and costs[k] > cap}
+    # A necessary bound, holding every other cost fixed. A zero residual does not imply a realizable design.
+    gap = excess.get("total_bytes", 0)
+    components = {"archive": trial["archive_bytes"], **overhead}
+    return {
+        "name": trial["name"],
+        "archive_bytes": trial["archive_bytes"],
+        "overhead": overhead,
+        **costs,
+        "roundtrip_match": trial["input_sha256"] == trial["decoded_sha256"],
+        "missing": [k for k in _COSTS if costs[k] is None],
+        "excess": excess,
+        "gap_after_removing": {k: max(0, gap - v) for k, v in components.items()} if gap else {},
+    }
+
+
+def _compression_ablation(spec, baseline, by_name):
+    """Signed two-factor contrast in charged bytes. Positive means joint removal costs more than addition predicts."""
+    if (
+        not isinstance(spec, dict)
+        or set(spec) != {"without_a", "without_b", "without_both"}
+        or not all(_trial_label(name) and name in by_name for name in spec.values())
+        or len({baseline["name"], *spec.values()}) != 4
+    ):
+        raise ValueError("Name four distinct trials for baseline, without_a, without_b and without_both")
+    if not baseline["roundtrip_match"] or not all(by_name[name]["roundtrip_match"] for name in spec.values()):
+        return None
+    separate = -by_name[spec["without_a"]]["saved_bytes"] - by_name[spec["without_b"]]["saved_bytes"]
+    joint = -by_name[spec["without_both"]]["saved_bytes"]
+    return {
+        **spec,
+        "joint_penalty_bytes": joint,
+        "sum_of_separate_penalties_bytes": separate,
+        "interaction_bytes": joint - separate,
+    }
+
+
+def review_compression_trials(raw):
+    """Compare reported observations for one workload. No execution, prediction or corpus extrapolation."""
+    doc = json.loads(raw, object_pairs_hook=_unique_fields)
+    if not isinstance(doc, dict) or set(doc) - {"ablation"} != {"objective", "limits", "baseline", "trials"}:
+        raise ValueError("Supply objective, limits, baseline and trials")
+    objective, limits, trials = doc["objective"], doc["limits"], doc["trials"]
+    if (
+        objective not in _COSTS
+        or not isinstance(limits, dict)
+        or any(k not in _COSTS or not _cost(v) for k, v in limits.items())
+    ):
+        raise ValueError("Choose total_bytes, encode_us, decode_us or peak_bytes with integer upper limits")
+    if not isinstance(trials, list) or not 1 <= len(trials) <= 16:
+        raise ValueError("Supply 1 to 16 trials on one input")
+    rows = [_compression_row(t, limits) for t in trials]
+    if len({(t["context"], t["input_sha256"]) for t in trials}) != 1:
+        raise ValueError("Compare the same input and measurement context")
+    by_name = {r["name"]: r for r in rows}
+    if len(by_name) != len(rows) or not _trial_label(doc["baseline"]) or doc["baseline"] not in by_name:
+        raise ValueError("Use distinct trial names and name an included baseline")
+    required = {objective, *limits}
+    baseline = by_name[doc["baseline"]]
+    for row in rows:
+        if row["overhead"].keys() != baseline["overhead"].keys():
+            raise ValueError("Declare the same overhead categories for every trial. Use zero for an absent cost.")
+        row["saved_bytes"] = (
+            baseline["total_bytes"] - row["total_bytes"]
+            if baseline["roundtrip_match"] and row["roundtrip_match"]
+            else None
+        )
+        row["feasible"] = row["roundtrip_match"] and not row["excess"] and not required.intersection(row["missing"])
+    feasible = [r for r in rows if r["feasible"]]
+    incomplete = any(not r["roundtrip_match"] or required.intersection(r["missing"]) for r in rows)
+    partial = incomplete or any(r["missing"] for r in rows)
+    best = []
+    frontier = None
+    if incomplete:
+        status = "incomplete"
+        verdict = "Incomplete comparison. Check decoded digests and required measurements before ranking."
+    elif not feasible:
+        status = "infeasible"
+        verdict = f"No reported trial meets all limits across {len(rows)} trials"
+        if partial:
+            verdict += ". Some optional measurements are unavailable."
+    else:
+        status = "compared"
+        value = min(r[objective] for r in feasible)
+        best = [r["name"] for r in feasible if r[objective] == value]
+        verdict = f"Lowest reported {objective} among {len(feasible)}/{len(rows)} feasible trials: {value} ({', '.join(best)})"
+        if partial:
+            verdict += ". Missing measurements prevent a full frontier."
+    if not partial:
+        # Keep equal points and exclude only strictly dominated feasible choices.
+        def dominates(a, b):
+            return all(a[k] <= b[k] for k in _COSTS) and any(a[k] < b[k] for k in _COSTS)
+
+        frontier = [r["name"] for r in feasible if not any(dominates(other, r) for other in feasible)]
+    summary = {
+        "verdict": verdict,
+        "status": status,
+        "partial_success": partial,
+        "best": best,
+        "frontier": frontier,
+        "trial_count": len(rows),
+        "feasible_count": len(feasible),
+    }
+    return summary, {
+        "objective": objective,
+        "limits": limits,
+        "baseline": doc["baseline"],
+        "ablation": _compression_ablation(doc["ablation"], baseline, by_name) if "ablation" in doc else None,
+        "input_sha256": trials[0]["input_sha256"],
+        "context": trials[0]["context"],
+        "definition": (
+            "Reported observations on one input. Total bytes include the archive plus declared overhead. "
+            "Savings are relative to the baseline. Removal gaps hold other components fixed. "
+            "Roam compares supplied digests and does not run codecs or verify the measurement environment."
+        ),
+        "trials": rows,
+    }
+
+
+def read_case_pairs(raw, *, counts_only=False):
     """Validate a bounded, single-observation-per-input data set. Never execute supplied code."""
     from roam.graph.fingerprint import case_value
 
     doc = json.loads(raw, object_pairs_hook=_unique_fields, parse_float=_checked_float, parse_constant=_checked_float)
     fields = {"target", "sha256", "reference_kind", "reference", "task", "cases"}
-    optional = {"dependencies", "probe", "checks", "state_key", "alternatives", "followups"}
+    optional = {"membership", "dependencies", "probe", "checks", "state_key", "alternatives", "followups", "case_costs"}
     if not isinstance(doc, dict) or set(doc) - optional != fields:
         raise ValueError("Supply target, sha256, task, reference_kind, reference and cases")
     if not all(isinstance(doc[k], str) and doc[k].strip() for k in fields - {"cases"}):
@@ -51,8 +204,14 @@ def read_case_pairs(raw):
         )
     ):
         raise ValueError("Use at most 64 indexed dependency paths and their lowercase SHA-256 values")
-    if not isinstance(doc["cases"], list) or not 1 <= len(doc["cases"]) <= 256:
-        raise ValueError("Supply 1 to 256 cases")
+    # Direct aggregates can check uniqueness over a larger population. Keep
+    # pairwise searches and any future analysis options on the smaller bound.
+    direct = set(doc) <= fields | {"dependencies", "checks", "membership"}
+    limit = 4096 if counts_only and direct else 256
+    if not isinstance(doc["cases"], list) or not 1 <= len(doc["cases"]) <= limit:
+        raise ValueError(f"Supply 1 to {limit} cases")
+    if "membership" in doc and not isinstance(doc["membership"], dict):
+        raise ValueError("Supply the membership definition as an object")
     ids, inputs = set(), set()
     for row in doc["cases"]:
         if not isinstance(row, dict) or set(row) - {"id", "inputs", "reference", "observed"}:
@@ -64,6 +223,10 @@ def read_case_pairs(raw):
             raise ValueError("Give each case a distinct inputs object, including any relevant state")
         ids.add(key)
         inputs.add(case_value(row["inputs"]))
+    if "case_costs" in doc:
+        if "alternatives" not in doc:
+            raise ValueError("Supply alternatives with case_costs")
+        _check_case_costs(doc["case_costs"], ids)
     if doc["reference_kind"] == "unavailable" and (
         not {"probe", "state_key", "alternatives", "followups"}.intersection(doc)
         or any("reference" in row for row in doc["cases"])
@@ -75,7 +238,116 @@ def read_case_pairs(raw):
     return doc
 
 
-def translation_plan(alternatives, rows):
+def _check_case_costs(costs, ids):
+    # Even a 256-row sum stays exact for clients using IEEE-754 doubles.
+    if (
+        not isinstance(costs, dict)
+        or costs.keys() != ids
+        or any(type(c) is not int or not 0 <= c < 2**45 for c in costs.values())
+    ):
+        raise ValueError("Give each case ID exactly one integer cost from 0 to 35184372088831")
+
+
+def _separation_batches(choices, costs=None):
+    """Best batch per union of pair masks, optionally projected to a fixed subset.
+
+    Every unprojected union corresponds to a partition of the candidates by
+    prediction vector. Projection commutes with union, so either pass has at
+    most Bell(8) = 4,140 states, even for 256 distinct inputs.
+    """
+    best = {0: (0, 0, ())}
+    for mask, rank in sorted(choices.items(), key=lambda item: item[1]):
+        price = costs[rank[-1]] if costs is not None else 0
+        for covered, (total, count, chosen) in list(best.items()):
+            merged = covered | mask
+            if merged == covered:
+                continue
+            trial = (total + price, count + 1, (*chosen, rank))
+            prior = best.get(merged)
+            if prior is None or trial < prior:
+                best[merged] = trial
+    return {mask: batch for mask, (_, _, batch) in best.items()}
+
+
+def _resilient_batch(pairs, selected, masks, choices, costs=None):
+    """Augment a fixed minimum with a second distinct input wherever possible."""
+    once = twice = 0
+    for key in selected:
+        twice |= once & masks[key]
+        once |= masks[key]
+
+    # Keep a second case even when its partition duplicates a chosen case.
+    # Only after excluding selected IDs can we collapse equal projected masks.
+    needed = once & ~twice
+    available = 0
+    extras = {}
+    for key, mask in masks.items():
+        extra = mask & needed
+        if not extra or key in selected:
+            continue
+        available |= extra
+        rank = (*choices[mask][:-1], key)
+        price = costs[key] if costs is not None else 0
+        if extra not in extras or (price, rank) < extras[extra]:
+            extras[extra] = (price, rank)
+    selected_extras = _separation_batches({k: r for k, (_, r) in extras.items()}, costs)[available]
+    additional = [rank[-1] for rank in selected_extras]
+    singles = [
+        {"pair": list(pair), "id": next(key for key in selected if masks[key] & (1 << i))}
+        for i, pair in enumerate(pairs)
+        if (needed & ~available) & (1 << i)
+    ]
+    result = {
+        "selected_ids": [*selected, *additional],
+        "additional_ids": additional,
+        "protected_pairs": (twice | available).bit_count(),
+        "single_witness_pairs": singles,
+        "survives_one_removal": not singles if once else None,
+    }
+    if costs is None:
+        result["minimum_additional"] = len(additional)
+        goal = "Fewest extra unanswered inputs with the original minimum fixed. Replacing that batch could use fewer total checks."
+    else:
+        result["total_cost"] = sum(costs[key] for key in result["selected_ids"])
+        goal = "Lowest additional cost with the cheapest batch fixed. Replacing that batch could cost less overall."
+    result["definition"] = (
+        goal + " Each protected prediction pair remains distinct after removing any one selected input. "
+        "Single-witness pairs need new inputs. This covers missing checks only. "
+        "An incorrect answer can still reject the right candidate."
+    )
+    return result
+
+
+def _least_cost_plan(pairs, masks, choices, target, required, costs):
+    # Collapsing equal partitions by their original ID can discard cheap
+    # witnesses. Price each representative first, including reserve choices.
+    cheapest = {}
+    for key, mask in masks.items():
+        if mask and (mask not in cheapest or (costs[key], key) < cheapest[mask]):
+            cheapest[mask] = (costs[key], key)
+    ranks = {mask: (*choices[mask][:-1], key) for mask, (_, key) in cheapest.items()}
+    batches = _separation_batches(ranks, costs)
+    selected = [r[-1] for r in batches[target]]
+    challenge = challenge_cost = None
+    if required is not None:
+        viable = (batch for mask, batch in batches.items() if mask & required == required)
+        best = min(viable, key=lambda b: (sum(costs[r[-1]] for r in b), len(b), b))
+        challenge = [r[-1] for r in best]
+        challenge_cost = sum(costs[k] for k in challenge)
+    return {
+        "selected_ids": selected,
+        "total_cost": sum(costs[k] for k in selected),
+        "challenge_ids": challenge,
+        "challenge_cost": challenge_cost,
+        "resilient": _resilient_batch(pairs, selected, masks, choices, costs),
+        "definition": (
+            "Minimize summed case_costs for the same separable pairs, then the number of checks. "
+            "Supplied costs are independent estimates. Shared setup and parallelism can change actual elapsed time."
+        ),
+    }
+
+
+def translation_plan(alternatives, rows, *, case_costs=None):
     """Choose a minimum batch of unanswered cases separating the remaining predictions."""
     from collections import Counter
 
@@ -86,6 +358,8 @@ def translation_plan(alternatives, rows):
     if any("observed" not in row for row in rows):
         raise ValueError("Supply observed results for every case when planning translations")
     observed = {r["id"]: r["observed"] for r in rows}
+    if case_costs is not None:
+        _check_case_costs(case_costs, observed.keys())
     for name, values in alternatives.items():
         if name in {"observed", "reference"} or not re.fullmatch(r"[\w.-]{1,100}", name):
             raise ValueError("Use simple alternative names distinct from observed and reference")
@@ -117,28 +391,19 @@ def translation_plan(alternatives, rows):
     # candidates would survive a match to the observed result, then by ID.
     observed_pairs = sum(1 << i for i, pair in enumerate(pairs) if "observed" in pair)
     choices = {}
+    masks = {}
     target = 0
     for key in pending:
         mask = sum(1 << i for i, (a, b) in enumerate(pairs) if predictions[a][key] != predictions[b][key])
+        masks[key] = mask
         if mask and mask not in choices:
             groups = Counter(predictions[name][key] for name in remaining)
             choices[mask] = (max(groups.values()), -(mask & observed_pairs).bit_count(), key)
             target |= mask
 
-    # The union of separation masks is itself a partition of the candidates.
-    # Eight candidates yield at most Bell(8) = 4,140 distinct states.
-    best = {0: ()}
-    for mask, rank in sorted(choices.items(), key=lambda item: item[1]):
-        for covered, chosen in list(best.items()):
-            merged = covered | mask
-            if merged == covered:
-                continue
-            trial = (*chosen, rank)
-            prior = best.get(merged)
-            if prior is None or (len(trial), trial) < (len(prior), prior):
-                best[merged] = trial
+    best = _separation_batches(choices)
     selected = [rank[-1] for rank in best[target]]
-    challenge = tied_to_observed = None
+    challenge = tied_to_observed = required = None
     if "observed" in remaining:
         # A match to the current implementation can eliminate several rivals
         # without distinguishing those rivals from each other.
@@ -152,7 +417,7 @@ def translation_plan(alternatives, rows):
         status = "one_remaining"
     else:
         status = "needs_reference" if selected else "needs_inputs"
-    return {
+    result = {
         "status": status,
         "candidates": len(predictions),
         "answered": len(known),
@@ -164,6 +429,7 @@ def translation_plan(alternatives, rows):
         "unresolved": [names for names in signatures.values() if len(names) > 1],
         "minimum": len(selected),
         "selected_ids": selected,
+        "resilient": _resilient_batch(pairs, selected, masks, choices),
         "challenge_minimum": len(challenge) if challenge is not None else None,
         "challenge_ids": challenge,
         "tied_to_observed": tied_to_observed,
@@ -173,6 +439,9 @@ def translation_plan(alternatives, rows):
             "Each rejection names one conflicting reference ID. Rerun after each independent answer."
         ),
     }
+    if case_costs is not None:
+        result["least_cost"] = _least_cost_plan(pairs, masks, choices, target, required, case_costs)
+    return result
 
 
 def _probe_inputs(spec, inputs, rows):
@@ -865,7 +1134,299 @@ def field_checks(checks, rows, probe, alternatives=None, *, allow_empty=False):
     return report
 
 
-def compare_case_pairs(rows):
+def _membership_spec(spec, size):
+    if not isinstance(spec, dict) or set(spec) - {"key", "group_by", "population", "rule", "decision", "evidence"}:
+        raise ValueError("Supply membership key, population, optional group_by and rule")
+    key = spec.get("key")
+    group = spec.get("group_by", [])
+    for names in (key, group):
+        if (
+            not isinstance(names, list)
+            or len(names) > 16
+            or not all(isinstance(s, str) and s.strip() for s in names)
+            or len(set(names)) != len(names)
+        ):
+            raise ValueError("Use up to 16 distinct input names in membership key and group_by")
+    if not key or not set(group) <= set(key):
+        raise ValueError("Supply a nonempty membership key and group by a subset of that key")
+    if type(spec.get("population")) is not int or not size <= spec["population"] <= 2**53 - 1:
+        raise ValueError("Declare the full membership population, at least the supplied row count")
+    if spec.get("rule", "equal") not in ("equal", "covers"):
+        raise ValueError("Use membership rule equal or covers")
+    return key, group
+
+
+def _decision_pairs(rows, policy):
+    """Project typed outcomes onto their decision, retaining same-decision disagreements."""
+    decision = policy.get("decision")
+    fields = policy.get("evidence")
+    if (
+        policy.get("rule", "equal") != "equal"
+        or not isinstance(decision, str)
+        or not decision.strip()
+        or not isinstance(fields, list)
+        or not 1 <= len(fields) <= 15
+        or not all(isinstance(s, str) and s.strip() for s in fields)
+        or len(set(fields)) != len(fields)
+        or decision in fields
+    ):
+        raise ValueError("Use rule equal, one Boolean decision field and 1 to 15 distinct evidence fields")
+    allowed = {decision, *fields}
+    projected, mismatches = [], []
+    for row in rows:
+        pair = {"id": row["id"], "inputs": row["inputs"]}
+        for side in ("reference", "observed"):
+            if side not in row:
+                continue
+            obj = row[side]
+            if not isinstance(obj, dict) or set(obj) - allowed:
+                raise ValueError("Use objects with only the declared decision and evidence fields")
+            for name, value in obj.items():
+                if name == decision:
+                    if type(value) is not bool:
+                        raise ValueError("Use Boolean decisions")
+                elif type(value) not in (str, bool, int) or isinstance(value, str) and not value.strip():
+                    raise ValueError("Use nonblank strings, integers or Booleans for decision evidence")
+            if obj.keys() == allowed:
+                pair[side] = obj[decision]
+        if "reference" in pair and "observed" in pair and pair["reference"] == pair["observed"]:
+            # Python equates 1 with True. The wire contract distinguishes them.
+            if any(
+                type(row["reference"][k]) is not type(row["observed"][k]) or row["reference"][k] != row["observed"][k]
+                for k in fields
+            ):
+                mismatches.append(row["id"])
+        projected.append(pair)
+    return projected, mismatches
+
+
+def _key_projections(rows, key, counts_only):
+    """Try each field alone and omitted. Column order identifies anonymous aggregate results."""
+    # A two-bit mask per side records whether a bucket contains both truth values.
+    items = [
+        (
+            tuple(row["inputs"][k] for k in key),
+            (1 << row["reference"] if "reference" in row else 0) | (4 << row["observed"] if "observed" in row else 0),
+        )
+        for row in rows
+    ]
+
+    def measure(position, alone):
+        buckets = {}
+        for identity, mask in items:
+            value = identity[position] if alone else identity[:position] + identity[position + 1 :]
+            buckets[value] = buckets.get(value, 0) | mask
+        return {
+            "distinct": len(buckets),
+            "conflated": len(items) - len(buckets),
+            "mixed_reference": sum(mask & 3 == 3 for mask in buckets.values()),
+            "mixed_observed": sum(mask & 12 == 12 for mask in buckets.values()),
+        }
+
+    result = []
+    for i, name in enumerate(key):
+        row = {"alone": measure(i, True), "without": measure(i, False)}
+        if not counts_only:
+            row["field"] = name
+        result.append(row)
+    return result
+
+
+def membership_report(rows, spec=None, *, counts_only=False):
+    """Count who changed sides before display limits. Never pair two individuals as a causal swap."""
+    from collections import Counter
+
+    if spec is None:
+        # Without a declaration the whole distinct input is the identity.
+        # Only infer membership from actual booleans. Null and 0 have different meanings.
+        values = [r[k] for r in rows for k in ("reference", "observed") if k in r]
+        if not values or any(type(v) is not bool for v in values):
+            return None
+        key, group = [], []
+    else:
+        key, group = _membership_spec(spec, len(rows))
+    policy = spec or {}
+    detailed = "decision" in policy or "evidence" in policy
+    if detailed:
+        rows, evidence_mismatches = _decision_pairs(rows, policy)
+    missing = policy.get("population", len(rows)) - len(rows)
+    total = Counter()
+    seen = set()
+    scope_counts = {}
+    witnesses = {}
+    for row in rows:
+        inputs = row["inputs"]
+        if key:
+            identity = tuple(inputs.get(k) for k in key)
+            if any(type(x) not in (int, str) or (isinstance(x, str) and not x.strip()) for x in identity):
+                raise ValueError("Use nonempty strings or integers for every membership key component")
+            if identity in seen:
+                raise ValueError("Supply one observation per distinct membership key")
+            seen.add(identity)
+        bucket = scope_counts.setdefault(tuple(inputs[k] for k in group), Counter())
+        if any(k in row and type(row[k]) is not bool for k in ("reference", "observed")):
+            raise ValueError("Use Boolean membership observations, omitting unavailable sides")
+        if "reference" not in row or "observed" not in row:
+            missing += 1
+            continue
+        left, right = row["reference"], row["observed"]
+        if left == right:
+            name = "both_true" if left else "both_false"
+        else:
+            name = "reference_only" if left else "observed_only"
+            if not counts_only:
+                witnesses[name] = min(row["id"], witnesses.get(name, row["id"]))
+        total[name] += 1
+        bucket[name] += 1
+
+    lost, added = total["reference_only"], total["observed_only"]
+    within = sum(2 * min(c["reference_only"], c["observed_only"]) for c in scope_counts.values())
+    result = {
+        "population": policy.get("population", len(rows)),
+        "compared": sum(total.values()),
+        "unknown": missing,
+        "reference_true": total["both_true"] + lost,
+        "observed_true": total["both_true"] + added,
+        "both_true": total["both_true"],
+        "both_false": total["both_false"],
+        "reference_only": lost,
+        "observed_only": added,
+        "different_members": lost + added,
+        "violations": lost + (0 if policy.get("rule") == "covers" else added),
+        "group_count": len(scope_counts),
+        "groups_with_differences": sum(bool(c["reference_only"] or c["observed_only"]) for c in scope_counts.values()),
+        "cancelled_within_groups": within,
+        "cancelled_across_groups": 2 * min(lost, added) - within,
+    }
+    if len(key) > 1:
+        result["key_projections"] = _key_projections(rows, key, counts_only)
+    if detailed:
+        result["same_decision_different_evidence"] = len(evidence_mismatches)
+        result["violations"] += len(evidence_mismatches)
+        if evidence_mismatches and not counts_only:
+            witnesses["evidence"] = min(evidence_mismatches)
+    if not counts_only:
+        result.update(
+            witnesses=witnesses,
+            rule=policy.get("rule", "equal"),
+            definition="Boolean observations on complete pairs. Opposite differences cancel in the net count. "
+            "Covers requires every reference member to be observed. Witnesses are case IDs.",
+        )
+    return result
+
+
+def membership_test(document, rows):
+    """Bind the entire reviewed input context. Only observations and code hashes may change."""
+    import hashlib
+
+    header = {k: v for k, v in document.items() if k not in ("sha256", "dependencies")}
+    expected = sorted(json.dumps([row["inputs"], row["reference"]], sort_keys=True) for row in rows)
+    frozen = [header, sorted(document.get("dependencies", {})), expected]
+    digest = hashlib.sha256(json.dumps(frozen, sort_keys=True).encode()).hexdigest()
+    return _MEMBERSHIP_TEST.replace("__REFERENCE_SHA256__", digest)
+
+
+_MEMBERSHIP_TEST = r'''"""Run with a fresh cases JSON file as argv[1], or set ROAM_CASES for pytest."""
+import hashlib
+import json
+import math
+import os
+import re
+import sys
+from decimal import Decimal
+from pathlib import Path
+
+
+_INVALID = (OSError, ValueError, TypeError, KeyError, IndexError, RecursionError)
+
+
+def _unique(items):
+    result = dict(items)
+    if len(result) != len(items):
+        raise ValueError("Duplicate JSON field")
+    return result
+
+
+def _number(text):
+    value = float(text)
+    if not math.isfinite(value) or Decimal(str(value)) != Decimal(text):
+        raise ValueError("Invalid number")
+    return value
+
+
+def evaluate(path):
+    with Path(path).open("rb") as stream:
+        raw = stream.read(1048577)
+    if len(raw) > 1048576:
+        raise ValueError("Oversized capture")
+    doc = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=_unique, parse_float=_number, parse_constant=_number)
+    if not isinstance(doc, dict):
+        raise ValueError("Invalid capture")
+    rows = doc.pop("cases")
+    dependencies = doc.pop("dependencies", {})
+    if not isinstance(dependencies, dict) or not all(
+        isinstance(value, str) and re.fullmatch("[a-f0-9]{64}", value)
+        for value in (doc.pop("sha256"), *dependencies.values())
+    ):
+        raise ValueError("Invalid source binding")
+    if not isinstance(rows, list) or not 1 <= len(rows) <= 256:
+        raise ValueError("Invalid population")
+    expected = []
+    identifiers = set()
+    for row in rows:
+        if not isinstance(row, dict) or row.keys() != {"id", "inputs", "reference", "observed"}:
+            raise ValueError("Incomplete or unexpected fields")
+        key = row["id"]
+        if not isinstance(key, str) or not re.fullmatch(r"[\w.-]{1,100}", key) or key in identifiers:
+            raise ValueError("Invalid case identity")
+        identifiers.add(key)
+        expected.append(json.dumps([row["inputs"], row["reference"]], sort_keys=True))
+    frozen = json.dumps([doc, sorted(dependencies), sorted(expected)], sort_keys=True).encode()
+    if hashlib.sha256(frozen).hexdigest() != "__REFERENCE_SHA256__":
+        raise ValueError("Reference, inputs, population or scope changed")
+
+    spec = doc["membership"]
+    failures = 0
+    for row in rows:
+        ref, obs = row["reference"], row["observed"]
+        if "decision" in spec:
+            name = spec["decision"]
+            if not isinstance(obs, dict) or obs.keys() != ref.keys() or type(obs[name]) is not bool:
+                raise ValueError("Incomplete outcome")
+            for field in spec["evidence"]:
+                value = obs[field]
+                if type(value) not in (str, bool, int) or isinstance(value, str) and not value.strip():
+                    raise ValueError("Invalid evidence")
+            json.dumps(obs, ensure_ascii=False).encode()
+            failures += any(type(ref[k]) is not type(obs[k]) or ref[k] != obs[k] for k in ref)
+        else:
+            if type(obs) is not bool:
+                raise ValueError("Missing or non-Boolean observation")
+            failures += ref != obs and (ref or spec.get("rule") != "covers")
+    return failures
+
+
+def test_membership():
+    try:
+        failures = evaluate(os.environ["ROAM_CASES"])
+    except _INVALID:
+        raise AssertionError("UNKNOWN invalid or changed evidence") from None
+    if failures:
+        raise AssertionError(f"{failures} membership violations")
+
+
+if __name__ == "__main__":
+    try:
+        count = evaluate(sys.argv[1])
+    except _INVALID:
+        print("UNKNOWN invalid or changed evidence")
+        sys.exit(3)
+    print(f"RED {count} findings" if count else "GREEN")
+    sys.exit(1 if count else 0)
+'''
+
+
+def compare_case_pairs(rows, *, find_contrast=True):
     """Find a difference and the agreeing control with the fewest changed top-level fields."""
     from roam.graph.fingerprint import case_value
 
@@ -877,7 +1438,13 @@ def compare_case_pairs(rows):
         else:
             state = "equal" if case_value(r["observed"]) == case_value(r["reference"]) else "different"
         groups[state].append({**r, "comparison": state, "expected_answer": None})
-        encoded[r["id"]] = {k: case_value(v) for k, v in r["inputs"].items()}
+        if find_contrast:
+            encoded[r["id"]] = {k: case_value(v) for k, v in r["inputs"].items()}
+
+    # Aggregate reports never emit the nearest control. Avoid the quadratic
+    # difference-by-control search even when the cases include field checks.
+    if not find_contrast:
+        return groups, None
 
     def distances():
         for diff in groups["different"]:

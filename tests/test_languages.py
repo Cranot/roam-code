@@ -2273,6 +2273,101 @@ def test_all_mapped_extensions_agree_on_extractor():
         get_extractor("unregistered_language")
 
 
+def test_css_custom_properties_are_declarations_not_reads_or_text():
+    from roam.languages.registry import get_extractor
+    from roam.parser_pack import get_parser
+
+    source = b"""/* --fake: green; */
+:root { --ink: blue; --Ink: var(--ink); }
+.panel { content: '--string: red'; color: var(--external); }
+@media print {
+  .panel { --ink: black; }
+}
+@property --registered { syntax: '<color>'; initial-value: red; }
+"""
+    tree = get_parser("css").parse(source)
+    assert not tree.root_node.has_error
+    symbols = get_extractor("css").extract_symbols(tree, source, "layout.css")
+    assert [(s["name"], s["kind"], s["line_start"]) for s in symbols] == [
+        ("--ink", "property", 2),
+        ("--Ink", "property", 2),
+        ("--ink", "property", 5),
+    ]
+    assert not any(s["is_exported"] for s in symbols)
+
+
+def test_css_custom_properties_reach_file(project_factory, cli_runner, monkeypatch):
+    project = project_factory(
+        {
+            "theme.css": ":root { --tone: red; }\n.card { --tone: var(--foreground); }\n",
+            "ordinary.py": "def ordinary(): pass\n",
+        }
+    )
+    monkeypatch.chdir(project)
+    response = invoke_cli(cli_runner, ["--json", "file", "theme.css"])
+    assert response.exit_code == 0, response.output
+    assert [s["name"] for s in json.loads(response.stdout)["symbols"]] == ["--tone", "--tone"]
+
+
+def test_shell_only_literal_unambiguous_local_commands_are_calls():
+    from roam.languages.registry import get_extractor
+    from roam.parser_pack import get_parser
+
+    source = b"""function report { echo ok; }
+duplicate() { :; }
+duplicate() { :; }
+if true; then optional() { :; }; fi
+run() {
+  report "hello"
+  out=$(report)
+  x=true report | cat
+  echo report
+  command report
+  "$task"
+  ./report
+  duplicate
+  optional
+  unknown
+  # report
+  inner() { report; }
+}
+report
+"""
+    tree = get_parser("bash").parse(source)
+    assert not tree.root_node.has_error
+    refs = get_extractor("bash").extract_references(tree, source, "tools.sh")
+    assert [(r["source_name"], r["kind"], r["target_name"], r["line"]) for r in refs] == [
+        ("run", "call", "report", 6),
+        ("run", "call", "report", 7),
+        ("run", "call", "report", 8),
+    ]
+
+
+def test_shell_calls_reach_local_target_and_disappear_after_rename(project_factory, cli_runner, monkeypatch):
+    from conftest import index_in_process
+
+    project = project_factory(
+        {
+            "tools.sh": "render() { echo ok; }\nbuild() { render; }\n",
+            "other.sh": "render() { echo elsewhere; }\n",
+        }
+    )
+    monkeypatch.chdir(project)
+
+    def consumers(path):
+        response = invoke_cli(cli_runner, ["--json", "uses", path])
+        assert response.exit_code == 0, response.output
+        return [r["name"] for r in json.loads(response.stdout)["consumers"].get("call", [])]
+
+    assert consumers("tools.sh:render") == ["build"]
+    assert consumers("other.sh:render") == []
+    (project / "tools.sh").write_text("revised() { echo ok; }\nbuild() { render; }\n")
+    output, rc = index_in_process(project)
+    assert rc == 0, output
+    assert consumers("other.sh:render") == []
+    assert consumers("tools.sh:revised") == []
+
+
 def test_shell_functions_reach_file_after_full_and_incremental_index(project_factory, cli_runner, monkeypatch):
     from conftest import index_in_process
 
@@ -2367,3 +2462,125 @@ class TestExtractorRegistryDriftGuard:
             assert isinstance(inst, LanguageExtractor), (
                 f"_LANGUAGE_EXTRACTORS[{lang!r}] returned non-LanguageExtractor: {type(inst).__name__}"
             )
+
+
+def test_kotlin_imports_and_invocations_preserve_owners_and_skip_wildcards():
+    from roam.languages.kotlin_lang import KotlinExtractor
+    from roam.parser_pack import get_parser
+
+    source = b"""package app
+import lib.Screen
+import lib.Widget as Panel
+import other.*
+class View : Screen() {
+    fun show() {
+        display(build())
+        handler.paint()
+    }
+}
+"""
+    tree = get_parser("kotlin").parse(source)
+    ex = KotlinExtractor()
+    refs = ex.extract_references(tree, source, "View.kt")
+    assert [(r["target_name"], r["import_path"], r["line"]) for r in refs if r["kind"] == "import"] == [
+        ("Screen", "lib.Screen", 2),
+        ("Widget", "lib.Widget", 3),
+    ]
+    assert [(r["source_name"], r["target_name"]) for r in refs if r["kind"] == "inherits"] == [("View", "Screen")]
+    assert [(r["source_name"], r["target_name"]) for r in refs if r["kind"] == "call"] == [
+        ("View.show", "display"),
+        ("View.show", "build"),
+        ("View.show", "handler.paint"),
+    ]
+
+
+def test_kotlin_fallback_skips_comment_and_string_declarations():
+    from roam.languages.kotlin_lang import KotlinExtractor
+    from roam.parser_pack import get_parser
+
+    source = b'''package app
+val snippet = """
+    class Example {}
+    object Ignore {}
+"""
+/*
+interface Missing {}
+enum class Fake { ONE }
+*/
+class Real {}
+'''
+    tree = get_parser("kotlin").parse(source)
+    symbols = KotlinExtractor().extract_symbols(tree, source, "View.kt")
+    assert [s["name"] for s in symbols if s["kind"] in {"class", "interface", "enum"}] == ["Real"]
+
+
+def test_kotlin_package_segments_are_not_parents_or_type_arguments():
+    from roam.languages.kotlin_lang import KotlinExtractor
+    from roam.parser_pack import get_parser
+
+    source = b"class Main : demo.views.Screen<Item>(), demo.Marker {}\n"
+    tree = get_parser("kotlin").parse(source)
+    refs = KotlinExtractor().extract_references(tree, source, "View.kt")
+    assert [(r["kind"], r["target_name"]) for r in refs] == [
+        ("inherits", "demo.views.Screen"),
+        ("implements", "demo.Marker"),
+    ]
+
+
+def test_kotlin_unrelated_sibling_project_does_not_supply_bare_call(project_factory):
+    import sqlite3
+    from contextlib import closing
+
+    root = project_factory(
+        {
+            "first/Start.kt": "package first\nfun launch() {\n    ready()\n    missing()\n}\nfun ready() {}\n",
+            "second/Other.kt": "package second\nfun missing() {}\n",
+        }
+    )
+    with closing(sqlite3.connect(root / ".roam/index.db")) as db:
+        calls = db.execute(
+            "SELECT dst.name FROM edges e JOIN symbols src ON e.source_id=src.id "
+            "JOIN symbols dst ON e.target_id=dst.id WHERE src.name='launch' AND e.kind='call'"
+        ).fetchall()
+    assert calls == [("ready",)]
+
+
+def test_mixed_language_references_survive_actual_index(project_factory):
+    import sqlite3
+    from contextlib import closing
+
+    root = project_factory(
+        {
+            "View.dart": "class BaseView {}\nmixin Sizes {}\nclass Page extends BaseView with Sizes {}\n",
+            "Chain.java": (
+                "class Chain { static Chain builder() { return new Chain(); } "
+                "void render() { builder().draw(); } void draw() {} }\n"
+            ),
+            "main.swift": "func prepare() {}\nfunc run() { prepare() }\n",
+            "other/main.swift": "func prepare() {}\n",
+            "models.sql": (
+                "CREATE TABLE items (id INT PRIMARY KEY);\n"
+                "CREATE TABLE orders (item_id INT);\n"
+                "ALTER TABLE orders ADD CONSTRAINT item_fk FOREIGN KEY (item_id) REFERENCES items(id);\n"
+            ),
+            "checks.sh": "look() { echo ok; }\ncheck_suite() { look; }\n",
+        }
+    )
+    with closing(sqlite3.connect(root / ".roam/index.db")) as db:
+        links = set(
+            db.execute(
+                "SELECT src.qualified_name, e.kind, dst.qualified_name, f.path FROM edges e "
+                "JOIN symbols src ON e.source_id=src.id JOIN symbols dst ON e.target_id=dst.id "
+                "JOIN files f ON dst.file_id=f.id"
+            )
+        )
+    assert {
+        ("Page", "inherits", "BaseView", "View.dart"),
+        ("Page", "uses_trait", "Sizes", "View.dart"),
+        ("Chain.render", "call", "Chain.builder", "Chain.java"),
+        ("Chain.render", "call", "Chain.draw", "Chain.java"),
+        ("run", "call", "prepare", "main.swift"),
+        ("orders", "reference", "items", "models.sql"),
+        ("check_suite", "call", "look", "checks.sh"),
+    } <= links
+    assert ("run", "call", "prepare", "other/main.swift") not in links

@@ -9,9 +9,9 @@ from __future__ import annotations
 import re
 import sqlite3
 from collections import defaultdict, deque
+from functools import cache, cached_property
 
 from roam.commands.changed_files import is_test_file
-from roam.commands.graph_helpers import build_forward_adj
 from roam.db.connection import batched_in
 from roam.output.formatter import json_envelope, loc
 from roam.output.metric_definitions import CALLER_METRIC_RAW
@@ -338,75 +338,45 @@ def _rank_batch_files(
 
 
 def _get_propagation_scores_for_paths(conn, sym_ids, use_propagation, max_depth=3, decay=0.5):
-    """Compute per-file propagation scores for a set of seed symbol IDs.
+    """Return each file's strongest caller or callee signal within max_depth.
 
-    Builds a lightweight adjacency map (no networkx) by loading edges directly
-    from the DB, runs BFS propagation, then aggregates per-file scores as the
-    maximum propagation score of any symbol in that file.
-
-    Returns a dict mapping ``{file_path: propagation_score}`` for all files
-    reachable within max_depth from the seeds.  Returns an empty dict when
-    use_propagation is False or sym_ids is empty.
+    Only paths with a single direction contribute. Walking out to a shared
+    callee and back to its other callers can fetch an entire unrelated subtree.
     """
     if not use_propagation or not sym_ids:
         return {}
 
-    # Build a lightweight networkx-free graph using adjacency dicts
-    # to avoid importing networkx (it is a heavy dependency only loaded on demand).
-    # We implement a small BFS directly rather than constructing a DiGraph.
-
-    seed_set = set(sym_ids)
-
-    # Load edges in both directions
-    forward: dict = {}  # caller -> {callee, ...}
-    backward: dict = {}  # callee -> {caller, ...}
-
-    for batch_ids in _batch_list(list(seed_set), 400):
-        _load_neighborhood_edges(conn, batch_ids, forward, backward, max_depth)
-
-    # BFS callee direction (forward)
-    callee_scores: dict[int, float] = {s: 1.0 for s in seed_set}
-    visited_callee: dict[int, int] = {s: 0 for s in seed_set}
-    queue = deque([(s, 0) for s in seed_set])
-    while queue:
-        node, depth = queue.popleft()
-        if depth >= max_depth:
-            continue
-        for neighbor in forward.get(node, ()):
-            if neighbor in seed_set:
-                continue
-            nd = depth + 1
-            if neighbor not in visited_callee or visited_callee[neighbor] > nd:
-                visited_callee[neighbor] = nd
-                score = decay**nd
-                prev = callee_scores.get(neighbor, 0.0)
-                callee_scores[neighbor] = max(prev, score)
-                queue.append((neighbor, nd))
-
-    # BFS caller direction (backward), lower weight
-    caller_decay = decay * 0.5
-    visited_caller: dict[int, int] = {s: 0 for s in seed_set}
-    queue = deque([(s, 0) for s in seed_set])
-    while queue:
-        node, depth = queue.popleft()
-        if depth >= max_depth:
-            continue
-        for neighbor in backward.get(node, ()):
-            if neighbor in seed_set:
-                continue
-            nd = depth + 1
-            if neighbor not in visited_caller or visited_caller[neighbor] > nd:
-                visited_caller[neighbor] = nd
-                score = caller_decay**nd
-                prev = callee_scores.get(neighbor, 0.0)
-                callee_scores[neighbor] = max(prev, score)
-                queue.append((neighbor, nd))
-
-    if not callee_scores:
-        return {}
+    seeds = set(sym_ids)
+    scores = dict.fromkeys(seeds, 1.0)
+    # Each direction has its own shortest distances. A node reached in both
+    # directions must still expand in both, even if its score cannot improve.
+    for sql, step in (
+        ("SELECT target_id AS neighbor_id FROM edges WHERE source_id IN ({ph})", decay),
+        ("SELECT source_id AS neighbor_id FROM edges WHERE target_id IN ({ph})", decay * 0.5),
+    ):
+        frontier = seeds
+        visited = set(seeds)
+        for depth in range(1, max_depth + 1):
+            if not frontier:
+                break
+            next_frontier = set()
+            for row in batched_in(conn, sql, frontier, batch_size=400):
+                try:
+                    neighbor = row["neighbor_id"]
+                except TypeError:  # tuple row factory
+                    neighbor = row[0]
+                if neighbor not in visited:
+                    next_frontier.add(neighbor)
+            if not next_frontier:
+                break
+            weight = step**depth
+            for neighbor in next_frontier:
+                scores[neighbor] = max(scores.get(neighbor, 0.0), weight)
+            visited.update(next_frontier)
+            frontier = next_frontier
 
     # Map symbol_id -> file_path and aggregate per file
-    all_sym_ids = list(callee_scores.keys())
+    all_sym_ids = list(scores.keys())
     path_max_score: dict[str, float] = {}
 
     for chunk in _batch_list(all_sym_ids, 400):
@@ -424,7 +394,7 @@ def _get_propagation_scores_for_paths(conn, sym_ids, use_propagation, max_depth=
                 sym_id_val = row[0]
                 path_val = row[1]
             path_val = (path_val or "").replace("\\", "/")
-            sc = callee_scores.get(sym_id_val, 0.0)
+            sc = scores.get(sym_id_val, 0.0)
             if sc > path_max_score.get(path_val, 0.0):
                 path_max_score[path_val] = sc
 
@@ -435,51 +405,6 @@ def _batch_list(lst, size):
     """Yield successive chunks of *size* from *lst*."""
     for i in range(0, len(lst), size):
         yield lst[i : i + size]
-
-
-def _load_neighborhood_edges(conn, seed_ids, forward, backward, max_depth):
-    """BFS-expand edges up to max_depth from seed_ids, populating forward/backward."""
-    frontier = set(seed_ids)
-    visited_nodes = set(seed_ids)
-    for _depth in range(max_depth):
-        if not frontier:
-            break
-        ph = ",".join("?" * len(frontier))
-        frontier_list = list(frontier)
-        # Forward edges (callees)
-        rows = conn.execute(
-            f"SELECT source_id, target_id FROM edges WHERE source_id IN ({ph})",
-            frontier_list,
-        ).fetchall()
-        next_frontier = set()
-        for row in rows:
-            try:
-                src, tgt = row["source_id"], row["target_id"]
-            except (KeyError, TypeError):
-                # Expected branch: positional tuple rows (no key access).
-                src, tgt = row[0], row[1]
-            forward.setdefault(src, set()).add(tgt)
-            backward.setdefault(tgt, set()).add(src)
-            if tgt not in visited_nodes:
-                next_frontier.add(tgt)
-                visited_nodes.add(tgt)
-        # Backward edges (callers)
-        rows = conn.execute(
-            f"SELECT source_id, target_id FROM edges WHERE target_id IN ({ph})",
-            frontier_list,
-        ).fetchall()
-        for row in rows:
-            try:
-                src, tgt = row["source_id"], row["target_id"]
-            except (KeyError, TypeError):
-                # Expected branch: positional tuple rows (no key access).
-                src, tgt = row[0], row[1]
-            forward.setdefault(src, set()).add(tgt)
-            backward.setdefault(tgt, set()).add(src)
-            if src not in visited_nodes:
-                next_frontier.add(src)
-                visited_nodes.add(src)
-        frontier = next_frontier
 
 
 # ---------------------------------------------------------------------------
@@ -656,149 +581,158 @@ def get_coupling(conn: sqlite3.Connection, file_path: str, limit: int = 10):
     return results
 
 
-def get_affected_tests_bfs(conn: sqlite3.Connection, sym_id: int, max_hops: int = 8):
-    """BFS reverse-edge walk to find test symbols that transitively depend
-    on the target symbol.
+class CallerReach:
+    """One symbol's reverse closure shared by consumers of one command.
 
-    Loads the reverse adjacency map once (single bulk query) and then
-    BFS-walks it in memory. The previous version issued one ``SELECT
-    source_id ... WHERE target_id = ?`` per pop — on a 17K-edge graph
-    that meant ~970 queries for a moderate-fan symbol.
+    The query follows every edge kind, as the original three traversals did.
+    UNION deduplicates IDs (including cycles) before expanding their callers.
+    Keep the ordered incoming edges for shortest test witnesses, but use the
+    full positive-length closure for blast and entry points. Never share this
+    object across commands, connections or index generations.
     """
-    # Load reverse adjacency + symbol names in one query. Pulling the
-    # name here saves a follow-up batched_in on caller_ids for the
-    # ``via`` chain (we still need a separate batched_in for kind/path).
-    rev_adj: dict[int, list[tuple[int, str]]] = {}
-    try:
-        for row in conn.execute(
-            "SELECT e.target_id, e.source_id, s.name FROM edges e JOIN symbols s ON e.source_id = s.id"
-        ).fetchall():
-            try:
-                tgt = row["target_id"]
-                src = row["source_id"]
-                name = row["name"]
-            except (KeyError, TypeError):
-                tgt, src, name = row[0], row[1], row[2]
-            rev_adj.setdefault(tgt, []).append((src, name))
-    except sqlite3.Error as _exc:
-        # A database-level failure (schema drift, missing table/column,
-        # locked DB) is the only thing this bulk load legitimately raises
-        # — row-shape errors are handled inside. Degrade gracefully to an
-        # empty adjacency (return no affected tests rather than
-        # re-introducing per-hop queries) and surface the cause so an
-        # empty result isn't mistaken for "no tests depend on this".
-        # Non-DB errors (a refactor typo, an API misuse) are real bugs and
-        # deliberately propagate instead of being silently swallowed.
-        from roam.observability import log_swallowed
 
-        log_swallowed("context_helpers:get_affected_tests_bfs:rev_adj_load", _exc)
-        rev_adj = {}
+    def __init__(self, conn: sqlite3.Connection, sym_id: int):
+        self.conn = conn
+        self.sym_id = sym_id
 
-    visited: dict[int, tuple[int, str | None]] = {sym_id: (0, None)}
-    queue: deque[tuple[int, int, str | None]] = deque([(sym_id, 0, None)])
+    @cached_property
+    def _walk(self):
+        incoming = defaultdict(list)
+        sources = set()
+        paths = set()
+        # The seed starts the recursion but belongs to sources only if an
+        # edge actually leads back to it. A missing symbol still participates
+        # in raw reachability, never in the symbol-joined test witness.
+        rows = self.conn.execute(
+            "WITH RECURSIVE callers(id) AS ("
+            " VALUES(?) UNION SELECT e.source_id FROM callers c JOIN edges e ON e.target_id=c.id"
+            ") SELECT e.target_id, e.source_id, s.name, f.path"
+            " FROM callers c JOIN edges e ON e.target_id=c.id"
+            " LEFT JOIN symbols s ON s.id=e.source_id LEFT JOIN files f ON f.id=s.file_id"
+            " ORDER BY s.name, e.source_id",
+            (self.sym_id,),
+        )
+        for target, source, name, path in rows:
+            sources.add(source)
+            if name is not None:
+                incoming[target].append((source, name))
+            if source != self.sym_id and path is not None:
+                paths.add(path)
+        # cached_property publishes only after complete iteration. If a
+        # read fails, an independent section can retry on this connection.
+        return incoming, sources, paths
 
-    while queue:
-        current_id, hops, via = queue.popleft()
-        if hops >= max_hops:
-            continue
-        for src, src_name in rev_adj.get(current_id, ()):
-            new_hops = hops + 1
-            new_via = via if via else src_name
-            if src not in visited or visited[src][0] > new_hops:
-                visited[src] = (new_hops, new_via)
-                queue.append((src, new_hops, new_via))
+    def blast_radius(self):
+        _, sources, paths = self._walk
+        return {
+            "dependent_symbols": len(sources) - int(self.sym_id in sources),
+            "dependent_files": len(paths),
+        }
 
-    caller_ids = [sid for sid in visited if sid != sym_id]
-    if not caller_ids:
-        return []
+    def affected_tests(self, max_hops: int = 8):
+        """Only tests within max_hops qualify, even on a larger closure."""
+        rev_adj, _, _ = self._walk
+        sym_id = self.sym_id
+        conn = self.conn
 
-    rows = batched_in(
-        conn,
-        "SELECT s.id, s.name, s.kind, f.path as file_path, s.line_start "
-        "FROM symbols s JOIN files f ON s.file_id = f.id "
-        "WHERE s.id IN ({ph})",
-        caller_ids,
-    )
+        visited: dict[int, tuple[int, str | None]] = {sym_id: (0, None)}
+        queue: deque[tuple[int, int, str | None]] = deque([(sym_id, 0, None)])
 
-    tests = []
-    seen = set()
-    for r in rows:
-        if not is_test_file(r["file_path"]):
-            continue
-        key = (r["file_path"], r["name"])
-        if key in seen:
-            continue
-        seen.add(key)
-        hops, via = visited[r["id"]]
-        tests.append(
-            {
-                "file": r["file_path"],
-                "symbol": r["name"],
-                "kind": "DIRECT" if hops == 1 else "TRANSITIVE",
-                "hops": hops,
-                "via": via if hops > 1 else None,
-            }
+        while queue:
+            current_id, hops, via = queue.popleft()
+            if hops >= max_hops:
+                continue
+            for src, src_name in rev_adj.get(current_id, ()):
+                new_hops = hops + 1
+                new_via = via if via else src_name
+                if src not in visited or visited[src][0] > new_hops:
+                    visited[src] = (new_hops, new_via)
+                    queue.append((src, new_hops, new_via))
+
+        caller_ids = [sid for sid in visited if sid != sym_id]
+        if not caller_ids:
+            return []
+
+        rows = batched_in(
+            conn,
+            "SELECT s.id, s.name, s.kind, f.path as file_path, s.line_start "
+            "FROM symbols s JOIN files f ON s.file_id = f.id "
+            "WHERE s.id IN ({ph})",
+            caller_ids,
         )
 
-    tests.sort(
-        key=lambda t: (
-            0 if t["kind"] == "DIRECT" else 1,
-            t["hops"],
-            t["file"],
+        tests = []
+        seen = set()
+        test_path = cache(is_test_file)
+        for r in rows:
+            if not test_path(r["file_path"]):
+                continue
+            key = (r["file_path"], r["name"])
+            if key in seen:
+                continue
+            seen.add(key)
+            hops, via = visited[r["id"]]
+            tests.append(
+                {
+                    "file": r["file_path"],
+                    "symbol": r["name"],
+                    "kind": "DIRECT" if hops == 1 else "TRANSITIVE",
+                    "hops": hops,
+                    "via": via if hops > 1 else None,
+                }
+            )
+
+        tests.sort(
+            key=lambda t: (
+                0 if t["kind"] == "DIRECT" else 1,
+                t["hops"],
+                t["file"],
+            )
         )
-    )
-    return tests
+        return tests
+
+    def entry_points(self, limit: int = 5):
+        entry_rows = self.conn.execute(
+            "SELECT s.id, s.name, s.qualified_name, s.kind, "
+            "f.path as file_path, s.line_start, gm.out_degree "
+            "FROM symbols s "
+            "JOIN files f ON s.file_id = f.id "
+            "JOIN graph_metrics gm ON s.id = gm.symbol_id "
+            "WHERE gm.in_degree = 0 "
+            "AND s.kind IN ('function', 'method', 'class') "
+            "ORDER BY gm.out_degree DESC LIMIT 50"
+        ).fetchall()
+
+        if not entry_rows:
+            return []
+
+        _, sources, _ = self._walk
+        results = []
+        for ep in entry_rows:
+            if ep["id"] not in sources:
+                continue
+            results.append(
+                {
+                    "name": ep["qualified_name"] or ep["name"],
+                    "kind": ep["kind"],
+                    "location": loc(ep["file_path"], ep["line_start"]),
+                }
+            )
+            if len(results) >= limit:
+                break
+        return results
+
+
+def get_affected_tests_bfs(conn: sqlite3.Connection, sym_id: int, max_hops: int = 8):
+    return CallerReach(conn, sym_id).affected_tests(max_hops)
 
 
 def get_blast_radius(conn: sqlite3.Connection, sym_id: int):
-    """Compute downstream dependents count via BFS on reverse edges.
+    return CallerReach(conn, sym_id).blast_radius()
 
-    Loads the reverse adjacency map in a single bulk query and walks it
-    in memory. The previous version issued one ``SELECT source_id
-    ... WHERE target_id = ?`` per pop — on a 17K-edge graph that meant
-    ~970 queries for a moderate-fan symbol.
-    """
-    rev_adj: dict[int, list[int]] = {}
-    try:
-        for row in conn.execute("SELECT source_id, target_id FROM edges").fetchall():
-            try:
-                src = row["source_id"]
-                tgt = row["target_id"]
-            except (KeyError, TypeError):
-                src, tgt = row[0], row[1]
-            rev_adj.setdefault(tgt, []).append(src)
-    except sqlite3.Error as _exc:
-        # Bulk edge load failed -> empty adjacency -> blast radius of 0.
-        # Surface the cause so a DB fault isn't mistaken for "no
-        # downstream dependents". Any non-DB failure is allowed to propagate.
-        from roam.observability import log_swallowed
 
-        log_swallowed("context_helpers:get_blast_radius:rev_adj_load", _exc)
-        rev_adj = {}
-
-    visited = {sym_id}
-    queue: deque[int] = deque([sym_id])
-    while queue:
-        current = queue.popleft()
-        for src in rev_adj.get(current, ()):
-            if src not in visited:
-                visited.add(src)
-                queue.append(src)
-
-    if len(visited) <= 1:
-        return {"dependent_symbols": 0, "dependent_files": 0}
-
-    dep_ids = [sid for sid in visited if sid != sym_id]
-    file_rows = batched_in(
-        conn,
-        "SELECT DISTINCT f.path FROM symbols s JOIN files f ON s.file_id = f.id WHERE s.id IN ({ph})",
-        dep_ids,
-    )
-
-    return {
-        "dependent_symbols": len(dep_ids),
-        "dependent_files": len(file_rows),
-    }
+def get_entry_points_reaching(conn: sqlite3.Connection, sym_id: int, limit: int = 5):
+    return CallerReach(conn, sym_id).entry_points(limit)
 
 
 def get_cluster_info(conn: sqlite3.Connection, sym_id: int):
@@ -855,55 +789,6 @@ def get_similar_symbols(conn: sqlite3.Connection, sym: dict, limit: int = 10):
         }
         for r in rows
     ]
-
-
-def get_entry_points_reaching(conn: sqlite3.Connection, sym_id: int, limit: int = 5):
-    """Find entry points (in_degree=0) that can reach this symbol via
-    forward BFS."""
-    entry_rows = conn.execute(
-        "SELECT s.id, s.name, s.qualified_name, s.kind, "
-        "f.path as file_path, s.line_start, gm.out_degree "
-        "FROM symbols s "
-        "JOIN files f ON s.file_id = f.id "
-        "JOIN graph_metrics gm ON s.id = gm.symbol_id "
-        "WHERE gm.in_degree = 0 "
-        "AND s.kind IN ('function', 'method', 'class') "
-        "ORDER BY gm.out_degree DESC LIMIT 50"
-    ).fetchall()
-
-    if not entry_rows:
-        return []
-
-    adj = build_forward_adj(conn)
-
-    results = []
-    for ep in entry_rows:
-        visited = {ep["id"]}
-        queue = deque([ep["id"]])
-        found = False
-        while queue:
-            current = queue.popleft()
-            for neighbor in adj.get(current, ()):
-                if neighbor == sym_id:
-                    found = True
-                    break
-                if neighbor not in visited:
-                    visited.add(neighbor)
-                    queue.append(neighbor)
-            if found:
-                break
-        if found:
-            results.append(
-                {
-                    "name": ep["qualified_name"] or ep["name"],
-                    "kind": ep["kind"],
-                    "location": loc(ep["file_path"], ep["line_start"]),
-                }
-            )
-            if len(results) >= limit:
-                break
-
-    return results
 
 
 def get_file_context(conn: sqlite3.Connection, file_id: int, sym_id: int):
@@ -966,8 +851,12 @@ def gather_symbol_context(conn, sym, task=None, session_hint="", recent_symbols=
     ).fetchall()
 
     # --- Split callers into tests vs non-tests ---
-    test_callers = [c for c in callers if is_test_file(c["file_path"])]
-    non_test_callers = [c for c in callers if not is_test_file(c["file_path"])]
+    test_path = cache(is_test_file)
+    test_callers = []
+    non_test_callers = []
+    for caller in callers:
+        bucket = test_callers if test_path(caller["file_path"]) else non_test_callers
+        bucket.append(caller)
 
     # Rank callers by PageRank for high-fan symbols
     if len(non_test_callers) > 10:
@@ -994,7 +883,7 @@ def gather_symbol_context(conn, sym, task=None, session_hint="", recent_symbols=
             "WHERE fe.target_file_id = ?",
             (sym_file_row["id"],),
         ).fetchall()
-        test_importers = [r for r in importers if is_test_file(r["path"])]
+        test_importers = [r for r in importers if test_path(r["path"])]
 
     # --- Siblings (other exports in same file) ---
     siblings = conn.execute(
@@ -1367,8 +1256,9 @@ def gather_task_bundle(
         }
 
     # --- affected tests (file-level collapse) ---
+    reach = CallerReach(conn, sym_id)
     try:
-        raw_tests = get_affected_tests_bfs(conn, sym_id)
+        raw_tests = reach.affected_tests()
         test_rows, direct_files, total_files = summarize_tests(raw_tests, cap=test_cap)
         affected_tests = {
             "rows": test_rows,
@@ -1403,7 +1293,7 @@ def gather_task_bundle(
 
     # --- blast radius (downstream dependents) ---
     try:
-        blast_radius = get_blast_radius(conn, sym_id)
+        blast_radius = reach.blast_radius()
     except Exception as _exc:  # noqa: BLE001 -- best-effort; degrade to None
         from roam.observability import log_swallowed
 

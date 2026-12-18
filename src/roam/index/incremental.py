@@ -9,11 +9,15 @@ from pathlib import Path, PurePosixPath
 from roam.db.connection import find_project_root
 from roam.git_utils import git_status_paths, project_relative_git_paths
 from roam.index.manifest import GitSnapshot, latest_manifest
+from roam.index.parser import FOXPRO_MEMO_SUFFIXES, _pack_scx_sct, detect_language, memo_lookup_scope
 from roam.languages.registry import JS_FAMILY_LANGUAGES
 
 
 def file_hash(path: str | Path) -> str:
-    """Compute SHA-256 hash of a file."""
+    """Hash the indexed representation, including FoxPro method memo bytes."""
+    if str(path).lower().endswith(tuple(FOXPRO_MEMO_SUFFIXES)):
+        table = Path(path)
+        return hashlib.sha256(_pack_scx_sct(table, table.read_bytes(), report=False)).hexdigest()
     h = hashlib.sha256()
     with open(path, "rb") as f:
         while True:
@@ -28,7 +32,12 @@ def file_matches_index(
     path: str | Path, mtime: float | None, digest: str | None, *, compare_content: bool = False
 ) -> bool:
     """Use mtime as a fast path only when a content comparison is optional."""
-    if not compare_content and mtime is not None and abs(os.stat(path).st_mtime - mtime) < 0.001:
+    if (
+        not compare_content
+        and mtime is not None
+        and not str(path).lower().endswith(tuple(FOXPRO_MEMO_SUFFIXES))
+        and abs(os.stat(path).st_mtime - mtime) < 0.001
+    ):
         return True
     return file_hash(path) == digest
 
@@ -95,6 +104,26 @@ def python_extractor_refresh_paths(conn, manifest: dict | None) -> set[str]:
     }
 
 
+def extractor_refresh_languages(languages, manifest: dict | None) -> set[str]:
+    """Compare only indexed extractors. Python and the JS family have extra scope rules."""
+    from roam.languages.base import LanguageExtractor
+    from roam.languages.registry import get_extractor, versioned_languages
+
+    versions = ((manifest or {}).get("component_versions") or {}).get("extractors")
+    versions = versions if isinstance(versions, dict) else {}
+    candidates = set(languages).intersection(versioned_languages()) - set(JS_FAMILY_LANGUAGES) - {"python"}
+    stale = set()
+    for lang in candidates:
+        try:
+            current = str(getattr(type(get_extractor(lang)), "VERSION", LanguageExtractor.VERSION))
+        except (ImportError, ValueError, AttributeError, TypeError):
+            # A missing optional extractor cannot provide a reliable refresh stamp.
+            continue
+        if versions.get(lang) != current:
+            stale.add(lang)
+    return stale
+
+
 def _changed_django_roots(current, stored, added, modified, removed):
     """Revisit importers when a launcher or a competing module appears or disappears."""
     roots = {p.removesuffix("manage.py") for p in (*added, *modified, *removed) if p.endswith("/manage.py")}
@@ -159,6 +188,7 @@ def _changed_js_alias_roots(current, stored, added, removed):
     return roots
 
 
+@memo_lookup_scope()
 def get_index_changed_files(
     conn,
     file_paths: list[str],
@@ -195,7 +225,7 @@ def get_index_changed_files(
     # Vue and Svelte script blocks can use either extractor, so refresh the family together.
     family_paths = {row["path"] for row in rows if row["language"] in JS_FAMILY_LANGUAGES}
     has_python = any(row["language"] == "python" for row in rows)
-    previous = latest_manifest(conn) if family_paths or has_python else None
+    previous = latest_manifest(conn) if rows else None
     refresh_paths = set()
     if family_paths:
         from roam.db.freshness import _manifest_notes
@@ -228,6 +258,13 @@ def get_index_changed_files(
                     refresh_paths.add(path)
     if has_python:
         refresh_paths.update(python_extractor_refresh_paths(conn, previous))
+
+    if rows:
+        stale = extractor_refresh_languages({row["language"] for row in rows}, previous)
+        for row in rows:
+            # Previously unrecognized extensions may already have file-only rows.
+            if row["language"] in stale or (not row["language"] and detect_language(row["path"]) is not None):
+                refresh_paths.add(row["path"])
 
     modified = []
     content_paths = _git_content_paths(conn, root, git_snapshot) if git_snapshot is not None and stored else set()

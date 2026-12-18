@@ -65,7 +65,7 @@ def nested_function_definitions(body, *, include_classes=False):
 class PythonExtractor(LanguageExtractor):
     """Full Python symbol and reference extractor."""
 
-    VERSION = "3.6.0"
+    VERSION = "3.7.0"
 
     @property
     def language_name(self) -> str:
@@ -1336,28 +1336,43 @@ class PythonExtractor(LanguageExtractor):
         return True
 
     def _extract_receiver_calls(self, node, source, refs, scope_name):
-        """Walk only the callee spine in build()[0].read().strip() or factory()().
+        """Walk the receiver and its evaluated operands in build()[key()].read().
 
-        Each call owns its argument walk. Avoid copying and recursively
-        resolving ever longer prefixes for an unknown fluent interface.
+        Calls own their arguments. Visit each remaining operand once, keeping
+        receiver binding rules even for an index, a slice or a literal value.
+        Keep the ordinary walk for a selected callable such as (f or
+        (lambda x: parse(x)))(text), but do not infer calls to lambdas stored
+        in a container.
         """
-        while node is not None:
+        pending = [(node, False)]
+        while pending:
+            node, operand = pending.pop()
+            if node is None:
+                continue
             if node.type == "attribute":
-                node = node.child_by_field_name("object")
-            elif node.type == "subscript":
-                # The producer is the indexed value. The index is a separate expression.
-                node = node.child_by_field_name("value")
-            elif node.type in ("parenthesized_expression", "await"):
-                node = next((child for child in node.named_children if child.type != "comment"), None)
-            elif node.type in ("boolean_operator", "conditional_expression"):
-                # The receiver can have multiple producers, as in (load() or {}).get(key).
-                self._walk_refs(node, source, "", refs, scope_name)
-                break
+                pending.append((node.child_by_field_name("object"), operand))
             elif node.type == "call":
                 self._extract_call(node, source, refs, scope_name, receiver=True)
-                node = node.child_by_field_name("function")
-            else:
-                break
+                pending.append((node.child_by_field_name("function"), operand))
+            elif node.type in ("parenthesized_expression", "await"):
+                pending.extend((child, operand) for child in reversed(node.named_children))
+            elif node.type == "subscript":
+                value = node.child_by_field_name("value")
+                pending.extend((child, operand or child != value) for child in reversed(node.named_children))
+            elif not operand and node.type in ("boolean_operator", "conditional_expression"):
+                self._walk_refs(node, source, "", refs, scope_name)
+            elif node.type in (
+                "slice",
+                "boolean_operator",
+                "conditional_expression",
+                "binary_operator",
+                "dictionary",
+                "pair",
+                "list",
+                "tuple",
+                "set",
+            ):
+                pending.extend((child, True) for child in reversed(node.named_children))
 
     def _module_member(self, node, source):
         root = node.child_by_field_name("object")

@@ -532,7 +532,7 @@ def _call_source(source_name, source_file, line, file_symbols, symbols_by_qualif
         if match is not None:
             return match
     # A FoxPro SCX form is the file-level declaration, stored as a class.
-    form_name = os.path.splitext(os.path.basename(source_file))[0] if lower_path.endswith(".scx") else None
+    form_name = os.path.splitext(os.path.basename(source_file))[0] if lower_path.endswith((".scx", ".vcx")) else None
     return next(
         (
             sym
@@ -562,6 +562,26 @@ def _source_context_for_target_disambiguation(
         source_sym = _call_source(source_name, source_file, line, file_symbols, symbols_by_qualified, symbols_by_name)
         if source_sym is None:
             return None, ""  # The file symbol is materialized only for a resolved edge.
+    elif kind == "reference" and source_file.lower().endswith(".sql"):
+        # ALTER TABLE can follow unrelated declarations by thousands of lines.
+        # Require a same-file table or view. Trigger names can repeat
+        # across tables, so additionally check the trigger's source span.
+        owners = [
+            s
+            for s in symbols_by_qualified.get(source_name, ())
+            if s.get("file_path") == source_file
+            and (
+                s.get("kind") == "class"
+                or (
+                    (s.get("signature") or "").startswith("CREATE TRIGGER ")
+                    and line is not None
+                    and (s.get("line_start") or 0) <= line <= (s.get("line_end") or 0)
+                )
+            )
+        ]
+        if len(owners) != 1:
+            return None
+        source_sym = owners[0]
     elif kind == "type_ref" and source_name and source_file.endswith((".java", ".cs")):
         # A qualified source distinguishes two methods on one line. The
         # short-name table cannot resolve Display.show, and picking the
@@ -817,6 +837,10 @@ def _edge_for_reference_preserving_context_precision(
     if not target_name:
         return None
 
+    if ref.get("sql_ambiguous_relation"):
+        return None  # The same PostgreSQL name is declared under multiple spellings.
+    if ref.get("sql_index"):
+        return None  # The index has no symbol. Never substitute a table of the same name.
     source_context_key = _source_context_key_for_precise_reuse(ref)
     source_context = hoisted_source_contexts.get(source_context_key)
     if source_context is None:
@@ -1081,20 +1105,71 @@ def _resolve_standard(
     """
     from roam.index.parser import detect_language
 
-    if kind in {"call", "reference"} and "." in target_name and source_file.lower().endswith(".php"):
-        # PHP emits Namespace\Class.method, while the declared method uses
-        # backslashes throughout. A property can share the same qualified name.
+    if kind == "reference" and source_file.lower().endswith(".sql"):
+        # Separate schema dumps can repeat the same qualified table name.
+        tables = [
+            s
+            for s in symbols_by_qualified.get(target_name, ())
+            if s.get("kind") == "class" and s.get("file_path", "").lower().endswith(".sql")
+        ]
+        if len(tables) > 1:
+            tables = [s for s in tables if s["file_path"] == source_file]
+        return tables[0] if len(tables) == 1 else None
+
+    if kind == "call" and source_file.lower().endswith((".kt", ".kts", ".swift")):
+        # Without a module/target binding, sibling apps with generated or
+        # duplicated names must not supply a call target by spelling alone.
+        local = [
+            sym
+            for sym in symbols_by_name.get(target_name, ())
+            if sym.get("file_path") == source_file
+            and (
+                (sym.get("kind") == "function" and not sym.get("parent_name"))
+                or (source_parent and sym.get("kind") == "method" and sym.get("parent_name") == source_parent)
+            )
+        ]
+        return local[0] if len(local) == 1 else None
+
+    if (
+        kind in {"call", "reference"}
+        and ("." in target_name or "\\" in target_name)
+        and source_file.lower().endswith(".php")
+    ):
+        # Named static calls use Namespace\Class.method. Calls through $this
+        # use the declared Namespace\Class\method. Never match a property.
+        static_call = "." in target_name
         methods = [
             s
             for s in symbols_by_qualified.get(target_name.replace(".", "\\"), ())
             if s.get("kind") == "method" and s.get("file_path", "").lower().endswith(".php")
         ]
+        if not static_call:
+            if len(methods) > 1:
+                # A local declaration disambiguates a duplicated source tree.
+                methods = [m for m in methods if m["file_path"] == source_file]
+            return methods[0] if len(methods) == 1 else None
         if len(methods) != 1:
             return None
         modifiers = (methods[0].get("signature") or "").partition("function")[0].split()
         return methods[0] if "static" in modifiers else None
 
-    if kind in {"call", "reference", "import"} and detect_language(source_file) in {
+    language = detect_language(source_file) if kind in {"call", "reference", "import"} else None
+    c_call = kind == "call" and language in {"c", "cpp"}
+    if c_call and ("::" in target_name or source_parent):
+        # A C++ inline struct method needs an exact owner. A bare call
+        # inside that struct is local; an explicit path may cross headers.
+        explicit = "::" in target_name
+        member = target_name if explicit else f"{source_parent}::{target_name}"
+        matches = [
+            s
+            for s in symbols_by_qualified.get(member, ())
+            if (explicit or s.get("file_path") == source_file)
+            and _same_language_family(source_file, s.get("file_path", ""))
+        ]
+        if any(s.get("kind") == "method" for s in matches):
+            return matches[0] if len(matches) == 1 else None
+
+    if language in {
         "javascript",
         "typescript",
         "tsx",
@@ -1130,6 +1205,9 @@ def _resolve_standard(
 
     # Restrict every selection path before locality or singleton choices.
     def compatible(symbol):
+        if c_call and symbol.get("kind") == "method":
+            # Keep unrelated members out of free-function name fallback.
+            return False
         if plain_rust_call and symbol.get("kind") not in {"function", "struct"}:
             return False
         return _same_language_family(source_file, symbol.get("file_path", ""))
@@ -1530,9 +1608,8 @@ def _precompute_standard_targets_for_precise_reuse(
     return hoisted_standard_targets
 
 
-# 8 import-resolvable source extensions: the JS/TS family (.ts/.js/.vue/.tsx/.jsx),
-# Python (.py), and FoxPro (.prg/.scx) — the languages whose import edges resolve to a path.
-_IMPORT_PATH_EXTENSIONS = (".ts", ".js", ".vue", ".tsx", ".jsx", ".py", ".prg", ".scx")
+# Extensions for which an import may resolve to a project path.
+_IMPORT_PATH_EXTENSIONS = (".ts", ".js", ".vue", ".tsx", ".jsx", ".py", ".prg", ".mpr", ".scx", ".vcx")
 
 
 def _strip_extension_for_module_identity(path: str) -> str:

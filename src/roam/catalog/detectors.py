@@ -4286,6 +4286,161 @@ def detect_repeated_lookup(conn: sqlite3.Connection) -> list[dict]:
     return findings
 
 
+def _recursive_outputs(block, function):
+    """Trace direct recursive calls through local buffers to assignments.
+
+    Stay inside the producer. Only transfer a known origin on a direct
+    assignment, std::move, or an iterator range inserted into a buffer.
+    """
+    from roam.catalog._shared import walk_named
+
+    origins = {}
+    local = set()
+    assignments = {}
+    for node in walk_named(
+        block, skip={"lambda_expression", "class_specifier", "struct_specifier", "function_definition"}
+    ):
+        if node.type == "declaration":
+            for decl in node.children_by_field_name("declarator"):
+                if decl.type == "identifier":
+                    if decl.text == function:
+                        return
+                    local.add(decl.text)
+                    origins.pop(decl.text, None)
+        if node.type == "call_expression":
+            method = node.child_by_field_name("function")
+            if method.type != "field_expression" or method.child_by_field_name("field").text != b"insert":
+                continue
+            dst = method.child_by_field_name("argument").text
+            args = node.child_by_field_name("arguments").named_children
+            if len(args) == 3 and dst in local:
+                begin, end = args[1].text, args[2].text
+                name = begin.removesuffix(b".begin()")
+                if name in origins and begin != name and end == name + b".end()":
+                    origins.setdefault(dst, set()).update(origins[name])
+        if node.type not in {"init_declarator", "assignment_expression"}:
+            continue
+        decl = node.type == "init_declarator"
+        left = node.child_by_field_name("declarator" if decl else "left")
+        right = node.child_by_field_name("value" if decl else "right")
+        if not left or left.type != "identifier" or not right:
+            continue
+        if decl:
+            if left.text == function:
+                return
+            local.add(left.text)
+        if right.type == "call_expression" and right.child_by_field_name("function").text == function:
+            sites = {right.start_point.row + 1}
+        else:
+            if right.type == "call_expression" and right.child_by_field_name("function").text == b"std::move":
+                args = right.child_by_field_name("arguments").named_children
+                if len(args) == 1:
+                    right = args[0]
+            sites = origins.get(right.text, set()) if right.type == "identifier" else set()
+        origins[left.text] = set(sites)
+        if left.text not in local:
+            assignments[left.text] = left.start_point.row + 1
+    for value, assignment in assignments.items():
+        if origins[value]:
+            yield value, assignment, sorted(origins[value])
+
+
+def _selection_test(stmt):
+    """First short-circuit operand, excluding disjunctions and dependent comparisons."""
+    cond = stmt.child_by_field_name("condition")
+    expr = cond.child_by_field_name("value") if cond.type == "condition_clause" else cond
+    first = expr
+    while first and first.type == "binary_expression" and first.child_by_field_name("operator").text == b"&&":
+        first = first.child_by_field_name("left")
+    if first and first != expr and first.type in {"identifier", "call_expression"}:
+        return first
+    return None
+
+
+def late_selection_work(root, source):
+    """Locate a recursive builder followed by an independently gated selection."""
+    from roam.catalog._shared import walk_named
+    from roam.languages.c_lang import CExtractor
+
+    extractor = CExtractor()
+    skip = {"lambda_expression", "class_specifier", "struct_specifier", "function_definition"}
+    for fn in walk_named(root):
+        if fn.type != "function_definition":
+            continue
+        name, _ = extractor._parse_function_declarator(fn.child_by_field_name("declarator"), source)
+        body = fn.child_by_field_name("body")
+        if not name or not body or body.type != "compound_statement":
+            continue
+        declared = set()
+        producers = {}
+        readers = {}
+        changes = {}
+        early_returns = {}
+        for stmt in body.named_children:
+            if stmt.type == "declaration":
+                declared.update(d.text for d in stmt.children_by_field_name("declarator") if d.type == "identifier")
+            if stmt.type == "if_statement":
+                cond = stmt.child_by_field_name("condition")
+                test = _selection_test(stmt)
+                branch = stmt.child_by_field_name("consequence")
+                if branch.type == "compound_statement":
+                    branch = next((c for c in branch.named_children if c.type != "comment"), None)
+                if branch and branch.type == "return_statement":
+                    early_returns[b"".join(cond.text.split())] = stmt.start_byte
+                if test and producers:
+                    key = b"".join(test.text.split())
+                    inputs = {n.text for n in walk_named(test) if n.type == "identifier"}
+                    for part in walk_named(cond, skip=skip):
+                        if part.type != "field_expression":
+                            continue
+                        value = part.child_by_field_name("argument").text
+                        if value not in producers:
+                            continue
+                        producer, assignment, sites = producers.pop(value)
+                        # Only a conditional occurrence is a gate. The same
+                        # flag passed as a recursive argument does not count.
+                        if value in inputs or any(changes.get(i, -1) >= producer.start_byte for i in inputs):
+                            continue
+                        if early_returns.get(b"(!" + key + b")", producer.start_byte) < producer.start_byte:
+                            continue
+                        if any(
+                            b"".join(term.text.split()) == key
+                            for inner in walk_named(producer, skip=skip)
+                            if inner.type == "if_statement"
+                            for term in walk_named(inner.child_by_field_name("condition"))
+                            if term.type == test.type
+                        ):
+                            continue
+                        yield {
+                            "kind": "late_selection",
+                            "value": value.decode(),
+                            "basis": "recursive_buffer",
+                            "work_lines": sites,
+                            "assignment_line": assignment,
+                            "gate_line": test.start_point.row + 1,
+                            "consumer_lines": sorted(readers[value]),
+                            "check": "Check intervening reads, diagnostics, fallback and guard stability. "
+                            "Compare work and output with eligibility fixed.",
+                        }
+            if producers:
+                # A deferred reader can still need the old buffer. Keep its
+                # reference visible without treating its body as executed here.
+                for n in walk_named(stmt):
+                    if n.type == "identifier" and n.text in producers:
+                        readers[n.text].add(n.start_point.row + 1)
+                for n in walk_named(stmt, skip=skip):
+                    if n.type in {"assignment_expression", "init_declarator"}:
+                        target = n.child_by_field_name("left" if n.type == "assignment_expression" else "declarator")
+                        if target and target.type == "identifier":
+                            changes[target.text] = n.start_byte
+                            producers.pop(target.text, None)
+            if stmt.type == "if_statement" and declared:
+                for value, assignment, sites in _recursive_outputs(stmt, name.encode()):
+                    if value in declared:
+                        producers[value] = stmt, assignment, sites
+                        readers[value] = set()
+
+
 def _php_first_fields(text):
     """Match the two-argument free function only. A PHP limit counts returned fields."""
     from roam.catalog.python_idioms import _separator_digest

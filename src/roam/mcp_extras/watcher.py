@@ -41,8 +41,7 @@ _DEPENDENT_RESOURCES = (
     "roam://test-coverage",
 )
 
-# Suffixes considered "code" -- broad enough for the 27 supported
-# languages, narrow enough to skip lockfiles, build outputs, media.
+# Watch source inputs, including the memo that contains each FoxPro method.
 _CODE_SUFFIXES = {
     ".py",
     ".js",
@@ -78,6 +77,18 @@ _CODE_SUFFIXES = {
     ".yaml",
     ".yml",
     ".prg",
+    ".mpr",
+    ".vcx",
+    ".vct",
+    ".scx",
+    ".sct",
+    ".dart",
+    ".mts",
+    ".cts",
+    ".sh",
+    ".bash",
+    ".zsh",
+    ".css",
     ".sf",
 }
 
