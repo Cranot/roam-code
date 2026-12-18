@@ -197,6 +197,11 @@ def validate_base(value: str) -> str:
 def email_equivalent(actual: bytes, expected: bytes) -> bool:
     """Restore only observed email shapes, then demand byte identity."""
 
+    # Agents and readers without JavaScript copy commands before any browser-side repair.
+    examples = re.compile(rb"<pre\b[^>]*>.*?</pre\s*>", re.IGNORECASE | re.DOTALL)
+    if examples.findall(actual) != examples.findall(expected):
+        return False
+
     def decode(value):
         raw = bytes.fromhex(value.decode("ascii"))
         if len(raw) < 2:

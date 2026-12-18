@@ -121,6 +121,26 @@ def transformed(email=b"hello@roam-code.com"):
     )
 
 
+def test_copyable_commands_survive_delivery_without_javascript():
+    command = b"user.email=example@example.invalid"
+    original = b'<pre id="git"><code>git -c ' + command + b" commit</code></pre>"
+    replacement = (
+        b'<a href="/cdn-cgi/l/email-protection" class="__cf_email__" data-cfemail="'
+        + encoded(command)
+        + b'">[email&#160;protected]</a>'
+    )
+    response = fixture_response("guide.html", original)
+    url = response["final_url"]
+    changed = original.replace(command, replacement) + check.EMAIL_SCRIPT
+    assert check.qualify("guide.html", url, response, changed, original, {})["state"] == "FAIL"
+
+    # Contact information outside the example can still use the supported transformation.
+    contact = b'<p><a href="mailto:hello@roam-code.com">hello@roam-code.com</a></p>'
+    assert (
+        check.qualify("guide.html", url, response, original + transformed(), original + contact, {})["state"] == "PASS"
+    )
+
+
 def test_email_transform_is_narrow_not_generic_html_normalization():
     expected = b'<p><a href="mailto:hello@roam-code.com">hello@roam-code.com</a></p>'
     actual = transformed()

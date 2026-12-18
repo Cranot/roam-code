@@ -385,7 +385,7 @@ with open("../cart-cases.json", "x", encoding="utf-8") as output:
           overwrite an existing file.</p>
 <pre id="cart-example-commands"><code>git init --quiet
 git add -- cart.py
-git -c user.name=Example -c user.email=example@example.invalid commit --no-gpg-sign -qm Example -- cart.py
+git -c user.name=Example -c user.email=local-example commit --no-gpg-sign -qm Example -- cart.py
 roam index
 python cart.py
 roam --json case-table cart.py:checkout --cases ../cart-cases.json</code></pre>
@@ -461,11 +461,11 @@ def eligible(account):
         <p>Commit the original version locally.</p>
 <pre id="refund-original"><code>git init --quiet
 git add -- refunds.py
-git -c user.name=Example -c user.email=example@example.invalid commit --no-gpg-sign -qm Original -- refunds.py</code></pre>
+git -c user.name=Example -c user.email=local-example commit --no-gpg-sign -qm Original -- refunds.py</code></pre>
         <p>Now change <code>"A"</code> to <code>"B"</code> in
           <code>eligible</code>. Leave <code>refund</code> untouched.</p>
 <pre id="refund-rewrite"><code>git add -- refunds.py
-git -c user.name=Example -c user.email=example@example.invalid commit --no-gpg-sign -qm Rewrite -- refunds.py</code></pre>
+git -c user.name=Example -c user.email=local-example commit --no-gpg-sign -qm Rewrite -- refunds.py</code></pre>
         <p>Save the following as <code>observe.py</code> beside
           <code>refunds.py</code>. It records the two commits and the original
           file identity. It also runs the rewritten function for both accounts
@@ -607,7 +607,7 @@ function findPositions(values, allowed) {
           Index the file and look for repeated searches.</p>
         <pre id="algorithm-example-commands"><code>git init --quiet
 git add -- lookup.js
-git -c user.name=Example -c user.email=example@example.invalid commit --no-gpg-sign -qm Example -- lookup.js
+git -c user.name=Example -c user.email=local-example commit --no-gpg-sign -qm Example -- lookup.js
 roam --json index
 roam --json algo --task loop-lookup --path lookup.js</code></pre>
         <p>This synthetic fixture was run with Roam 14.1.0 on 13 September 2026
