@@ -21,7 +21,7 @@ def _run_example(cli_runner, project, filename, source, commands):
     assert commands[:4] == [
         "git init --quiet",
         f"git add -- {filename}",
-        f"git -c user.name=Example -c user.email=example@example.invalid commit --no-gpg-sign -qm Example -- {filename}",
+        f"git -c user.name=Example -c user.email=local-example commit --no-gpg-sign -qm Example -- {filename}",
         "roam --json index",
     ]
     assert len(commands) == 5
@@ -100,7 +100,7 @@ def test_checkout_example_finds_lost_credit_and_rechecks_the_repair(tmp_path, cl
     assert commands == [
         "git init --quiet",
         "git add -- cart.py",
-        "git -c user.name=Example -c user.email=example@example.invalid commit --no-gpg-sign -qm Example -- cart.py",
+        "git -c user.name=Example -c user.email=local-example commit --no-gpg-sign -qm Example -- cart.py",
         "roam index",
         "python cart.py",
         "roam --json case-table cart.py:checkout --cases ../cart-cases.json",
