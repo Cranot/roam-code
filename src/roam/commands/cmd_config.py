@@ -107,7 +107,7 @@ def _save_db_dir(root: Path, db_dir: str, json_mode: bool) -> None:
 
     click.echo(f"Saved db_dir = {validated_db_dir!r}")
     click.echo(f"Config written to {config_path}")
-    click.echo(f"DB will be stored at: {get_db_path(root)}")
+    click.echo(f"DB will be stored at: {get_db_path(root, create=False)}")
 
 
 def _save_local_cache_db_dir(root: Path, json_mode: bool) -> None:
@@ -308,7 +308,7 @@ def _exclude_state(root: Path, current: dict) -> tuple[list, list, list, list]:
 
 def _emit_default_config_text(root: Path) -> None:
     click.echo("No .roam/config.json found (using defaults).")
-    click.echo(f"Default DB path: {get_db_path(root)}")
+    click.echo(f"Default DB path: {get_db_path(root, create=False)}")
     click.echo("")
     click.echo("Tip: if your project is on a network drive and you see")
     click.echo("  'sqlite3.OperationalError: invalid uri authority'")
@@ -320,7 +320,7 @@ def _emit_config_values_text(root: Path, current: dict) -> None:
     for k, v in current.items():
         if k != "exclude":
             click.echo(f"  {k} = {v!r}")
-    click.echo(f"Resolved DB path: {get_db_path(root)}")
+    click.echo(f"Resolved DB path: {get_db_path(root, create=False)}")
 
 
 def _emit_patterns_text(label: str, patterns: list) -> None:

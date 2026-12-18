@@ -765,7 +765,7 @@ def _check_index_exists() -> dict:
     try:
         from roam.db.connection import get_db_path
 
-        db_path = get_db_path()
+        db_path = get_db_path(create=False)
     except Exception as exc:
         return {
             "name": "Index exists",
