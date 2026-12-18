@@ -443,9 +443,9 @@ jobs:
           persist-credentials: false
       # For production, replace the tag with the reviewed 40-character SHA it
       # points at — a release tag is readable but remains movable.
-      - uses: Cranot/roam-code@v14.3.0
+      - uses: Cranot/roam-code@v14.4.0
         with:
-          version: '14.3.0'
+          version: '14.4.0'
           commands: health
           gate: "score>=70"
           sarif: 'true'

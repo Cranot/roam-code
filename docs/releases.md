@@ -120,9 +120,24 @@ checkout was just created. Verify Git connectivity before and after qualificatio
 and keep the source commit and final clean-tree check with the test receipt.
 An interrupted or damaged clone does not qualify a release.
 
-Wait for the commit CI run for `release_sha` to pass. Then prove local `HEAD`
-and `origin/main` still name that exact reviewed commit, derive the version from
-its committed `pyproject.toml`, and attach the annotated tag to the captured SHA:
+Before creating the tag, check every workflow named in `REQUIRED_WORKFLOWS`
+in [the publisher](../.github/workflows/publish.yml) for the exact release
+commit. The publisher checks the latest run of each. The
+[CGA Attestation workflow](../.github/workflows/cga-attestation.yml) has
+path filters, so a green push can lack this required run. With a clean
+checkout and `main` still at the release commit, list its checks and
+dispatch the attestation if absent.
+
+```bash
+gh run list --repo Cranot/roam-code --commit "$release_sha" --json name,headSha,status,conclusion,url
+# Only when CGA Attestation is missing for this commit
+gh workflow run cga-attestation.yml --repo Cranot/roam-code --ref main
+```
+
+Wait for the required runs to finish successfully on `release_sha`.
+Prove that local `HEAD` and `origin/main` still name the reviewed commit.
+Derive the version from its committed `pyproject.toml` and attach the
+annotated tag to the captured SHA.
 
 ```bash
 set -eu
@@ -137,6 +152,11 @@ git push origin "v${version}"
 ```
 
 Do not create the tag from a dirty tree or before the commit CI run is green.
+
+If the publisher stopped at the identity check before building, complete
+the missing check and rerun the failed job on the original tag. Keep the
+tag fixed. For a failure after uploading, inspect the published subset
+and manifest before using the workflow's recovery path.
 
 After publication:
 
