@@ -134,12 +134,16 @@
     },
     "algo": {
       "flags": [
+        "--avoidable-work",
+        "--callee",
         "--cases",
+        "--compression-trials",
         "--confidence",
         "--counts-only",
         "--exclude",
         "--framework",
         "--include-tests",
+        "--input-slots",
         "--list-detectors",
         "--list-frameworks",
         "--list-tasks",
@@ -147,6 +151,7 @@
         "--only",
         "--path",
         "--profile",
+        "--reuse-calls",
         "--since",
         "--task",
         "--top"
@@ -443,6 +448,7 @@
         "--call-sites",
         "--cases",
         "--counts-only",
+        "--emit-test",
         "--max-rows",
         "--pairwise",
         "symbol"
@@ -1108,6 +1114,7 @@
     },
     "evidence-diff": {
       "flags": [
+        "--claims",
         "new_path",
         "old_path"
       ],
@@ -1603,12 +1610,16 @@
     },
     "math": {
       "flags": [
+        "--avoidable-work",
+        "--callee",
         "--cases",
+        "--compression-trials",
         "--confidence",
         "--counts-only",
         "--exclude",
         "--framework",
         "--include-tests",
+        "--input-slots",
         "--list-detectors",
         "--list-frameworks",
         "--list-tasks",
@@ -1616,6 +1627,7 @@
         "--only",
         "--path",
         "--profile",
+        "--reuse-calls",
         "--since",
         "--task",
         "--top"
@@ -2087,6 +2099,7 @@
     },
     "refs": {
       "flags": [
+        "--consumer-paths",
         "--full",
         "--type-paths",
         "name"
@@ -2646,6 +2659,7 @@
     "trace": {
       "flags": [
         "--exhaustive",
+        "--field",
         "--max-hops",
         "-k",
         "source",
@@ -2723,6 +2737,7 @@
     },
     "uses": {
       "flags": [
+        "--consumer-paths",
         "--full",
         "--type-paths",
         "name"
@@ -4985,6 +5000,7 @@
       "summarize"
     ],
     "roam_uses": [
+      "consumer_paths",
       "full",
       "root",
       "symbol",
