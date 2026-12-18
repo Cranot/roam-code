@@ -79,9 +79,12 @@ controls are pinned by `tests/test_w1501_release_version_pins.py`.
    6. follow the exact-commit checks below before tagging and publishing.
 3. **After** the tag and package are published, rerun the surface-sync script
    so install examples follow the newly available release, and check the targets
-   with `python scripts/check_install_targets.py --network`. Update the dormant
-   `.github/workflows/roam.yml` reference to a reviewed release SHA in a follow-up
-   commit when refreshing that example.
+   with `python scripts/check_install_targets.py --network`. For the downstream
+   example in `.github/workflows/roam.yml`, update both the Action commit SHA
+   and its explicit `version` input in the follow-up commit. Verify these
+   against the peeled release tag and the available PyPI version. Record the
+   same pair in `tests/test_workflow_dependency_lock_policy.py` and run that
+   test file. The generated installation checks alone can miss this pair.
 4. Aim for **weekly to bi-weekly** releases. Patches (`X.Y.Z`) for
    hotfixes only. Don't bump version per commit.
 

@@ -48,7 +48,7 @@ jobs:
       # active source-checkout workflows use uv.lock directly.
       - uses: Cranot/roam-code@fa7f8d013c94e783282182ab83adc2b096767b9c # roam-code 14.4.0 source
         with:
-          version: '14.3.0'
+          version: '14.4.0'
           commands: 'health pr-risk'
           sarif: 'true'
           sarif-commands: 'health'
