@@ -481,7 +481,7 @@ def get_connection(
     behaviour — every existing caller stays unchanged.
     """
     if db_path is None:
-        db_path = get_db_path()
+        db_path = get_db_path(create=not readonly)
     conn = _open_sqlite_connection(db_path, readonly, warnings_out)
     conn.row_factory = sqlite3.Row
     _apply_journal_and_checkpoint(conn, db_path, readonly)
@@ -1292,7 +1292,9 @@ def open_db(
     and ``apply_query_timeout=False`` to keep interactive query budgets off the build connection.
     """
     root = project_root if project_root is not None else find_project_root()
-    db_path = get_db_path(root)
+    # A read-only open must not create an empty .roam/ in a workspace
+    # that was never indexed (#139); only writers create the store.
+    db_path = get_db_path(root, create=not readonly)
     conn = _open_validated_connection(db_path, readonly, warnings_out, apply_query_timeout=apply_query_timeout)
     try:
         if not readonly:
