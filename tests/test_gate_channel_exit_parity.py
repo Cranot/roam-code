@@ -204,6 +204,7 @@ WHAT THIS FILE DOES **NOT** PROVE
 
 from __future__ import annotations
 
+import hashlib
 import importlib
 import json
 import os
@@ -688,6 +689,10 @@ def _invoke(cwd: Path, argv: list[str]) -> _Run:
     test. ``stdin=DEVNULL`` so a command that reads stdin fails fast instead
     of wedging the suite.
     """
+    # The receipt is enforced by a generated checker. --emit-test is JSON-only,
+    # so both channels probe the CLI's refusal to use the flag without it.
+    if argv[-2:] == ["case-table", "--require-receipt"]:
+        argv = [*argv, "src/a.py:alpha"]
     env = dict(os.environ, PYTHONIOENCODING="utf-8", NO_COLOR="1")
     full = [sys.executable, "-m", "roam", *argv]
     try:
@@ -915,6 +920,12 @@ def test_gate_exit_code_is_the_same_in_every_channel(
         channels["--sarif"] = _invoke(cwd, ["--sarif", command, flag])
 
     codes = {label: run.returncode for label, run in channels.items()}
+    if (command, flag) == ("case-table", "--require-receipt"):
+        assert text.returncode == js.returncode == 2
+        assert "--emit-test" in text.stdout
+        summary = json.loads(js.stdout)["summary"]
+        assert summary["status"] == "invalid_cases" and summary["partial_success"] is True
+        assert "--emit-test" in summary["verdict"]
     if len(set(codes.values())) == 1:
         return
 
@@ -931,6 +942,59 @@ def test_gate_exit_code_is_the_same_in_every_channel(
         "every wired caller in this repo reads the TEXT channel.\n"
         f"{detail}"
     )
+
+
+def test_case_table_receipt_is_enforced_by_the_emitted_checker(
+    workspaces: dict[str, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The CLI can generate a checker before a separate receipt is available."""
+    root = workspaces["clean"]
+    capture = tmp_path / "capture.json"
+    document = {
+        "target": "src/a.py:alpha",
+        "sha256": hashlib.sha256((root / "src/a.py").read_bytes()).hexdigest(),
+        "task": "membership",
+        "reference_kind": "agreed",
+        "reference": "Reviewed example",
+        "membership": {"key": ["x"], "population": 1, "rule": "covers"},
+        "cases": [{"id": "one", "inputs": {"x": 1}, "reference": True, "observed": True}],
+    }
+    capture.write_bytes(json.dumps(document).encode())
+    run = _invoke(
+        root,
+        [
+            "--json",
+            "--budget",
+            "0",
+            "case-table",
+            document["target"],
+            "--cases",
+            str(capture),
+            "--require-receipt",
+            "--emit-test",
+        ],
+    )
+    assert run.returncode == 0, (run.stdout, run.stderr)
+    report = json.loads(run.stdout)
+    assert report["handover"]["receipt_required"] is True
+    assert report["summary"]["capture_receipt"] == "unverified"
+    checker = tmp_path / "check.py"
+    checker.write_text(report["regression_test"], encoding="utf-8")
+    monkeypatch.delenv("ROAM_CASES_SHA256", raising=False)
+    digest = hashlib.sha256(capture.read_bytes()).hexdigest()
+    for args, code, message in (
+        ([], 3, "UNKNOWN receipt required"),
+        (["--expected-sha256", "0" * 64], 3, "UNKNOWN receipt mismatch"),
+        (["--expected-sha256", digest], 0, "GREEN RECEIPT_MATCH"),
+    ):
+        result = subprocess.run(
+            [sys.executable, "-I", "-S", "-B", str(checker), *args, str(capture)],
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+            timeout=_TIMEOUT_SECONDS,
+        )
+        assert (result.returncode, result.stdout.strip()) == (code, message), result.stderr
 
 
 # ---------------------------------------------------------------------------

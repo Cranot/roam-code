@@ -451,8 +451,11 @@
         "--cases",
         "--counts-only",
         "--emit-test",
+        "--expect-capture-sha256",
+        "--handover-status",
         "--max-rows",
         "--pairwise",
+        "--require-receipt",
         "--runner-results",
         "symbol"
       ],
@@ -783,6 +786,13 @@
       ],
       "function": "cut",
       "module": "roam.commands.cmd_cut"
+    },
+    "cutover": {
+      "flags": [
+        "path"
+      ],
+      "function": "cutover_cmd",
+      "module": "roam.commands.cmd_cutover"
     },
     "cycle-break": {
       "flags": [
@@ -2504,6 +2514,14 @@
       "function": "stale_refs",
       "module": "roam.commands.cmd_stale_refs"
     },
+    "states": {
+      "flags": [
+        "--using",
+        "path"
+      ],
+      "function": "states_cmd",
+      "module": "roam.commands.cmd_states"
+    },
     "stats": {
       "flags": [
         "--days"
@@ -2994,7 +3012,7 @@
     "compliance": 14,
     "core": 17,
     "debug": 72,
-    "full": 259,
+    "full": 261,
     "refactor": 73,
     "review": 74
   },
@@ -3263,6 +3281,7 @@
       "roam_critique",
       "roam_cut",
       "roam_cut_analysis",
+      "roam_cutover",
       "roam_cycle_break",
       "roam_cycles",
       "roam_dark_matter",
@@ -3415,6 +3434,7 @@
       "roam_spectral",
       "roam_split",
       "roam_stale_refs",
+      "roam_states",
       "roam_stats",
       "roam_suggest_refactoring",
       "roam_suggest_reviewers",
@@ -3829,8 +3849,11 @@
       "cases",
       "counts_only",
       "emit_test",
+      "expect_capture_sha256",
+      "handover_status",
       "max_rows",
       "pairwise",
+      "require_receipt",
       "root",
       "runner_results",
       "symbol"
@@ -4003,6 +4026,10 @@
       "leak_edges",
       "root",
       "top_n"
+    ],
+    "roam_cutover": [
+      "path",
+      "root"
     ],
     "roam_cycle_break": [
       "root"
@@ -4912,6 +4939,11 @@
       "rename_hint",
       "root",
       "sort_by"
+    ],
+    "roam_states": [
+      "path",
+      "root",
+      "using"
     ],
     "roam_stats": [
       "days",

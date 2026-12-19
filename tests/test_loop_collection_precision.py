@@ -249,8 +249,10 @@ def test_known_js_clock_and_random_calls_are_not_hoisting_candidates(project_fac
         assert detect_loop_invariant_call(conn) == []
 
 
-def test_unknown_callee_requires_purity_review(project_factory, monkeypatch):
+def test_unknown_callee_requires_purity_review(project_factory, monkeypatch, cli_runner):
+    from roam.catalog.versions import DETECTOR_VERSION_OVERRIDES
     from roam.db.connection import open_db
+    from tests.conftest import invoke_cli, parse_json_output
 
     project = project_factory(
         {
@@ -259,10 +261,20 @@ def test_unknown_callee_requires_purity_review(project_factory, monkeypatch):
     )
     monkeypatch.chdir(project)
     with open_db(readonly=True, project_root=project) as conn:
-        findings = detect_loop_invariant_call(conn)
-        assert len(findings) == 1
-        assert "purity" in findings[0]["reason"]
-        assert findings[0]["detector_version"] == "3.0.1"
+        (detected,) = detect_loop_invariant_call(conn)
+
+    task = "loop-invariant-call"
+    result = invoke_cli(cli_runner, ["algo", "--task", task], cwd=project, json_mode=True)
+    data = parse_json_output(result, "algo")
+    assert not data["summary"]["partial_success"]
+    (reported,) = data["findings"]
+    for finding in (detected, reported):
+        assert finding["task_id"] == task
+        assert finding["detector_version"] == DETECTOR_VERSION_OVERRIDES[task]
+        assert finding["review_only"] is True
+        assert finding["confidence"] == "medium"
+        assert "candidate: loadConfig" in finding["evidence"]["matched_patterns"]
+        assert "purity" in finding["reason"] and "evaluation order" in finding["reason"]
 
 
 def test_builtin_detector_metadata_uses_the_canonical_finding_versions():

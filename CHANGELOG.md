@@ -22,6 +22,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `--changed-context N` and encode repeated group members as indices with
   `--compact-claims`. `roam_evidence_diff` now accepts claim manifests
   and can run before indexing.
+- `case-table --require-receipt` with `--emit-test` generates a checker
+  that refuses a missing or mismatched receipt. Use a fresh capture to
+  check the behavior of another revision.
 - `case-table --runner-results` joins separate reference and observed
   JSONL captures against a common input plan. Missing outputs remain
   unknown. For a complete membership comparison, `--emit-test` also
@@ -39,6 +42,9 @@ for examples and limits.
 
 ### Fixed
 
+- `diff` distinguishes a failed change lookup from an empty diff in
+  terminal and JSON output. The terminal now shows warnings when Roam
+  could only analyze part of a change.
 - Python call tracing now follows a local alias assigned once from a
   same-file helper that imports and returns one module. Conditional
   imports and ambiguous assignments can still leave gaps.

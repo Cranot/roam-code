@@ -95,6 +95,7 @@
 </ul>
 <ul>
 <li><code>evidence-diff --claims</code> can find changed PHP helpers with <code>--changed-context N</code> and encode repeated group members as indices with <code>--compact-claims</code>. <code>roam_evidence_diff</code> now accepts claim manifests and can run before indexing.</li>
+<li><code>case-table --require-receipt</code> with <code>--emit-test</code> generates a checker that refuses a missing or mismatched receipt. Use a fresh capture to check the behavior of another revision.</li>
 <li><code>case-table --runner-results</code> joins separate reference and observed JSONL captures against a common input plan. Missing outputs remain unknown. For a complete membership comparison, <code>--emit-test</code> also returns the paired document for replay.</li>
 <li><code>algo --procedure-frame</code> and its <code>math</code> alias list inputs, calls, work areas, writes and unresolved statements in a FoxPro procedure or memo method.</li>
 <li><code>affected-tests --first N</code> suggests a limited first run, explains each selected test file and counts the matches left out. It also checks JS and TS module imports when the index lacks a matching symbol edge.</li>
@@ -102,6 +103,7 @@
 <p>See <a href="https://github.com/Cranot/roam-code/blob/main/docs/concepts/verification-evidence.md#find-changed-helpers-with-a-small-review-budget">reviewing citations</a> and <a href="https://github.com/Cranot/roam-code/blob/main/docs/concepts/detector-evidence.md#compare-separate-program-runs">comparing separate runs</a> for examples and limits.</p>
 <h3>Fixed</h3>
 <ul>
+<li><code>diff</code> distinguishes a failed change lookup from an empty diff in terminal and JSON output. The terminal now shows warnings when Roam could only analyze part of a change.</li>
 <li>Python call tracing now follows a local alias assigned once from a same-file helper that imports and returns one module. Conditional imports and ambiguous assignments can still leave gaps.</li>
 <li>For supported rollouts, <code>cutover</code> lists the states from the goal back to the start in <code>goal_return_path</code>. The shared <code>return_steps</code> graph also covers returns from intermediate states.</li>
 <li><code>workflow</code> previews use the same argument binding as the recipe runner.</li>

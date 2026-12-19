@@ -732,8 +732,8 @@ def diff_cmd(ctx, commit_range, staged, full, tests, coupling, fitness, since_ta
         root,
         staged=staged,
         commit_range=commit_range,
-        default=([], None),
-    ) or ([], None)
+        default=([], "change_detection_failed"),
+    ) or ([], "change_detection_failed")
     changed, git_error = _changed_status
     changed = changed or []
     if not changed:
@@ -810,7 +810,9 @@ def diff_cmd(ctx, commit_range, staged, full, tests, coupling, fitness, since_ta
         if json_mode:
             click.echo(to_json(_no_changes_envelope))
             return
-        click.echo(f"No changes found for {label}.")
+        click.echo(_no_changes_envelope_kwargs["message"])
+        for marker in _w607z_warnings_out:
+            click.echo(f"Warning: {marker}", err=True)
         return
 
     with open_db(readonly=True) as conn:
@@ -890,6 +892,8 @@ def diff_cmd(ctx, commit_range, staged, full, tests, coupling, fitness, since_ta
                 return
             click.echo(f"Changed files not found in index ({len(changed)} files changed).")
             click.echo("Try running `roam index` first.")
+            for marker in _w607z_warnings_out:
+                click.echo(f"Warning: {marker}", err=True)
             return
 
         # Keep files with no symbols and the user's file order, including ties.
@@ -1366,7 +1370,10 @@ def diff_cmd(ctx, commit_range, staged, full, tests, coupling, fitness, since_ta
         # W641-followup-E — surface the canonical risk-LEVEL bucket on the
         # text-mode VERDICT line so reviewers reading the terminal output
         # see the same closed-enum token as the JSON envelope.
-        click.echo(f"VERDICT: {_diff_verdict}")
+        qualification = " (incomplete analysis)" if _combined_warnings_out else ""
+        click.echo(f"VERDICT: {_diff_verdict}{qualification}")
+        for marker in _combined_warnings_out:
+            click.echo(f"Warning: {marker}", err=True)
         click.echo()
         click.echo(f"=== Blast Radius ({label} changes) ===\n")
         click.echo(f"Changed files: {len(file_map)}  Symbols defined: {total_syms}")

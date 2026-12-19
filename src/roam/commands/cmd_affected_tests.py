@@ -3103,7 +3103,8 @@ def _dispatch_cache_rows(conn, scope, test_paths, python_paths, *, log_errors=Fa
                     changed = True
                     scope.implicit_fixtures = True  # Activation settings may have changed too.
             except FileNotFoundError:
-                pass
+                # The sidecar may have disappeared while waiting for the writer.
+                status["reason"] = "sidecar_missing"
             except (OSError, ValueError, RecursionError) as exc:
                 status.update(state="unusable", read_error=f"{type(exc).__name__}: {exc}")
 

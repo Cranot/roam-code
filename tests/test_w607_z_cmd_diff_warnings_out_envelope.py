@@ -229,6 +229,12 @@ def test_diff_get_changed_files_failure_marker_format(cli_runner, diff_project, 
     assert gcf_markers, f"expected diff_get_changed_files_failed: marker; got {top_wo!r}"
     assert any("RuntimeError" in m for m in gcf_markers), gcf_markers
     assert any("synthetic-get-changed-files-from-W607-Z" in m for m in gcf_markers), gcf_markers
+    text = _invoke_diff(cli_runner, diff_project, json_mode=False)
+    assert text.exit_code == 0
+    assert "diff_get_changed_files_failed:" in text.stderr
+    assert "No changes found" not in text.stdout
+    assert data["summary"]["state"] == "diff_unavailable"
+    assert "unavailable" in data["summary"]["verdict"]
 
 
 # ---------------------------------------------------------------------------
@@ -252,6 +258,9 @@ def test_diff_resolve_changed_to_db_failure_marker_format(cli_runner, diff_proje
     top_wo = data.get("warnings_out") or []
     rc_markers = [m for m in top_wo if m.startswith("diff_resolve_changed_to_db_failed:")]
     assert rc_markers, f"expected diff_resolve_changed_to_db_failed: marker; got {top_wo!r}"
+    text = _invoke_diff(cli_runner, diff_project, json_mode=False)
+    assert text.exit_code == 0
+    assert "diff_resolve_changed_to_db_failed:" in text.stderr
 
 
 # ---------------------------------------------------------------------------
@@ -627,6 +636,10 @@ def test_diff_graph_failure_keeps_changed_file_evidence(cli_runner, diff_project
     assert any("diff_build_symbol_graph_failed:" in warning for warning in data["warnings_out"])
     assert data["symbols_defined"] > 0
     assert data["per_file"][0]["affected_syms"] == 0
+    text = _invoke_diff(cli_runner, diff_project, json_mode=False)
+    assert text.exit_code == 0
+    assert "diff_build_symbol_graph_failed:" in text.stderr
+    assert "incomplete" in text.stdout.lower()
 
 
 def test_diff_text_ranks_affected_symbols(cli_runner, diff_project):
