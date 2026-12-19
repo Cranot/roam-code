@@ -773,6 +773,20 @@ def _check_index_exists() -> dict:
             "detail": f"could not determine DB path: {exc}",
         }
 
+    # A parent path that exists but is not a directory (e.g. a regular file
+    # occupying the DB-dir path) is an invalid override, not a missing
+    # index: `roam init` cannot create a directory there, so name the
+    # conflicting path instead of suggesting it. An absent parent is the
+    # ordinary not-yet-initialised case below.
+    parent = db_path.parent
+    if parent.exists() and not parent.is_dir():
+        return {
+            "name": "Index exists",
+            "passed": False,
+            "detail": f"invalid index directory: {parent} exists but is not a directory",
+            "_db_path": None,
+        }
+
     exists = db_path.exists()
     return {
         "name": "Index exists",
