@@ -20,6 +20,7 @@ import sqlite3
 from collections import Counter
 from pathlib import Path
 
+from roam._glob_match import _expand_braces
 from roam._signature_utils import parse_param_names as _parse_param_names
 from roam.db.connection import batched_in, find_project_root
 from roam.db.edge_kinds import CALL_EDGE_KINDS
@@ -69,9 +70,33 @@ def _match_glob(path: str, pattern: str | None) -> bool:
         return True
     norm = (path or "").replace("\\", "/")
     pat = pattern.replace("\\", "/")
-    if fnmatch.fnmatch(norm, pat):
-        return True
-    return Path(norm).match(pat)
+    # Expand {a,b} alternation first, like the shared matcher other rule
+    # types use for file_glob. Raw fnmatch treats braces literally, so
+    # "src/**/*.{ts,tsx}" could only match a file literally ending in
+    # ".{ts,tsx}" and a dataflow rule scoped that way never fired.
+    # Also try each "**/" segment collapsed to zero directories: fnmatch
+    # and Path.match both require at least one directory there, so the
+    # shipped "**/*.py" dataflow rules missed root-level files and
+    # "src/**/*.py" missed files directly under src/, unlike the shared
+    # matcher. Other fnmatch semantics (including [abc] classes) are
+    # preserved for brace-free, non-"**/" patterns.
+    return any(
+        fnmatch.fnmatch(norm, variant) or Path(norm).match(variant)
+        for expanded in _expand_braces(pat)
+        for variant in _zero_dir_variants(expanded)
+    )
+
+
+def _zero_dir_variants(pat: str) -> set[str]:
+    """``pat`` plus variants with each ``**/`` segment collapsed away."""
+    variants = {pat}
+    if pat.startswith("**/"):
+        variants |= _zero_dir_variants(pat[3:])
+    index = pat.find("/**/")
+    while index != -1:
+        variants |= _zero_dir_variants(pat[:index] + "/" + pat[index + 4 :])
+        index = pat.find("/**/", index + 1)
+    return variants
 
 
 # W886: delegate to the canonical commands-layer helper (W873 audit).

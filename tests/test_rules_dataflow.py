@@ -267,3 +267,29 @@ def test_sanitized_value_replacement_cli_clean(tmp_path, monkeypatch):
     result, row = _check_rules_cli(proj, monkeypatch)
     assert row["passed"] is True
     assert result.exit_code == 0
+
+
+def test_dataflow_file_glob_brace_alternation_matches():
+    """``dataflow_match`` file_glob supports ``{a,b}`` like other rule types.
+
+    Other rule types route file_glob through ``roam._glob_match``, which
+    expands brace alternation (and ``roam rules-validate`` advertises
+    ``{a,b}`` as glob syntax). The dataflow matcher used raw fnmatch, so
+    ``src/**/*.{ts,tsx}`` only matched a file literally ending in
+    ``.{ts,tsx}`` -- a custom dataflow rule scoped that way never fired.
+    """
+    from roam.rules.dataflow import _match_glob
+
+    assert _match_glob("src/app.ts", "src/**/*.{ts,tsx}") is True
+    assert _match_glob("src/app.tsx", "src/**/*.{ts,tsx}") is True
+    assert _match_glob("src/nested/app.tsx", "src/**/*.{ts,tsx}") is True
+    assert _match_glob("app.ts", "*.{ts,tsx}") is True
+    assert _match_glob("src/app.js", "src/**/*.{ts,tsx}") is False
+    # "**/" also matches zero directories, like the shared matcher: the
+    # shipped "**/*.py" dataflow rules must cover root-level files, and
+    # "src/**/*.py" files directly under src/.
+    assert _match_glob("app.py", "**/*.py") is True
+    assert _match_glob("src/app.py", "src/**/*.py") is True
+    assert _match_glob("src/app.py", "**/*.py") is True
+    assert _match_glob("src/app.py", None) is True
+    assert _match_glob("src\\app.ts", "src\\**\\*.{ts,tsx}") is True
