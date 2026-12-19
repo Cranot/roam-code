@@ -18,7 +18,7 @@ import importlib
 import click
 
 from roam.ask.recipes import RECIPES, Recipe, by_name
-from roam.ask.runner import extract_recipe_symbol, fill_args
+from roam.ask.runner import bind_recipe_commands
 from roam.ask.workflow import recipe_workflow_metadata
 from roam.capability import roam_capability
 
@@ -30,17 +30,10 @@ def _emit_workflow_json_contract(summary: dict, **payload: object) -> None:
 
 
 def _recipe_payload(recipe: Recipe, query: str = "") -> dict:
-    symbol = extract_recipe_symbol(query)
     return {
         **recipe_workflow_metadata(recipe, query=query, render_followups=bool(query)),
         "examples": list(recipe.examples),
-        "commands": [
-            {
-                "cmd": cmd,
-                "args": fill_args(args, query, symbol) if query else list(args),
-            }
-            for cmd, args in recipe.commands
-        ],
+        "commands": [{"cmd": cmd, "args": args} for cmd, args in bind_recipe_commands(recipe, query or None)],
     }
 
 
@@ -224,7 +217,7 @@ def _unknown_recipe_error(recipe_name: str, json_mode: bool) -> click.ClickExcep
 @click.option(
     "--query",
     default="",
-    help="Render {symbol}/{task} placeholders using this query without running commands.",
+    help="Render {symbol}/{file}/{task} placeholders using this query without running commands.",
 )
 @click.option(
     "--next",

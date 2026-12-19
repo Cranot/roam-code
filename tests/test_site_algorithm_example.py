@@ -91,6 +91,59 @@ for key, (code, values, expected) in json.loads(input()).items():
     assert selected == {key: finding[key] for key in selected}
 
 
+def test_homepage_refund_reproduces_missing_credit_and_repair(tmp_path, cli_runner):
+    homepage = HomepageParser((SITE / "index.html").read_text(encoding="utf-8"))
+    demo = next(node for node in homepage.elements if node.attrs.get("id") == "compare-behavior")
+    assert any(a.attrs.get("href") == "/docs/command-reference#refund-example" for a in demo.find("a"))
+    guide = HomepageParser((SITE / "docs/command-reference.html").read_text(encoding="utf-8"))
+    snippets = {
+        node.attrs["id"]: next(node.find("code")).text()
+        for node in guide.root.find("pre")
+        if node.attrs.get("id", "").startswith("refund-example-")
+    }
+    source = snippets["refund-example-source"]
+    commands = snippets["refund-example-commands"].splitlines()
+    assert commands == [
+        "git init --quiet",
+        "git add -- shop.py",
+        "git -c user.name=Example -c user.email=local-example commit --no-gpg-sign -qm Example -- shop.py",
+        "roam index",
+        "python shop.py",
+        "roam --json --budget 0 case-table shop.py:rewrite --cases ../refunds.json",
+    ]
+    shop = tmp_path / "shop"
+    shop.mkdir()
+    script = shop / "shop.py"
+    script.write_text(source, encoding="utf-8")
+    for line in commands[:3]:
+        subprocess.run(line.split(), cwd=shop, check=True, capture_output=True, timeout=30)
+
+    def capture(filename):
+        index = invoke_cli(cli_runner, commands[3].split()[1:], cwd=shop)
+        assert index.exit_code == 0, index.output
+        subprocess.run([sys.executable, "-I", "-B", "shop.py"], cwd=shop, check=True, timeout=20)
+        line = commands[-1].replace("refunds.json", filename)
+        result = invoke_cli(cli_runner, line.split()[1:], cwd=shop)
+        assert result.exit_code == 0, result.output
+        data = json.loads(result.stdout)
+        assert data["summary"]["compared"] == 2 and data["summary"]["missing"] == 0
+        assert data["summary"]["partial_success"] is False
+        return data
+
+    before = capture("refunds.json")
+    rows = {row["id"]: row for row in before["rows"]}
+    assert before["summary"]["differences"] == 1
+    assert rows["card-only"]["comparison"] == "equal"
+    split = rows["split-payment"]
+    assert split["reference"] == {"charge": 9000, "refund": 9000, "restored_credit": 1000}
+    assert split["observed"] == {"charge": 9000, "refund": 9000, "restored_credit": 0}
+    fixed = source.replace('"restored_credit": 0', '"restored_credit": credit')
+    script.write_text(fixed.replace("../refunds.json", "../repaired.json"), encoding="utf-8")
+    after = capture("repaired.json")
+    assert after["summary"]["differences"] == 0 and after["summary"]["equal"] == 2
+    assert after["sha256"] != before["sha256"]
+
+
 def test_checkout_example_finds_lost_credit_and_rechecks_the_repair(tmp_path, cli_runner):
     page = HomepageParser((SITE / "docs/command-reference.html").read_text(encoding="utf-8"))
     lab = next(section for section in page.root.find("section") if section.attrs.get("id") == "compare-behavior")

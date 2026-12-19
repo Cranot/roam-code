@@ -558,10 +558,36 @@ def _source_context_for_target_disambiguation(
     symbols_by_qualified: dict[str, list[dict]],
 ) -> tuple[dict | None, str] | None:
     """Resolve the caller context that target disambiguation reuses."""
-    if kind == "call":
+    # A JS callback can bind a local absent from the symbol table. Give
+    # references the same lexical scope and module fallback as calls.
+    if kind == "call" or (kind == "reference" and source_file.lower().endswith(_JS_SOURCE_SUFFIXES)):
         source_sym = _call_source(source_name, source_file, line, file_symbols, symbols_by_qualified, symbols_by_name)
         if source_sym is None:
             return None, ""  # The file symbol is materialized only for a resolved edge.
+    elif kind in ("reference", "type_ref") and source_file.lower().endswith((".py", ".pyi")) and line is not None:
+        # A protocol method can share its bare name with a module function.
+        # Overloads even share a qualified name, so require the actual span.
+        source_sym = next(
+            (
+                sym
+                for sym in symbols_by_qualified.get(source_name, ())
+                if sym.get("file_path") == source_file
+                and (sym.get("line_start") or 0) <= line <= (sym.get("line_end") or 0)
+            ),
+            None,
+        )
+        # A field initialized in __init__ has its own declaration. Keeping
+        # the constructor as owner would merge two fields of the same type.
+        if source_sym is not None and source_sym.get("name") == "__init__" and line > source_sym["line_start"]:
+            field = _closest_symbol(source_file, line, file_symbols, kind=kind, fallback_to_first=False)
+            if field and field.get("kind") == "property":
+                source_sym = field
+        if source_sym is None:
+            # Keep declarations such as REGISTRY = [handler]. A standalone
+            # register(handler) belongs to the module, never the first symbol.
+            source_sym = _closest_symbol(source_file, line, file_symbols, kind=kind, fallback_to_first=False)
+            if source_sym is None:
+                return None, ""
     elif kind == "reference" and source_file.lower().endswith(".sql"):
         # ALTER TABLE can follow unrelated declarations by thousands of lines.
         # Require a same-file table or view. Trigger names can repeat
@@ -597,7 +623,8 @@ def _source_context_for_target_disambiguation(
             return None  # Missing owner or overloads with overlapping source ranges.
         source_sym = owners[0]
     else:
-        source_sym = _best_match(source_name, source_file, symbols_by_name)
+        # A target can live in another file. The owner of a reference cannot.
+        source_sym = _bm_pick_same_file(symbols_by_name.get(source_name, ()), source_file, "")
         if source_sym is None:
             scope = source_name if source_file.endswith((".py", ".pyi")) else None
             source_sym = _closest_symbol(source_file, line, file_symbols, kind=kind, scope=scope)
@@ -1105,6 +1132,16 @@ def _resolve_standard(
     """
     from roam.index.parser import detect_language
 
+    if kind == "call" and source_parent == "jobs" and source_file.lower().endswith((".yaml", ".yml")):
+        # GitHub Actions needs names are workflow-local. A step named after
+        # an action or a matching job in another file cannot satisfy them.
+        jobs = [
+            sym
+            for sym in symbols_by_qualified.get(f"jobs.{target_name}", ())
+            if sym.get("file_path") == source_file and sym.get("kind") == "function"
+        ]
+        return jobs[0] if len(jobs) == 1 else None
+
     if kind == "reference" and source_file.lower().endswith(".sql"):
         # Separate schema dumps can repeat the same qualified table name.
         tables = [
@@ -1203,8 +1240,15 @@ def _resolve_standard(
     # associated type.
     plain_rust_call = kind == "call" and source_file.endswith(".rs") and "::" not in target_name
 
+    # A bare Python call such as all(rows) cannot target a class method
+    # or field by spelling alone. Qualified and lexical targets have their
+    # own binding information, including self.method() and explicit imports.
+    bare_python = language == "python" and kind in {"call", "reference"} and target_name.isidentifier()
+
     # Restrict every selection path before locality or singleton choices.
     def compatible(symbol):
+        if bare_python and symbol.get("kind") in {"method", "property"}:
+            return False
         if c_call and symbol.get("kind") == "method":
             # Keep unrelated members out of free-function name fallback.
             return False
@@ -1564,10 +1608,13 @@ def _precompute_standard_targets_for_precise_reuse(
         local_line = ref.get("local_target_line")
         if "python_import_module" in ref and (
             kind != "import"
-            or any(s.get("kind") in {"class", "function"} for s in symbols_by_name.get(target_name, ()))
+            or any(
+                s.get("kind") in {"class", "function", "constant", "variable"}
+                for s in symbols_by_name.get(target_name, ())
+            )
         ):
             hoisted_standard_targets[std_key] = python_classes.resolve(
-                source_file, ref["python_import_module"], target_name, allow_function=True
+                source_file, ref["python_import_module"], target_name, allow_function=True, allow_value=True
             )
             continue
         if "python_constructor_module" in ref and len(symbols_by_name.get(target_name, ())) > 1:
@@ -1804,13 +1851,14 @@ def _closest_symbol(
     kind: str = "call",
     *,
     scope: str | None = None,
+    fallback_to_first: bool = True,
 ) -> dict | None:
     """Find the symbol that contains ref_line, or fall back to file-level source.
 
     Prefers the most-nested symbol whose line_start <= ref_line <= line_end.
     When no symbol contains the reference (module-scope code like watch callbacks),
-    returns the first symbol in the file as a file-level source to avoid
-    self-references from "closest before" matching a completed function.
+    legacy callers use the first symbol as a file-level source. Pass
+    fallback_to_first=False when a dedicated module symbol is available.
 
     W742: For ``kind='import'`` references, the file-level ``syms[0]``
     fallback is suppressed. Module-scope imports must NOT be attributed
@@ -1852,7 +1900,7 @@ def _closest_symbol(
             # W1284 (G3): an SFC synthetic component IS the file-level
             # identity; attributing the import to it is correct.
             return _sfc_synthetic_anchor()
-        return syms[0]
+        return syms[0] if fallback_to_first else None
 
     # Prefer symbol that CONTAINS the reference line (most nested wins)
     containing = None
@@ -1879,7 +1927,7 @@ def _closest_symbol(
         # W1284 (G3): SFC synthetic-component exception — see docstring.
         return _sfc_synthetic_anchor()
     # Return first symbol in file as a "file-level" source.
-    return syms[0]
+    return syms[0] if fallback_to_first else None
 
 
 def build_file_edges(

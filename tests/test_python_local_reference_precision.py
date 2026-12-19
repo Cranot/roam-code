@@ -90,6 +90,47 @@ def test_module_qualified_calls_and_callbacks_follow_the_written_import(project_
         ]
 
 
+def test_lazy_module_getter_follows_only_unambiguous_local_aliases(project_factory, cli_runner):
+    root = project_factory(
+        {
+            "labels.py": "def render(): return 'one'\n",
+            "pkg/labels.py": "def render(): return 'two'\n",
+            "consumer.py": (
+                "def load():\n    import labels\n    return labels\n"
+                "def other():\n    import pkg.labels as fmt\n    return fmt\n"
+                "def direct():\n    fmt = load()\n    return fmt.render()\n"
+                "def chain():\n    fmt = other()\n    return fmt.render().strip()\n"
+                "@cache\n"
+                "def cached(items):\n    fmt = load()\n    return [fmt.render() for item in items]\n"
+                "def parameter(load):\n    fmt = load()\n    return fmt.render()\n"
+                "def local(obj):\n    load = obj\n    fmt = load()\n    return fmt.render()\n"
+                "def changed(obj):\n    fmt = load()\n    fmt = obj\n    return fmt.render()\n"
+                "def patch(obj):\n    fmt = load()\n    fmt.render = obj\n    return fmt.render()\n"
+                "def late():\n    fmt.render()\n    fmt = load()\n"
+                "def shadow(items):\n    fmt = load()\n    return [fmt.render() for fmt in items]\n"
+                "def branch(flag):\n    if flag: fmt = load()\n    return fmt.render()\n"
+                "def conditional():\n    if flag: import labels\n    return labels\n"
+                "def guarded():\n    fmt = conditional()\n    return fmt.render()\n"
+                "async def fetch():\n    import labels\n    return labels\n"
+                "def coroutine():\n    fmt = fetch()\n    return fmt.render()\n"
+                "@wrap\n"
+                "def wrapped():\n    import labels\n    return labels\n"
+                "def decorated():\n    fmt = wrapped()\n    return fmt.render()\n"
+            ),
+            "rebound.py": (
+                "def load():\n    import labels\n    return labels\n"
+                "load = override\n"
+                "def replaced():\n    fmt = load()\n    return fmt.render()\n"
+            ),
+        }
+    )
+    for file, names in (("labels.py", {"direct", "cached"}), ("pkg/labels.py", {"chain"})):
+        result = invoke_cli(cli_runner, ["--json", "impact", f"{file}:render"], cwd=root)
+        assert result.exit_code == 0, result.output
+        calls = json.loads(result.stdout)["direct_dependents"].get("call", [])
+        assert {(row["file"], row["name"]) for row in calls} == {("consumer.py", name) for name in names}
+
+
 def test_local_module_imports_obey_scope_order_and_member_writes(project_factory, monkeypatch):
     root = project_factory(
         {
@@ -784,6 +825,46 @@ def test_binding_scan_is_cached_per_function_and_reset_per_extraction(monkeypatc
     assert scans == [b"project", b"project"]
 
 
+def test_python_reference_decisions_share_scope_walk_and_skip_leaves(monkeypatch):
+    extractor = PythonExtractor()
+    walked = []
+    visited = []
+    scopes = extractor._containing_value_scopes
+    visit = extractor._walk_refs
+
+    def track(node, **kwargs):
+        walked.append(node.start_byte)
+        return scopes(node, **kwargs)
+
+    def visit_children(node, *args, **kwargs):
+        if node.child_count == 0:
+            visited.append(node.type)
+        return visit(node, *args, **kwargs)
+
+    monkeypatch.setattr(extractor, "_containing_value_scopes", track)
+    monkeypatch.setattr(extractor, "_walk_refs", visit_children)
+    src = b"""def outer(items):
+    def callback(): pass
+    def inner(fn=callback()):
+        try:
+            return [register(callback, item) for item in items]
+        except ValueError as callback:
+            register(callback)
+"""
+    tree = get_parser("python").parse(src)
+    assert not tree.root_node.has_error
+    refs = extractor.extract_references(tree, src, "sample.py")
+    # Default arguments see the outer definition. The exception alias shadows it.
+    assert [(r["line"], r.get("local_target_line")) for r in refs if r["target_name"] == "callback"] == [
+        (3, 2),
+        (5, 2),
+    ]
+    assert [r["line"] for r in refs if r["target_name"] == "register"] == [5, 7]
+    assert not any(r["target_name"] == "item" for r in refs)
+    assert len(walked) == len(set(walked)) > 0
+    assert not visited
+
+
 def test_real_graph_retains_shared_fixture_without_local_value_fanout(project_factory, monkeypatch):
     project = project_factory(
         {
@@ -825,3 +906,394 @@ def test_public_verify_runs_the_narrowed_real_test_set(project_factory, cli_runn
     assert tests["tests_total_impacted"] == tests["tests_targeted"] == 1
     assert tests["test_execution"]["passed"] == 1
     assert envelope["summary"]["verification_complete"] is True
+
+
+@pytest.mark.parametrize("handler", ["except", "except*"])
+def test_exception_aliases_do_not_become_unrelated_consumers(handler):
+    refs = _refs(
+        "def callback(): pass\n"
+        "def normal():\n"
+        "    register(callback)\n"
+        "try: run()\n"
+        f"{handler} Failure as callback:\n"
+        "    register(callback)\n"
+        "    raise Wrapped() from callback\n"
+        "def handle():\n"
+        "    try: run()\n"
+        f"    {handler} (Failure, Timeout) as callback:\n"
+        "        def nested():\n"
+        "            report(callback)\n"
+        "        raise callback\n"
+        "def reroute(callback):\n"
+        "    raise Wrapped() from callback\n"
+        "def plain():\n"
+        "    raise Failure\n"
+        "def chain():\n"
+        "    raise Wrapped() from build_error()\n"
+        "def iterate(items):\n"
+        "    for callback in items: raise callback\n"
+    )
+    assert [(r["kind"], r["line"]) for r in refs if r["target_name"] == "callback"] == [("reference", 3)]
+    assert {(r["kind"], r["line"]) for r in refs if r["target_name"] == "Failure"} == {
+        ("type_ref", 5),
+        ("type_ref", 10),
+        ("call", 17),
+    }
+    assert {r["line"] for r in refs if r["target_name"] == "Wrapped" and r["kind"] == "call"} == {7, 15, 19}
+    assert [r["line"] for r in refs if r["target_name"] == "build_error"] == [19]
+
+
+class TestPythonValueOwnership:
+    def test_builtin_names_local_values_and_real_method_callers(self, project_factory, cli_runner, monkeypatch):
+        root = project_factory(
+            {
+                "core.py": """from dataclasses import dataclass
+@dataclass
+class Registry:
+    type: str
+    conn: int
+    fn: object
+    def all(self):
+        return []
+    def own(self):
+        return self.all()
+
+REGISTRY = Registry('x', 1, None)
+def snapshot():
+    return REGISTRY.all()
+""",
+                "facade.py": "from core import REGISTRY as service\n",
+                "other.py": """class Registry:
+    def all(self): return []
+REGISTRY = Registry()
+""",
+                "tests/test_first.py": """from facade import service as api
+def test_first():
+    return api.all()
+""",
+                "tests/test_unrelated.py": """from other import REGISTRY
+def test_other():
+    return REGISTRY.all()
+def test_builtin(items, fn):
+    return all(items), type(items), fn(items)
+def test_connection():
+    with get_db() as conn:
+        return inspect(conn)
+""",
+                "consumer.py": """from core import REGISTRY
+def direct():
+    return REGISTRY.all()
+def shadow(REGISTRY):
+    return REGISTRY.all()
+def assigned():
+    REGISTRY = obtain()
+    return REGISTRY.all()
+def local():
+    from core import REGISTRY as reg
+    return reg.all()
+def guarded():
+    try:
+        from core import REGISTRY as reg
+    except ImportError:
+        return None
+    return reg.all()
+def conditional(enabled):
+    if enabled:
+        from core import REGISTRY as reg
+    return reg.all()
+def mutated():
+    REGISTRY.all = external
+    return REGISTRY.all()
+""",
+            }
+        )
+        monkeypatch.chdir(root)
+        with open_db(readonly=True) as db:
+            hits = {
+                tuple(r)
+                for r in db.execute(
+                    """SELECT s.qualified_name, t.qualified_name FROM edges e
+                   JOIN symbols s ON s.id=e.source_id JOIN symbols t ON t.id=e.target_id
+                   JOIN files f ON f.id=t.file_id WHERE f.path='core.py'
+                   AND e.kind IN ('call','reference') AND t.qualified_name LIKE 'Registry.%'"""
+                )
+            }
+        callers = {"Registry.own", "snapshot", "test_first", "direct", "local", "guarded"}
+        assert hits == {(name, "Registry.all") for name in callers}
+        target = "core.py:Registry.all"
+        impact = json.loads(invoke_cli(cli_runner, ["--json", "impact", target], cwd=root).stdout)
+        assert {r["name"] for r in impact["direct_dependents"]["call"]} == callers
+        tests = json.loads(invoke_cli(cli_runner, ["--json", "affected-tests", target], cwd=root).stdout)
+        assert {r["symbol"] for r in tests["tests"] if r["kind"] == "DIRECT"} == {"test_first"}
+
+    def test_with_walrus_and_returned_functions_keep_lexical_identity(self):
+        refs = _refs("""def conn(): return 1
+def key(): return 2
+def helper(): return 3
+def returned(): return helper
+def shadow(helper): return helper
+def nested(items):
+    with open_db() as (conn, other):
+        inspect(conn)
+    if (key := read()):
+        inspect(key)
+    inspect([i for i in items if (helper := check(i))])
+    inspect(helper)
+    return conn
+def alias():
+    with open_db() as holder.conn:
+        inspect(conn)
+def supplied(conn):
+    return conn()
+def local():
+    def conn(): return 3
+    return conn()
+""")
+        uses = [
+            (r["source_name"], r["kind"], r["target_name"])
+            for r in refs
+            if r["target_name"] in {"conn", "key", "helper"}
+        ]
+        assert uses == [("returned", "reference", "helper"), ("alias", "reference", "conn"), ("local", "call", "conn")]
+
+    def test_comprehensions_and_branch_imports_have_real_receivers(self, project_factory, monkeypatch):
+        root = project_factory(
+            {
+                "core.py": """class Catalog:
+    def all(self): return []
+    def first(self): return [x for x in self.all()]
+    def more(self, xs): return [self.all() for x in xs]
+    def bound(self, xs): return [self.all() for self in xs]
+    def iterable(self): return [self for self in self.all()]
+    def later(self, xs): return [y for self in xs for y in self.all()]
+SERVICE = Catalog()
+def version(): pass
+def get_extractor(): pass
+""",
+                "clients.py": """def recover(flag):
+    if flag:
+        from core import SERVICE as chosen
+        return chosen.all()
+def find():
+    try:
+        from core import get_extractor as load
+        return load
+    except ImportError:
+        return None
+def unrelated(flag):
+    if flag:
+        from importlib.metadata import version
+        return version('example')
+def unproven(flag):
+    if flag:
+        from core import version
+    return version()
+def production():
+    from core import version
+    return version()
+def shadowed(version):
+    return version()
+def bad_fallback():
+    try:
+        from core import SERVICE
+    except ImportError:
+        pass
+    return SERVICE.all()
+""",
+            }
+        )
+        monkeypatch.chdir(root)
+        with open_db(readonly=True) as db:
+            hits = {
+                tuple(r)
+                for r in db.execute(
+                    """SELECT s.qualified_name,e.kind,t.qualified_name FROM edges e
+                   JOIN symbols s ON s.id=e.source_id JOIN symbols t ON t.id=e.target_id
+                   WHERE e.kind IN ('call','reference') AND t.qualified_name IN
+                   ('Catalog.all','version','get_extractor')"""
+                )
+            }
+        assert hits == {
+            ("Catalog.first", "call", "Catalog.all"),
+            ("Catalog.more", "call", "Catalog.all"),
+            ("Catalog.iterable", "call", "Catalog.all"),
+            ("recover", "call", "Catalog.all"),
+            ("find", "reference", "get_extractor"),
+            ("production", "call", "version"),
+        }
+
+    def test_repeated_lazy_imports_and_guarded_imports_in_with(self, project_factory, monkeypatch):
+        root = project_factory(
+            {
+                "core.py": """def inspect_row(): pass
+class Registry:
+    def lookup(self): pass
+REGISTRY = Registry()
+class Redirect:
+    @staticmethod
+    def __new__(cls): return Registry()
+    def lookup(self): pass
+PROXY = Redirect()
+""",
+                "other.py": "def inspect_row(): pass\n",
+                "client.py": """from core import PROXY
+def repeated(flag):
+    if flag:
+        from core import inspect_row as inspect, REGISTRY
+        inspect()
+        return REGISTRY.lookup()
+    from core import inspect_row as inspect, REGISTRY
+    inspect()
+    return REGISTRY.lookup()
+def nested(ctx):
+    with ctx:
+        try:
+            from core import inspect_row
+        except ImportError:
+            return
+        return inspect_row()
+def outside(flag):
+    if flag:
+        try:
+            from core import inspect_row
+        except ImportError:
+            return
+    return inspect_row()
+def conflicting(flag):
+    if flag:
+        from other import inspect_row
+    else:
+        from core import inspect_row
+    return inspect_row()
+def same_block():
+    from core import inspect_row
+    from other import inspect_row
+    return inspect_row()
+def proxy():
+    return PROXY.lookup()
+""",
+            }
+        )
+        monkeypatch.chdir(root)
+        with open_db(readonly=True) as db:
+            hits = {
+                tuple(row)
+                for row in db.execute(
+                    """SELECT s.name, t.qualified_name FROM edges e
+                       JOIN symbols s ON s.id=e.source_id JOIN symbols t ON t.id=e.target_id
+                       WHERE e.kind = 'call' AND t.name IN ('inspect_row','lookup')"""
+                )
+            }
+        assert hits == {("repeated", "inspect_row"), ("repeated", "Registry.lookup"), ("nested", "inspect_row")}
+
+    def test_explicit_imports_keep_their_own_values(self, project_factory, monkeypatch):
+        root = project_factory(
+            {
+                "alpha.py": "LIMIT = 1\nrun_query = None\n",
+                "policy.py": """from functools import partial
+LIMIT: int = 5
+run_query = partial(print, 'query')
+if enabled:
+    MAYBE = 1
+CHOICE = 1
+CHOICE = 2
+""",
+                "client.py": """from policy import LIMIT
+def local():
+    from policy import LIMIT, run_query
+    run_query(LIMIT)
+def global_value():
+    print(LIMIT)
+def unsure():
+    from policy import MAYBE, CHOICE
+    print(MAYBE, CHOICE)
+def external():
+    from unavailable import LIMIT
+    print(LIMIT)
+""",
+            }
+        )
+        monkeypatch.chdir(root)
+        with open_db(readonly=True) as db:
+            hits = {
+                tuple(row)
+                for row in db.execute(
+                    """SELECT s.name, e.kind, f.path, t.name FROM edges e
+                       JOIN symbols s ON s.id=e.source_id JOIN symbols t ON t.id=e.target_id
+                       JOIN files f ON f.id=t.file_id
+                       WHERE e.kind IN ('call','reference','import')
+                       AND s.name IN ('local', 'global_value', 'unsure', 'external')
+                       AND t.name IN ('LIMIT', 'run_query', 'MAYBE', 'CHOICE')"""
+                )
+            }
+        assert hits == {
+            ("local", "reference", "policy.py", "LIMIT"),
+            ("local", "import", "policy.py", "LIMIT"),
+            ("local", "import", "policy.py", "run_query"),
+            ("local", "call", "policy.py", "run_query"),
+            ("global_value", "reference", "policy.py", "LIMIT"),
+        }
+
+    def test_exact_value_selector_keeps_module_and_excludes_class(self, project_factory, cli_runner):
+        root = project_factory(
+            {
+                "alpha.py": "LIMIT = 1\nrun_query = None\n",
+                "policy.py": "from functools import partial\nLIMIT: int = 5\nrun_query = partial(print, 'query')\n",
+                "nested.py": "class Example:\n    LIMIT = 7\n",
+                "client.py": "def check():\n    from policy import LIMIT, run_query\n    run_query(LIMIT)\n",
+            }
+        )
+        for name, kind in (("LIMIT", "reference"), ("run_query", "call")):
+            result = invoke_cli(cli_runner, ["uses", f"policy.py:{name}"], cwd=root, json_mode=True)
+            assert result.exit_code == 0, result.output
+            found = json.loads(result.stdout)
+            assert [r["name"] for r in found["consumers"][kind]] == ["check"]
+            other = invoke_cli(cli_runner, ["uses", f"alpha.py:{name}"], cwd=root, json_mode=True)
+            assert other.exit_code == 0, other.output
+            assert json.loads(other.stdout)["summary"]["total_consumers"] == 0
+        miss = invoke_cli(cli_runner, ["uses", "nested.py:LIMIT"], cwd=root, json_mode=True)
+        assert miss.exit_code == 1
+        assert json.loads(miss.stdout)["summary"]["resolution"] == "unresolved"
+
+    def test_registry_retargeting_updates_unchanged_callers(self, project_factory, monkeypatch):
+        provider = """class A:
+    def fetch(self): pass
+class B:
+    def fetch(self): pass
+SERVICE = A()
+"""
+        root = project_factory(
+            {
+                "provider.py": provider,
+                "jobs.py": "from provider import SERVICE\ndef run(): return SERVICE.fetch()\n",
+            }
+        )
+        monkeypatch.chdir(root)
+
+        def targets():
+            with open_db(readonly=True) as db:
+                return [
+                    r[0]
+                    for r in db.execute(
+                        """SELECT t.qualified_name FROM edges e JOIN symbols t ON t.id=e.target_id
+                       JOIN symbols s ON s.id=e.source_id WHERE s.name='run' AND e.kind='call'"""
+                    )
+                ]
+
+        assert targets() == ["A.fetch"]
+        for code, expected in [
+            ("SERVICE = B()\n", ["B.fetch"]),
+            ("SERVICE = B()\nSERVICE = A()\n", []),
+            ("SERVICE = B()\nSERVICE.fetch = other\n", []),
+            ("SERVICE = choose()\n", []),
+        ]:
+            (root / "provider.py").write_text(provider.split("SERVICE =")[0] + code)
+            out, rc = index_in_process(root)
+            assert rc == 0, out
+            assert targets() == expected
+
+    def test_metric_version_excludes_pre_binding_graphs(self):
+        from roam.commands.metrics_history import SNAPSHOT_METRICS_VERSION, is_current_metrics_version
+
+        assert SNAPSHOT_METRICS_VERSION >= 9
+        assert not is_current_metrics_version({"metrics_version": 8})

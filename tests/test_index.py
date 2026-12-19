@@ -52,6 +52,59 @@ def multilang_project(tmp_path):
     return proj
 
 
+@pytest.mark.parametrize(
+    ("path", "seed", "declarations", "expected_parents", "updates"),
+    [
+        ("mod.py", False, ["outer", "leaf"], [None, None], 0),
+        ("mod.py", False, ["outer", "outer.inner"], [None, 1], 1),
+        ("mod.py", True, ["outer.inner"], [None], 1),  # Clear a stale seed.
+        ("mod.py", True, ["outer", "outer.inner"], [None, 2], 1),  # Replace it.
+        ("Mod.java", True, ["outer.inner"], [1], 0),  # Existing owner is correct.
+        ("mod.js", False, ["outer.inner", "outer"], [2, None], 1),
+        ("mod.ts", False, ["outer.inner", "outer", "outer"], [None, None, None], 0),
+    ],
+)
+def test_store_symbols_only_writes_changed_parents(path, seed, declarations, expected_parents, updates):
+    import sqlite3
+    from contextlib import closing
+
+    from roam.db.schema import SCHEMA_SQL
+    from roam.index.indexer import _store_symbols
+    from roam.index.symbols import _normalize_symbol
+
+    with closing(sqlite3.connect(":memory:")) as conn:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys = ON")
+        conn.executescript(SCHEMA_SQL)
+        conn.execute("INSERT INTO files (path) VALUES (?)", (path,))
+        if seed:
+            conn.execute("INSERT INTO symbols (file_id, name, kind) VALUES (1, 'outer', 'function')")
+
+        symbols = []
+        for line, qualified in enumerate(declarations, 1):
+            parent, _, name = qualified.rpartition(".")
+            symbols.append(
+                _normalize_symbol(
+                    dict(
+                        name=name,
+                        qualified_name=qualified,
+                        kind="function",
+                        parent_name=parent or None,
+                        signature=f"function {name}()",
+                        line_start=line,
+                    )
+                )
+            )
+
+        rows = {}
+        before = conn.total_changes
+        _store_symbols(conn, 1, path, symbols, rows)
+        stored = conn.execute("SELECT id, parent_id FROM symbols WHERE id > ? ORDER BY id", (int(seed),)).fetchall()
+        assert [row["parent_id"] for row in stored] == expected_parents
+        assert [rows[row["id"]]["parent_id"] for row in stored] == expected_parents
+        assert conn.total_changes - before == len(symbols) + updates
+
+
 def test_js_family_refresh_tracks_each_extractor_version():
     from roam.index.incremental import js_extractor_versions_need_refresh
     from roam.languages.javascript_lang import JavaScriptExtractor

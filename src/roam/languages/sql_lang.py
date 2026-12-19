@@ -1,8 +1,165 @@
 from __future__ import annotations
 
+import ast
 import re
 
 from .base import LanguageExtractor
+
+# Embedded SQLite in Python is a separate source of evidence from the
+# PostgreSQL DDL extractor below. Never evaluate an interpolation or run SQL.
+_SQL_START = re.compile(r"^\s*(?:select|insert|replace|update|delete|create|with)\b|^\s*(?:--|/\*)", re.I)
+_SQL_TOKEN = re.compile(
+    r"""--[^\n]*|/\*[\s\S]*?(?:\*/|\Z)|'(?:''|[^'])*'|"(?:""|[^"])*"|"""
+    r"`(?:``|[^`])*`|\[[^\]]*\]|[\w$]+|[^\s]"
+)
+_SIMPLE_NAME = re.compile(r"[a-z_]\w*", re.ASCII)
+
+
+def _literal_statements(sql: str):
+    """Split outside SQL strings, quoted identifiers and comments."""
+    tokens = []
+    for m in _SQL_TOKEN.finditer(sql):
+        word = m[0]
+        if word.startswith(("--", "/*")):
+            continue
+        if word == "\x00" and m.start() and sql[m.start() - 1].isspace():
+            word = "?"
+        if word == ";":
+            if tokens:
+                yield tokens
+            tokens = []
+        elif word in ("'", '"', "`", "["):
+            return  # Unclosed quote. Discard the unfinished statement.
+        else:
+            tokens.append("?" if word.startswith("'") else word.lower())
+    if tokens:
+        yield tokens
+
+
+def _relation(tokens: list[str], start: int) -> tuple[str, int]:
+    """Accept simple names or explicit database.table pairs, preserving qualification."""
+    parts = []
+    pos = start
+    while pos < len(tokens) and len(parts) < 2:
+        raw = tokens[pos]
+        word = raw[1:-1] if raw[0] in '"`[' else raw
+        if not _SIMPLE_NAME.fullmatch(word):
+            return "", pos
+        parts.append(word)
+        pos += 1
+        if tokens[pos : pos + 1] != ["."]:
+            if pos < len(tokens) and tokens[pos] in {"\x00", "{", "%", "$"}:
+                return "", pos
+            return ".".join(parts), pos
+        pos += 1
+    return "", pos
+
+
+def _sqlite_write(tokens: list[str]):
+    """Match only the destination, never FROM sources in INSERT ... SELECT."""
+    verb = tokens[0]
+    pos = 1
+    if verb in ("insert", "update") and tokens[1:2] == ["or"]:
+        if len(tokens) < 3 or tokens[2] not in {"abort", "fail", "ignore", "replace", "rollback"}:
+            return
+        pos = 3
+    if verb in ("insert", "replace") and tokens[pos : pos + 1] == ["into"]:
+        name, _ = _relation(tokens, pos + 1)
+        if name:
+            yield "insert", name
+    elif verb == "delete" and tokens[1:2] == ["from"]:
+        name, end = _relation(tokens, 2)
+        if name:
+            yield ("delete_all" if end == len(tokens) else "delete"), name
+    elif verb == "update":
+        name, end = _relation(tokens, pos)
+        if tokens[end : end + 1] == ["as"]:
+            end += 2
+        if name and tokens[end : end + 1] == ["set"]:
+            yield "update", name
+
+
+def sqlite_table_uses(sql: str):
+    """Yield (operation, name) for a limited subset of literal SQLite statements.
+
+    Table names are ASCII, with optional identifier quotes and schema.
+    CTE aliases are local to the statement. Dynamic names, table-valued
+    functions and complex write shapes are outside this evidence.
+    """
+    for tokens in _literal_statements(sql):
+        if tokens[0] not in {"select", "insert", "replace", "delete", "update", "create", "with"}:
+            continue
+        yield from _sqlite_write(tokens)
+        if "select" not in tokens:
+            continue
+        aliases = set()
+        if tokens[0] == "with":
+            # A CTE can declare its output columns before AS. Scan names
+            # at the statement depth, skipping commas inside column lists.
+            level = 0
+            start = 2 if tokens[1:2] == ["recursive"] else 1
+            for i in range(start, len(tokens)):
+                token = tokens[i]
+                if not level and token in {"select", "insert", "update", "delete"}:
+                    break
+                if not level and (i == start or tokens[i - 1] == ","):
+                    name, _ = _relation(tokens, i)
+                    if name:
+                        aliases.add(name)
+                level += (token == "(") - (token == ")")
+        depth = 0
+        sources = set()
+        for i, token in enumerate(tokens):
+            if token == "(":
+                depth += 1
+            elif token == ")":
+                sources.discard(depth)
+                depth -= 1
+            elif token in {"where", "order", "group", "union", "limit", "except", "intersect", "returning", "having"}:
+                sources.discard(depth)
+            elif token in {"from", "join"} or (token == "," and depth in sources):
+                sources.add(depth)
+                name, end = _relation(tokens, i + 1)
+                if name and name not in aliases and tokens[end : end + 1] != ["("]:
+                    yield "read", name
+
+
+def python_sql_tables(source: str) -> set[str]:
+    """Preserve complete Python SQL literals, masking unknown expressions without evaluation."""
+    tree = ast.parse(source)
+    skip = set()
+    tables = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Expr):
+            skip.add(node.value)  # docstrings and stand-alone examples
+        if isinstance(node, ast.JoinedStr):
+            skip.update(node.values)
+        if node in skip or not isinstance(node, (ast.JoinedStr, ast.Constant, ast.BinOp)):
+            continue
+        if isinstance(node, ast.BinOp) and not isinstance(node.op, ast.Add):
+            continue
+        if isinstance(node, ast.Constant) and not isinstance(node.value, str):
+            continue
+        # A hole inside a table name invalidates the identifier. A separate
+        # dynamic filter must not erase the static tables before that filter.
+        parts = []
+        pending = [node]
+        while pending:
+            part = pending.pop()
+            if isinstance(part, ast.BinOp) and isinstance(part.op, ast.Add):
+                skip.update((part.left, part.right))
+                pending.extend((part.right, part.left))
+            elif isinstance(part, ast.JoinedStr):
+                parts.extend(p.value if isinstance(p, ast.Constant) else "\x00" for p in part.values)
+            elif isinstance(part, ast.Constant) and isinstance(part.value, str):
+                parts.append(part.value)
+            else:
+                parts.append("\x00")
+        sql = "".join(parts)
+        if _SQL_START.match(sql):
+            tables.update(name for _, name in sqlite_table_uses(sql))
+    return tables
+
 
 # PostgreSQL dumps mix procedural bodies and DDL. A single recoverable
 # grammar error can turn the rest of the dump into one enormous ERROR node.

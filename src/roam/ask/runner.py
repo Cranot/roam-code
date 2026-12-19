@@ -98,6 +98,15 @@ def fill_args(
     return out
 
 
+def bind_recipe_commands(recipe: Recipe, query: str | None) -> list[tuple[str, list[str]]]:
+    """Build the same argument lists for preview and execution. None preserves templates."""
+    if query is None:
+        return [(cmd, list(args)) for cmd, args in recipe.commands]
+    symbol = extract_recipe_symbol(query)
+    file = extract_recipe_file(query)
+    return [(cmd, fill_args(args, query, symbol, file)) for cmd, args in recipe.commands]
+
+
 def fill_followups(
     followups: tuple[str, ...],
     query: str,
@@ -207,13 +216,10 @@ def run_recipe(
     keep the runner process-isolated. Sequential — no parallelism in
     v12.0; the planner/orchestrator usage is what `roam fleet` is for.
     """
-    symbol = extract_recipe_symbol(query)
-    file = extract_recipe_file(query)
     out: list[dict[str, Any]] = []
-    for cmd_name, args_template in recipe.commands:
-        args = [sys.executable, "-m", "roam", "--json", cmd_name]
-        args.extend(fill_args(args_template, query, symbol, file))
-        stdin_text = _stdin_for_command(cmd_name, args[5:], cwd)
+    for cmd_name, command_args in bind_recipe_commands(recipe, query):
+        args = [sys.executable, "-m", "roam", "--json", cmd_name, *command_args]
+        stdin_text = _stdin_for_command(cmd_name, command_args, cwd)
         try:
             proc = _invoke_roam_command(args, cwd, stdin_text)
         except (subprocess.SubprocessError, OSError) as exc:

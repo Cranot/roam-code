@@ -18,7 +18,7 @@ class _Binding(NamedTuple):
 class JavaScriptExtractor(LanguageExtractor):
     """Full JavaScript symbol and reference extractor."""
 
-    VERSION = "2.1.2"
+    VERSION = "2.1.3"
 
     @property
     def language_name(self) -> str:
@@ -1264,9 +1264,26 @@ class JavaScriptExtractor(LanguageExtractor):
             )
 
     def _emit_shorthand_property_ref(self, child, source, refs, scope_name) -> None:
-        """Bug 3 — shorthand properties are always variable references
+        """Shorthand properties can pass a callback by reference
         (e.g. ``defineExpose({ resetForm, loadUserData })``). Leaf node, so
         no recursion needed."""
+        # _extract_object_export_members already marks top-level shorthand
+        # exports. The export declaration is not an extra consumer.
+        obj = child.parent
+        assignment = obj.parent if obj is not None else None
+        if assignment is not None and assignment.type == "assignment_expression":
+            statement = assignment.parent
+            left = assignment.child_by_field_name("left")
+            if (
+                statement is not None
+                and statement.type == "expression_statement"
+                and statement.parent is not None
+                and statement.parent.type == "program"
+                and assignment.child_by_field_name("right") == obj
+                and left is not None
+                and self.node_text(left, source) in {"module.exports", "exports"}
+            ):
+                return
         name = self.node_text(child, source)
         if name and not self._is_local_value(child, name, source):
             refs.append(

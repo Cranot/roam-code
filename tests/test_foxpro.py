@@ -1733,3 +1733,253 @@ def test_memo_lookup_scope_is_bounded_and_never_caches_method_bytes(tmp_path, mo
     with memo_lookup_scope():
         assert file_hash(table) != current
     assert scans == [tmp_path, tmp_path]
+
+
+class TestProcedureFrame:
+    """A portable scaffold needs explicit evidence and unresolved work areas."""
+
+    @staticmethod
+    def _invoke(target, *options, status=0, alias="algo", text=False):
+        import json
+
+        from click.testing import CliRunner
+
+        from roam.cli import cli
+
+        args = [] if text else ["--json"]
+        result = CliRunner().invoke(cli, [*args, alias, "--procedure-frame", target, *options])
+        assert result.exit_code == status, (result.output, result.exception)
+        if text:
+            return result.output
+        data = json.loads(result.stdout)
+        assert data["mode"] == "procedure_frame"
+        if status:
+            assert data["summary"]["partial_success"] is True
+            assert data["summary"]["status"] == "invalid_procedure_frame"
+            assert data["observations"] == []
+        return data
+
+    @staticmethod
+    def _index(root, monkeypatch):
+        import subprocess
+
+        from roam.index.indexer import Indexer
+
+        monkeypatch.chdir(root)
+        subprocess.run(["git", "init", "-q"], check=True)
+        subprocess.run(["git", "add", "."], check=True)
+        # A committed fixture keeps index freshness independent of frame completeness.
+        subprocess.run(
+            ["git", "-c", "user.name=Tester", "-c", "user.email=test@example.invalid", "commit", "-qm", "Fixture"],
+            check=True,
+        )
+        Indexer(project_root=root).run(force=True, quiet=True)
+
+    def test_isolates_routine_masks_literals_and_discloses_unknowns(self, tmp_path, monkeypatch):
+        source = tmp_path / "batch.prg"
+        source.write_text(
+            """\
+DO Startup
+PROCEDURE Post
+LPARAMETERS amount, ;
+    reason AS String
+PUBLIC roundingMode
+PRIVATE scratch
+SELECT invoices
+REPLACE balance WITH ROUND(m.amount,2), paid WITH .T. IN ledger
+REPLACE status WITH 'open'
+REPLACE audit->value WITH amount
+SELECT id FROM invoices JOIN items ON invoices.id = items.id INTO CURSOR staged
+SCAN
+SET ORDER TO invoiceNo
+=STRTOFILE(m.reason, 'private.txt')
+=SQLEXEC(handle, 'SELECT id FROM fake')
+DO FORM Dialog
+DO Refresh IN tools
+ENDSCAN
+SELECT (aliasName)
+REPLACE &field WITH amount
+* REPLACE fake WITH 1 IN fake
+NOTE =MESSAGEBOX("fake")
+TEXT TO ignored
+DELETE FROM fake
+ENDTEXT
+msg = "SELECT fake && MESSAGEBOX('fake')" && ROUND(m.fake, 2)
+obj.ROUND(amount, 2)
+ENDPROC
+PROCEDURE Other
+DELETE FROM fake
+ENDPROC
+""",
+            encoding="utf-8",
+        )
+        self._index(tmp_path, monkeypatch)
+        data = self._invoke("batch.prg:post", "--limit", "0")
+        found = {(o["kind"], o["name"]): o["line"] for o in data["observations"]}
+        assert (
+            found.items()
+            >= {
+                ("input", "amount"): 3,
+                ("input", "reason"): 3,
+                ("public", "roundingMode"): 5,
+                ("private", "scratch"): 6,
+                ("work_area", "invoices"): 7,
+                ("field_write", "ledger.balance"): 8,
+                ("field_write", "ledger.paid"): 8,
+                ("memory", "amount"): 8,
+                ("rounding", "ROUND"): 8,
+                ("implicit_write", "status"): 9,
+                ("field_write", "audit.value"): 10,
+                ("table_read", "invoices"): 11,
+                ("table_read", "items"): 11,
+                ("cursor", "staged"): 11,
+                ("order", "SCAN"): 12,
+                ("order", "SET ORDER"): 13,
+                ("file_write", "STRTOFILE"): 14,
+                ("connection", "SQLEXEC"): 15,
+                ("window", "DO FORM"): 16,
+                ("call", "Refresh"): 17,
+                ("dynamic", "SELECT"): 19,
+                ("dynamic", "REPLACE"): 20,
+            }.items()
+        )
+        assert ("field_write", "invoices.status") not in found
+        assert data["summary"]["partial_success"] is True
+        assert data["summary"]["unresolved_statements"] == 3
+        assert data["line_kind"] == "physical"
+        assert data["qualified_name"] == "Post"
+        assert "fake" not in str(data) and "private.txt" not in str(data)
+        assert sum(o["count"] for o in data["observations"] if o["kind"] == "rounding") == 1
+        prefix = self._invoke("batch.prg:batch", alias="math")
+        assert [(o["kind"], o["name"]) for o in prefix["observations"]] == [("call", "Startup")]
+        assert prefix["summary"]["partial_success"] is False
+        limited = self._invoke("batch.prg:Post", "--limit", "1")
+        assert limited["observations"] == data["observations"][:1]
+        assert limited["summary"]["omitted"] == len(data["observations"]) - 1
+        assert limited["summary"]["unresolved_statements"] == 3
+        assert "VERDICT:" in self._invoke("batch.prg:Post", text=True)
+        source.write_text("PROCEDURE Post\nENDPROC\n", encoding="utf-8")
+        assert "index" in self._invoke("batch.prg:Post", status=2)["summary"]["verdict"]
+
+    def test_memo_offsets_method_lines_and_memo_only_change(self, tmp_path, monkeypatch):
+        import hashlib
+
+        code = b"PROCEDURE Save\r\n\r\nREPLACE ok WITH .T. IN orders\r\nENDPROC\r\n"
+        table, memo = _build_synthetic_scx_sct(
+            [
+                {"objname": "Dialog", "baseclass": "Form", "methods": "PROCEDURE Init\r\nENDPROC\r\n" + code.decode()},
+                {
+                    "objname": "Button",
+                    "baseclass": "CommandButton",
+                    "methods": "PROCEDURE Save\nDELETE FROM other\nENDPROC",
+                },
+            ]
+        )
+        (tmp_path / "edit.scx").write_bytes(table)
+        sidecar = tmp_path / "edit.SCT"
+        sidecar.write_bytes(memo)
+        self._index(tmp_path, monkeypatch)
+        target = "edit.scx:edit.Dialog.Save"
+        data = self._invoke(target)
+        assert data["line_kind"] == "method_relative"
+        method = data["foxpro_method"]
+        assert memo[method["memo_byte_start"] : method["memo_byte_end_exclusive"]] == code
+        assert data["memo_sha256"] == hashlib.sha256(memo).hexdigest()
+        assert data["table_sha256"] == hashlib.sha256(table).hexdigest()
+        assert data["observations"] == [{"kind": "field_write", "name": "orders.ok", "line": 3, "count": 1}]
+        assert data["summary"]["partial_success"] is False
+        self._invoke("edit.scx:Save", status=2)
+        sidecar.write_bytes(memo.replace(b"orders", b"people"))
+        self._invoke(target, status=2)
+        sidecar.unlink()
+        self._invoke(target, status=2)
+
+    def test_rejects_ambiguous_mixed_or_missing_targets(self, tmp_path, monkeypatch):
+        (tmp_path / "repeat.prg").write_text("PROC A\nENDPROC\nPROC a\nENDPROC\n", encoding="utf-8")
+        self._index(tmp_path, monkeypatch)
+        for args in [
+            ("repeat.prg:a",),
+            ("repeat.prg:missing",),
+            ("repeat.prg",),
+            ("repeat.prg:a", "--list-tasks"),
+            ("repeat.prg:a", "--limit", "-1"),
+        ]:
+            self._invoke(*args, status=2)
+
+    def test_distinguishes_dispatch_from_effects_and_reports_statement_counts(self, tmp_path, monkeypatch):
+        (tmp_path / "transport.prg").write_text(
+            """\
+FUNCTION Send(payload)
+LOCAL ARRAY lookup(2)
+client = CREATEOBJECT("PrivateClass")
+client.url = "https://example.invalid"
+IF client.ready
+client.Run(payload)
+client.run(payload)
+Decode(client.body)
+ENDIF
+n = lookup(1)
+QUERY = 'client.Decoy()'
+x = obj.SQLEXEC(handle)
+SELECT customer
+x = sales->amount
+USE inventory ALIAS stock
+APPEND BLANK IN stock
+DELETE ALL
+GOTO TOP
+RETURN CleanUp()
+ENDFUNC
+""",
+            encoding="utf-8",
+        )
+        self._index(tmp_path, monkeypatch)
+        data = self._invoke("transport.prg:Send")
+        found = {(o["kind"], o["name"]): (o["line"], o["count"]) for o in data["observations"]}
+        assert (
+            found.items()
+            >= {
+                ("input", "payload"): (1, 1),
+                ("construction", "CREATEOBJECT"): (3, 1),
+                ("member_write", "client.url"): (4, 1),
+                ("member", "client.ready"): (5, 1),
+                ("method_call", "client.Run"): (6, 2),
+                ("call", "Decode"): (8, 1),
+                ("method_call", "obj.SQLEXEC"): (12, 1),
+                ("field_reference", "sales.amount"): (14, 1),
+                ("table_open", "inventory"): (15, 1),
+                ("table_write", "stock"): (16, 1),
+                ("implicit_write", "DELETE"): (17, 1),
+                ("order", "GOTO TOP"): (18, 1),
+                ("call", "CleanUp"): (19, 1),
+            }.items()
+        )
+        assert all(kind != "connection" for kind, _ in found)
+        assert not any(token in str(data) for token in ("PrivateClass", "example.invalid", "lookup", "Decoy"))
+
+    def test_empty_frame_never_implies_no_dependencies(self, tmp_path, monkeypatch):
+        (tmp_path / "quiet.prg").write_text("RETURN .T.\n", encoding="utf-8")
+        self._index(tmp_path, monkeypatch)
+        data = self._invoke("quiet.prg:quiet")
+        assert data["observations"] == []
+        assert data["summary"]["total_groups"] == 0
+        assert "static" in data["summary"]["verdict"].lower()
+        assert "cannot establish isolation" in data["definition"]
+
+    def test_scoped_menu_class_and_truncation_keep_unresolved_signals(self, tmp_path, monkeypatch):
+        menu = [f"n = goods.column{i}" for i in range(513)]
+        (tmp_path / "edit.mpr").write_text("\n".join([*menu, "REPLACE price WITH n"]), encoding="utf-8")
+        table, memo = _build_synthetic_scx_sct(
+            [{"objname": "Worker", "baseclass": "Custom", "methods": "PROC Finish\nUPDATE jobs SET done=.T.\nENDPROC"}]
+        )
+        (tmp_path / "tasks.vcx").write_bytes(table)
+        (tmp_path / "tasks.vct").write_bytes(memo)
+        self._index(tmp_path, monkeypatch)
+        cls = self._invoke("tasks.vcx:tasks.Worker.Finish")
+        assert cls["observations"] == [{"kind": "table_write", "name": "jobs", "line": 2, "count": 1}]
+        data = self._invoke("edit.mpr:edit", "--limit", "0")
+        assert data["summary"]["partial_success"] is True
+        assert data["summary"]["total_groups"] == 514
+        assert data["summary"]["omitted"] == 2
+        assert len(data["observations"]) == 512
+        assert data["observations"][0]["kind"] == "implicit_write"
+        assert data["observations"][0]["line"] == 514

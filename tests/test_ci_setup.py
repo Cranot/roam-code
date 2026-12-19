@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 
 import pytest
@@ -201,6 +202,27 @@ class TestCiSetupText:
 
 
 class TestCiSetupWrite:
+    @pytest.mark.parametrize("platform", ["github", "gitlab", "jenkins", "azure", "bitbucket"])
+    def test_documented_target_matches_preview_and_write(self, cli_runner, ci_project, monkeypatch, platform):
+        from tests._helpers.repo_root import repo_root
+
+        guide = (repo_root() / "docs/ci-integration.md").read_text(encoding="utf-8")
+        command = f"roam ci-setup --platform {platform} --write"
+        matches = re.findall(rf"^{re.escape(command)}[ \t]+# writes (\S+)$", guide, re.MULTILINE)
+        assert len(matches) == 1, f"Keep a single output path beside {command}"
+        monkeypatch.chdir(ci_project)
+        args = ["ci-setup", "--platform", platform]
+        preview = invoke_cli(cli_runner, args, json_mode=True, cwd=ci_project)
+        assert preview.exit_code == 0, preview.output
+        data = parse_json_output(preview, "ci-setup")
+        assert data["output_path"] == matches[0]
+        target = ci_project / matches[0]
+        assert not target.exists()
+        written = invoke_cli(cli_runner, [*args, "--write"], json_mode=True, cwd=ci_project)
+        assert written.exit_code == 0, written.output
+        assert parse_json_output(written, "ci-setup")["path"] == matches[0]
+        assert target.read_text(encoding="utf-8") == data["template"]
+
     def test_write_creates_file(self, cli_runner, ci_project, monkeypatch):
         monkeypatch.chdir(ci_project)
         result = invoke_cli(cli_runner, ["ci-setup", "--platform", "github", "--write"], cwd=ci_project)

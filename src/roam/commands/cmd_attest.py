@@ -25,7 +25,9 @@ from roam.commands.changed_files import (
     git_changed_files_against_ref,
     git_comparison_base,
     is_test_file,
-    resolve_changed_to_db,
+)
+from roam.commands.changed_files import (
+    resolve_exact_changed_files as resolve_changed_to_db,
 )
 from roam.commands.resolve import ensure_index
 from roam.db.connection import batched_in, find_project_root, open_db
@@ -118,23 +120,13 @@ def _attest_risk_level(
 def _collect_blast_radius(conn, file_map):
     """Compute blast radius for changed files.
 
-    Returns {changed_files, affected_symbols, affected_files, per_file}.
+    Include callers in other changed files. Exclude only the current
+    seed file from its own affected file set.
     """
-    try:
-        import networkx as nx
+    from roam.commands.graph_helpers import affected_symbols
+    from roam.graph.builder import build_symbol_graph
 
-        from roam.graph.builder import build_symbol_graph
-    except ImportError:
-        return {
-            "changed_files": len(file_map),
-            "affected_symbols": 0,
-            "affected_files": 0,
-            "per_file": [],
-        }
-
-    G = build_symbol_graph(conn)
-    RG = G.reverse()
-
+    graph = build_symbol_graph(conn)
     all_affected_syms = set()
     all_affected_files = set()
     sym_by_file = {}
@@ -153,16 +145,12 @@ def _collect_blast_radius(conn, file_map):
         syms = syms_by_fid.get(fid, [])
         sym_by_file[path] = syms
 
-        for s in syms:
-            sid = s["id"]
-            if sid in RG:
-                deps = nx.descendants(RG, sid)
-                all_affected_syms.update(deps)
-                for d in deps:
-                    node = G.nodes.get(d, {})
-                    fp = node.get("file_path")
-                    if fp and fp != path:
-                        all_affected_files.add(fp)
+        callers = affected_symbols(graph, (s["id"] for s in syms))
+        all_affected_syms.update(callers)
+        for sid in callers:
+            fp = graph.nodes[sid].get("file_path")
+            if fp and fp != path:
+                all_affected_files.add(fp)
 
     return {
         "changed_files": len(file_map),
@@ -172,14 +160,13 @@ def _collect_blast_radius(conn, file_map):
     }
 
 
-def _collect_risk(conn, root, file_map, staged, commit_range):
+def _collect_risk(conn, root, file_map, staged, commit_range, affected_count=None):
     """Compute risk score.
 
-    Returns {score, level, verdict} or None on failure.
+    Reuse the measured symbol count, including zero. If blast collection
+    failed, compute the score independently without trusting its fallback.
     """
     try:
-        import networkx as nx
-
         from roam.commands.changed_files import is_low_risk_file
         from roam.commands.cmd_coupling import _compute_surprise
         from roam.commands.cmd_pr_risk import (
@@ -188,39 +175,27 @@ def _collect_risk(conn, root, file_map, staged, commit_range):
             _calibrated_hotspot_score,
             _detect_author,
         )
-        from roam.graph.builder import build_symbol_graph
     except ImportError:
         return None
 
     total_syms = conn.execute("SELECT COUNT(*) FROM symbols").fetchone()[0]
     author = _detect_author()
+    change_fids = list(file_map.values())
+    if affected_count is None:
+        from roam.commands.graph_helpers import affected_symbols
+        from roam.graph.builder import build_symbol_graph
 
-    G = build_symbol_graph(conn)
-    RG = G.reverse()
-
-    # Blast radius factor
-    all_affected = set()
-    changed_sym_ids = set()
-    for path, fid in file_map.items():
-        syms = conn.execute("SELECT id FROM symbols WHERE file_id = ?", (fid,)).fetchall()
-        for s in syms:
-            changed_sym_ids.add(s["id"])
-            if s["id"] in RG:
-                all_affected.update(nx.descendants(RG, s["id"]))
-
-    blast_pct = len(all_affected) * 100 / total_syms if total_syms else 0
+        rows = batched_in(conn, "SELECT id FROM symbols WHERE file_id IN ({ph})", change_fids)
+        affected_count = len(affected_symbols(build_symbol_graph(conn), (r["id"] for r in rows)))
+    blast_pct = affected_count * 100 / total_syms if total_syms else 0
 
     # Hotspot factor
     hotspot_score = 0.0
-    churn_data = {}
-    for path, fid in file_map.items():
-        row = conn.execute(
-            "SELECT total_churn, commit_count FROM file_stats WHERE file_id = ?",
-            (fid,),
-        ).fetchone()
-        if row:
-            churn_data[path] = {"churn": row["total_churn"], "commits": row["commit_count"]}
-
+    churn_by_fid = {
+        row["file_id"]: row["total_churn"]
+        for row in batched_in(conn, "SELECT file_id, total_churn FROM file_stats WHERE file_id IN ({ph})", change_fids)
+    }
+    churn_data = {path: churn_by_fid[fid] for path, fid in file_map.items() if fid in churn_by_fid}
     if churn_data:
         code_churn = {p: d for p, d in churn_data.items() if not is_low_risk_file(p)}
         repo_churn_rows = conn.execute(
@@ -234,61 +209,46 @@ def _collect_risk(conn, root, file_map, staged, commit_range):
             if (r["total_churn"] or 0) > 0 and not is_low_risk_file(r["path"])
         )
         if repo_code_churn and code_churn:
-            avg_changed = sum(d["churn"] for d in code_churn.values()) / len(code_churn)
+            avg_changed = sum(code_churn.values()) / len(code_churn)
             hotspot_score = _calibrated_hotspot_score(avg_changed, repo_code_churn)
 
-    # Bus factor
-    author_counts = []
-    for path, fid in file_map.items():
-        if is_test_file(path) or is_low_risk_file(path):
-            continue
-        authors = conn.execute(
-            "SELECT DISTINCT gc.author FROM git_file_changes gfc "
-            "JOIN git_commits gc ON gfc.commit_id = gc.id "
-            "WHERE gfc.file_id = ?",
-            (fid,),
-        ).fetchall()
-        if authors:
-            author_counts.append(len(authors))
-    bus_factor_risk = _author_count_risk(author_counts) if author_counts else 0.0
-
-    # Test coverage — bulk-fetch incoming source paths for all source files
-    # in one query (was N+1: one SELECT per source file).
-    source_files = [p for p in file_map if not is_test_file(p) and not is_low_risk_file(p)]
-    covered_files = 0
-    if source_files:
-        source_fids = [file_map[p] for p in source_files]
-        rows = batched_in(
+    # Bus factor. Group distinct authors first so NULL retains its original
+    # one-row contribution (COUNT(DISTINCT author) would drop it).
+    source_fids = [fid for path, fid in file_map.items() if not is_test_file(path) and not is_low_risk_file(path)]
+    authors_by_fid = {
+        row["file_id"]: row["authors"]
+        for row in batched_in(
             conn,
-            "SELECT fe.target_file_id, f.path FROM file_edges fe "
-            "JOIN files f ON fe.source_file_id = f.id "
-            "WHERE fe.target_file_id IN ({ph})",
+            "SELECT file_id, COUNT(*) AS authors FROM ("
+            "SELECT DISTINCT gfc.file_id, gc.author FROM git_file_changes gfc "
+            "JOIN git_commits gc ON gfc.commit_id = gc.id "
+            "WHERE gfc.file_id IN ({ph})) GROUP BY file_id",
             source_fids,
         )
-        incoming_by_fid: dict = {}
-        for r in rows:
-            incoming_by_fid.setdefault(r["target_file_id"], []).append(r["path"])
-        for path in source_files:
-            fid = file_map[path]
-            if any(is_test_file(p) for p in incoming_by_fid.get(fid, ())):
-                covered_files += 1
-    test_coverage = covered_files / len(source_files) if source_files else 0.0
+    }
+    author_counts = [authors_by_fid[fid] for fid in source_fids if fid in authors_by_fid]
+    bus_factor_risk = _author_count_risk(author_counts) if author_counts else 0.0
 
-    # Coupling
-    coupling_score = 0.0
-    if len(file_map) > 1:
-        fids = list(file_map.values())
-        ph = ",".join("?" for _ in fids)
-        cross_edges = conn.execute(
-            f"SELECT COUNT(*) FROM file_edges WHERE source_file_id IN ({ph}) AND target_file_id IN ({ph})",
-            fids + fids,
-        ).fetchone()[0]
-        max_possible = len(fids) * (len(fids) - 1)
-        if max_possible > 0:
-            coupling_score = min(1.0, cross_edges / max_possible)
+    # Test coverage and coupling use the same incoming file edges. Batch
+    # only the targets so edges between different batches still count.
+    changed = set(change_fids)
+    covered = set()
+    cross_edges = 0
+    for row in batched_in(
+        conn,
+        "SELECT fe.source_file_id, fe.target_file_id, f.path FROM file_edges fe "
+        "LEFT JOIN files f ON fe.source_file_id = f.id WHERE fe.target_file_id IN ({ph})",
+        list(changed),
+    ):
+        if row["source_file_id"] in changed:
+            cross_edges += 1
+        if row["path"] and is_test_file(row["path"]):
+            covered.add(row["target_file_id"])
+    test_coverage = sum(fid in covered for fid in source_fids) / len(source_fids) if source_fids else 0.0
+    max_possible = len(change_fids) * (len(change_fids) - 1)
+    coupling_score = min(1.0, cross_edges / max_possible) if max_possible else 0.0
 
     # Novelty
-    change_fids = list(file_map.values())
     novelty, _, _ = _compute_surprise(conn, change_fids)
 
     # Author familiarity
@@ -343,20 +303,25 @@ def _collect_breaking(conn, root, base_ref, head_ref=None, changed=None):
         }
 
 
-def _collect_affected_tests_evidence(conn, sym_by_file):
+def _collect_affected_tests_evidence(conn, sym_by_file, **comparison):
     """Gather affected tests.
 
-    Returns {selected, direct, transitive, colocated, cli_invoke,
+    Returns {selected, changed_test, direct, transitive, colocated, cli_invoke,
     module_import, cli_possible, command, test_run, tests}.
     """
     from roam.commands.cmd_affected_tests import count_kinds
     from roam.commands.cmd_diff import _collect_affected_tests
 
-    test_results, run_fields = _collect_affected_tests(conn, sym_by_file)
+    test_results, run_fields = _collect_affected_tests(conn, sym_by_file, **comparison)
     kind_counts = count_kinds(test_results)
+    gaps = run_fields.get("uninspected_test_paths")
 
     return {
         "selected": len(test_results),
+        **({"displayed": 50, "omitted": len(test_results) - 50} if len(test_results) > 50 else {}),
+        "changed_test": kind_counts.get("changed_test", 0),
+        "file_input": kind_counts.get("file_input", 0),
+        **({"partial_success": True, "uninspected_test_paths": gaps} if gaps else {}),
         "direct": kind_counts["direct"],
         "transitive": kind_counts["transitive"],
         "colocated": kind_counts["colocated"],
@@ -371,6 +336,11 @@ def _collect_affected_tests_evidence(conn, sym_by_file):
                 "symbol": t.get("symbol"),
                 "kind": t["kind"],
                 "hops": t.get("hops", 0),
+                **(
+                    {"via": t["via"]}
+                    if t["kind"] in {"CLI_POSSIBLE", "CHANGED_TEST", "FILE_INPUT"} and t.get("via")
+                    else {}
+                ),
             }
             for t in test_results[:50]
         ],
@@ -443,43 +413,40 @@ def _collect_fitness_evidence(conn, file_map, root):
     publishes ``selected: len(test_results)``. A signed artifact is the last
     place a count may be quietly smaller than the measurement it names.
     """
-    try:
-        from roam.commands.cmd_diff import _collect_fitness_violations
+    from roam.commands.cmd_diff import _collect_fitness_violations, _unevaluated_fitness_rules
 
-        rule_results, violations = _collect_fitness_violations(conn, file_map, root)
-        return {
-            "rules": rule_results,
-            "violations": violations[:_FITNESS_EVIDENCE_CAP],
-            "violations_total": len(violations),
-            "violations_truncated": len(violations) > _FITNESS_EVIDENCE_CAP,
-        }
-    except Exception as _exc:  # noqa: BLE001 — defensive
-        from roam.observability import log_swallowed
-
-        log_swallowed("cmd_attest:fitness_violations", _exc)
-        return {"rules": [], "violations": [], "violations_total": 0, "violations_truncated": False}
+    # Collection errors belong to the enclosing named check. Returning
+    # zero violations on failure would look like a completed assessment.
+    rule_results, violations = _collect_fitness_violations(conn, file_map, root)
+    unevaluated = len(_unevaluated_fitness_rules(rule_results))
+    return {
+        "rules": rule_results,
+        "violations": violations[:_FITNESS_EVIDENCE_CAP],
+        "violations_total": len(violations),
+        "violations_truncated": len(violations) > _FITNESS_EVIDENCE_CAP,
+        **({"partial_success": True, "unevaluated_rules": unevaluated} if unevaluated else {}),
+    }
 
 
 def _collect_effects_evidence(conn, file_map):
-    """Gather effects for symbols in changed files.
-
-    Returns list of {symbol, file, direct_effects, transitive_effects}.
-    """
+    """Batch effect lookups and emit symbols in original file and name order."""
     effects_list = []
-    try:
-        for path, fid in file_map.items():
-            rows = conn.execute(
-                "SELECT s.name, s.kind, se.effect_type, se.source "
-                "FROM symbol_effects se "
-                "JOIN symbols s ON se.symbol_id = s.id "
-                "WHERE s.file_id = ? "
-                "ORDER BY s.name, se.effect_type",
-                (fid,),
-            ).fetchall()
-
-            # Group by symbol
+    files = list(file_map.items())
+    for start in range(0, len(files), 400):
+        batch = files[start : start + 400]
+        rows = batched_in(
+            conn,
+            "SELECT s.file_id, s.name, s.kind, se.effect_type, se.source "
+            "FROM symbol_effects se JOIN symbols s ON se.symbol_id = s.id "
+            "WHERE s.file_id IN ({ph}) ORDER BY s.file_id, s.name, se.effect_type",
+            list(dict.fromkeys(fid for _, fid in batch)),
+        )
+        by_file = {}
+        for row in rows:
+            by_file.setdefault(row["file_id"], []).append(row)
+        for path, fid in batch:
             sym_effects: dict[str, dict] = {}
-            for r in rows:
+            for r in by_file.get(fid, ()):
                 name = r["name"]
                 if name not in sym_effects:
                     sym_effects[name] = {
@@ -495,11 +462,6 @@ def _collect_effects_evidence(conn, file_map):
                     sym_effects[name]["transitive_effects"].append(r["effect_type"])
 
             effects_list.extend(sym_effects.values())
-    except Exception as _exc:  # noqa: BLE001 — defensive
-        from roam.observability import log_swallowed
-
-        log_swallowed("cmd_attest:effects_query", _exc)
-
     return effects_list
 
 
@@ -645,10 +607,23 @@ def _build_staleness_contract(root, hashes, tool_version, conn, evidence, budget
     not_checked = []
     if evidence.get("risk") is None:
         not_checked += ["risk_score", "blast_radius"]
-    if not (isinstance(budget, dict) and budget.get("rules_checked")):
+    # rules_checked includes skipped rules. Preserve mixed results in
+    # evidence, but disclose a completely unmeasured budget here.
+    if (
+        not isinstance(budget, dict)
+        or not budget.get("rules_checked")
+        or budget.get("skipped") == budget["rules_checked"]
+    ):
         not_checked.append("budget_rules")
     if not (isinstance(tests, dict) and tests.get("selected")):
         not_checked.append("affected_tests")
+    for check in evidence.get("incomplete_checks", ()):
+        if check == "fitness":
+            fitness = evidence.get("fitness", {})
+            if len(fitness.get("rules", ())) > fitness.get("unevaluated_rules", 0):
+                continue  # Some rules ran. The evidence reports the missing subset.
+        if check not in not_checked:
+            not_checked.append(check)
 
     git_range = f"{base_commit or ''}..{head_commit or ''}"
     return {
@@ -912,6 +887,10 @@ def _build_attest_envelope_that_preserves_late_markers(
             else {}
         ),
     )
+    if evidence.get("incomplete_checks"):
+        envelope_kwargs["partial_success"] = True
+    if evidence.get("unresolved_files"):
+        envelope_kwargs.update(unresolved_files=evidence["unresolved_files"], partial_success=True)
     _mark_attest_partial_evidence(summary_block, envelope_kwargs, combined_warnings_out)
 
     envelope_floor: dict = {
@@ -1247,14 +1226,18 @@ def attest_cmd(ctx, commit_range, staged, output_format, sign, output_file):
     hashes = _get_git_hashes(root, base_ref, head_ref)
     with open_db(readonly=True) as conn:
         is_range = bool(commit_range and ".." in commit_range)
+        # Match get_changed_files_status precedence. Git :0:path reads the
+        # staged blob, even if a later edit changed the working file again.
+        staged_only = staged and commit_range is None
+        comparison_head = ":0" if staged_only else head_ref if is_range else None
         breaking = _run_check_ad(
             "collect_breaking",
             _collect_breaking,
             conn,
             root,
             base_ref,
-            head_ref if is_range else None,
-            changed if is_range else None,
+            comparison_head,
+            changed if is_range or staged_only else None,
             default=None,
         )
         if breaking is None:
@@ -1361,6 +1344,7 @@ def attest_cmd(ctx, commit_range, staged, output_format, sign, output_file):
                 "affected_symbols": 0,
                 "affected_files": 0,
                 "per_file": [],
+                "partial_success": True,
             },
         )
         sym_by_file = blast.pop("sym_by_file", {})
@@ -1374,6 +1358,7 @@ def attest_cmd(ctx, commit_range, staged, output_format, sign, output_file):
             file_map,
             staged,
             commit_range,
+            None if blast.get("partial_success") else blast.get("affected_symbols"),
             default=None,
         )
 
@@ -1384,7 +1369,13 @@ def attest_cmd(ctx, commit_range, staged, output_format, sign, output_file):
             conn,
             file_map,
             root,
-            default={"rules": [], "violations": []},
+            default={
+                "rules": [],
+                "violations": [],
+                "violations_total": None,
+                "violations_truncated": False,
+                "partial_success": True,
+            },
         )
 
         # 5. Budget consumed
@@ -1403,8 +1394,13 @@ def attest_cmd(ctx, commit_range, staged, output_format, sign, output_file):
             _collect_affected_tests_evidence,
             conn,
             sym_by_file,
+            staged=staged,
+            commit_range=commit_range,
             default={
                 "selected": 0,
+                "changed_test": 0,
+                "file_input": 0,
+                "partial_success": True,
                 "direct": 0,
                 "transitive": 0,
                 "colocated": 0,
@@ -1422,8 +1418,34 @@ def attest_cmd(ctx, commit_range, staged, output_format, sign, output_file):
             _collect_effects_evidence,
             conn,
             file_map,
-            default=[],
+            default=None,
         )
+        incomplete_checks = []
+        staged_mismatch = []
+        if staged_only:
+            # Graph evidence uses indexed working files. Do not clear a
+            # staged change if those files differ or Git cannot compare them.
+            details: list[str] = []
+            unstaged, error = _run_check_ad(
+                "compare_staged_worktree",
+                get_changed_files_status,
+                root,
+                untracked=True,
+                error_details=details,
+                default=([], "git_error"),
+            )
+            staged_mismatch = sorted(set(changed).intersection(unstaged))
+            if error or details:
+                incomplete_checks.append("staged_worktree_comparison")
+            if staged_mismatch:
+                incomplete_checks.append("staged_worktree_mismatch")
+        if fitness.get("partial_success"):
+            incomplete_checks.append("fitness")
+        if tests.get("partial_success"):
+            incomplete_checks.append("affected_tests")
+        if effects is None:
+            incomplete_checks.append("effects")
+            effects = []
 
         # -- Build attestation -----------------------------------------
 
@@ -1445,7 +1467,13 @@ def attest_cmd(ctx, commit_range, staged, output_format, sign, output_file):
             "budget": budget,
             "tests": tests,
             "effects": effects,
+            **({"incomplete_checks": incomplete_checks} if incomplete_checks else {}),
+            **({"staged_worktree_mismatch": staged_mismatch} if staged_mismatch else {}),
         }
+
+        unresolved = sorted(set(changed).difference(file_map))
+        if unresolved:
+            evidence["unresolved_files"] = unresolved
 
         attestation = {
             "version": "1.0",
@@ -1479,6 +1507,24 @@ def attest_cmd(ctx, commit_range, staged, output_format, sign, output_file):
             budget,
             default={"safe_to_merge": False, "conditions": [], "warnings": []},
         )
+
+        if incomplete_checks:
+            if verdict["safe_to_merge"] is True:
+                verdict["safe_to_merge"] = None
+            verdict["warnings"].append("Incomplete checks: " + ", ".join(incomplete_checks))
+
+        if blast.get("partial_success"):
+            if verdict["safe_to_merge"] is True:
+                verdict["safe_to_merge"] = None
+            verdict["warnings"].append("blast radius evidence unavailable")
+
+        if unresolved:
+            # Missing coverage can withhold clearance but must preserve a known failure.
+            if verdict["safe_to_merge"] is True:
+                verdict["safe_to_merge"] = None
+            scope = f"{len(unresolved)} of {len(file_map) + len(unresolved)} changed files missing from the index"
+            preview = ", ".join(repr(path) for path in unresolved[:5])
+            verdict["warnings"].append(f"{scope} ({preview}{', ...' if len(unresolved) > 5 else ''})")
 
         # W641-followup-D — canonical W631 risk-LEVEL projection from the
         # internal attest risk dict. Conservative-on-critical: unlike
@@ -1583,9 +1629,19 @@ def attest_cmd(ctx, commit_range, staged, output_format, sign, output_file):
             "score_classification": _score_classification_state,
             "breaking_changes": _breaking_change_count(breaking),
             "budget_failed": budget.get("failed", 0),
-            "affected_tests": tests.get("selected", 0),
-            "effects_count": len(effects),
+            "affected_tests": None if "affected_tests" in incomplete_checks else tests.get("selected", 0),
+            "effects_count": None if "effects" in incomplete_checks else len(effects),
+            **({"partial_success": True, "incomplete_checks": incomplete_checks} if incomplete_checks else {}),
         }
+        if unresolved:
+            _attest_verdict_str += f" ({scope})"
+            summary_block.update(
+                verdict=_attest_verdict_str,
+                resolution="partial",
+                resolved_file_count=len(file_map),
+                unresolved_file_count=len(unresolved),
+                partial_success=True,
+            )
         if risk is None or _budget_incomplete(budget):
             summary_block["partial_success"] = True
         if breaking_failure:
@@ -1812,14 +1868,24 @@ def _append_attestation_fitness_section(lines, plan, is_md):
 
 def _append_attestation_tests_section(lines, plan, is_md):
     tests = plan["tests"]
+    if gaps := tests.get("uninspected_test_paths"):
+        lines.append(f"Input scan incomplete for {len(gaps)} test file(s). Run broader checks.")
+    if tests.get("partial_success") and not plan["has_tests"]:
+        lines.append("### Affected tests unavailable" if is_md else "AFFECTED TESTS UNAVAILABLE")
+        lines.append("")
+        return
     if plan["has_tests"]:
+        changed = tests.get("changed_test", 0)
+        changed_label = f"{changed} changed test{'s' if changed != 1 else ''}, " if changed else ""
+        if readers := tests.get("file_input"):
+            changed_label += f"{readers} file input{'s' if readers != 1 else ''}, "
         if is_md:
             lines.append(f"### Affected Tests ({tests['selected']})")
             lines.append("")
             lines.append(
                 f"- {tests.get('direct', 0)} direct, "
                 f"{tests.get('transitive', 0)} transitive, "
-                f"{tests.get('colocated', 0)} colocated, "
+                f"{changed_label}{tests.get('colocated', 0)} colocated, "
                 f"{tests.get('cli_invoke', 0) + tests.get('module_import', 0)} cli/import, "
                 f"{tests.get('cli_possible', 0)} possible"
             )
@@ -1832,7 +1898,7 @@ def _append_attestation_tests_section(lines, plan, is_md):
                 f"AFFECTED TESTS ({tests['selected']}: "
                 f"{tests.get('direct', 0)} direct, "
                 f"{tests.get('transitive', 0)} transitive, "
-                f"{tests.get('colocated', 0)} colocated, "
+                f"{changed_label}{tests.get('colocated', 0)} colocated, "
                 f"{tests.get('cli_invoke', 0) + tests.get('module_import', 0)} cli/import, "
                 f"{tests.get('cli_possible', 0)} possible):"
             )

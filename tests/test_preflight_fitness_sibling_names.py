@@ -154,3 +154,115 @@ def test_fitness_text_branch_never_prints_hollow_parens():
     assert rendered == "2 rule(s) fail on sibling symbols (No cycles, Max complexity 25)"
     capped = _with_names("fail", ["a", "b", "c", "d"])
     assert capped == "fail (a, b, c)"
+
+
+def test_preflight_reuses_shared_callers_and_excludes_self_cycles(monkeypatch):
+    import networkx as nx
+
+    from roam.graph import builder
+
+    graph = nx.DiGraph()
+    targets = set(range(1, 51))
+    graph.add_edges_from((60, sid) for sid in targets)
+    graph.add_edges_from([(61, 60), (62, 61), (61, 62), (1, 1), (2, 3), (3, 2), (63, 1)])
+    for sid in graph:
+        graph.nodes[sid]["file_path"] = "changed.py" if sid in targets else f"f{sid}.py"
+    monkeypatch.setattr(builder, "build_symbol_graph", lambda conn: graph)
+    expected = set().union(*(nx.ancestors(graph, sid) for sid in targets))
+    assert expected == {2, 3, 60, 61, 62, 63}
+    visits = []
+    original = graph.predecessors
+
+    def counted(sid):
+        visits.append(sid)
+        return original(sid)
+
+    monkeypatch.setattr(graph, "predecessors", counted)
+    result = cmd_preflight._check_blast_radius(None, targets | {999}, {"changed.py"})
+    assert result["affected_symbols"] == len(expected)
+    assert result["affected_files"] == 4
+    assert result["affected_file_list"] == [f"f{sid}.py" for sid in (60, 61, 62, 63)]
+    assert len(targets) <= len(visits) <= 2 * len(graph)
+
+
+def test_preflight_coupling_batches_both_ends_and_preserves_strongest_partner():
+    import sqlite3
+
+    with sqlite3.connect(":memory:") as conn:
+        conn.row_factory = sqlite3.Row
+        conn.executescript(
+            """
+            CREATE TABLE files (id INTEGER PRIMARY KEY, path TEXT);
+            CREATE TABLE file_stats (file_id INTEGER PRIMARY KEY, commit_count INTEGER);
+            CREATE TABLE git_cochange (file_id_a INTEGER, file_id_b INTEGER, cochange_count INTEGER);
+            INSERT INTO files VALUES (1,'a'),(2,'b'),(450,'c'),(501,'x'),(502,'y'),(503,'z');
+            INSERT INTO file_stats VALUES (1,10),(2,10),(450,10),(501,10),(502,10),(503,10);
+            INSERT INTO git_cochange VALUES
+                (1,501,3),(501,450,7),(502,2,7),(503,450,2),(1,450,8),(450,504,1),(2,505,3);
+            """
+        )
+        queries = []
+        conn.set_trace_callback(queries.append)
+        result = cmd_preflight._check_coupling(conn, list(range(1, 451)), set())
+        assert result["coupled_files"] == 3
+        assert result["missing_partners"] == [
+            {"path": "x", "partner_of": "c", "strength": 0.7, "cochanges": 7},
+            {"path": "y", "partner_of": "b", "strength": 0.7, "cochanges": 7},
+            {"path": "file_id=505", "partner_of": "b", "strength": 0.55, "cochanges": 3},
+        ]
+        assert len([sql for sql in queries if "git_cochange" in sql]) <= 3
+        assert len(queries) <= 5
+
+
+@pytest.mark.parametrize("check", ["complexity", "conventions"])
+def test_preflight_large_target_preserves_global_order_across_batches(monkeypatch, check):
+    import sqlite3
+
+    with sqlite3.connect(":memory:") as conn:
+        conn.row_factory = sqlite3.Row
+        conn.executescript(
+            """
+            CREATE TABLE files (id INTEGER PRIMARY KEY, path TEXT);
+            CREATE TABLE symbols (id INTEGER PRIMARY KEY, file_id INTEGER, name TEXT, kind TEXT, line_start INTEGER);
+            CREATE TABLE symbol_metrics (symbol_id INTEGER PRIMARY KEY, cognitive_complexity REAL, nesting_depth INTEGER);
+            INSERT INTO files VALUES (1,'f.py');
+            """
+        )
+        conn.executemany(
+            "INSERT INTO symbols VALUES (?,1,?,'function',?)", [(i, f"BadName{i}", i) for i in range(1, 905)]
+        )
+        conn.executemany("INSERT INTO symbol_metrics VALUES (?,?,?)", [(i, 8 + (i == 904), i) for i in range(1, 905)])
+        conn.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 400)
+        targets = set(range(1, 905))
+        if check == "complexity":
+            result = cmd_preflight._check_complexity(conn, targets)
+            assert result["symbols_measured"] == 904
+            assert result["max_nesting_depth"] == 904
+            assert [r["line"] for r in result["high_complexity_symbols"]] == [904, *range(1, 10)]
+        else:
+            monkeypatch.setattr(
+                cmd_preflight,
+                "compute_conventions",
+                lambda *a, **k: {"by_kind": {"function": {"style": "snake_case", "has_majority": True, "pct": 90}}},
+            )
+            result = cmd_preflight._check_conventions(conn, targets)
+            assert result["violation_count"] == 904
+            assert [r["line"] for r in result["violations"]] == list(range(1, 905))
+
+
+def test_preflight_coupling_ties_follow_endpoint_index_order():
+    """A batched table scan should not make tied partners depend on insertion order."""
+    import sqlite3
+
+    with sqlite3.connect(":memory:") as conn:
+        conn.row_factory = sqlite3.Row
+        conn.executescript(
+            """
+            CREATE TABLE files (id INTEGER PRIMARY KEY, path TEXT);
+            CREATE TABLE file_stats (file_id INTEGER PRIMARY KEY, commit_count INTEGER);
+            CREATE TABLE git_cochange (file_id_a INTEGER, file_id_b INTEGER, cochange_count INTEGER);
+            INSERT INTO git_cochange VALUES (1,5,2),(5,9,2),(5,8,2);
+            """
+        )
+        result = cmd_preflight._check_coupling(conn, [5], set())
+        assert [row["path"] for row in result["missing_partners"]] == ["file_id=8", "file_id=9", "file_id=1"]

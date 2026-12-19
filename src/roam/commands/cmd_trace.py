@@ -111,6 +111,18 @@ def _find_bounded_paths(G, source_id: int, target_id: int, *, max_hops: int, k: 
     return found[:k]
 
 
+def _edge_count(nodes):
+    """JSON hops counts annotated nodes for compatibility. The search budget counts edges."""
+    return len(nodes) - 1 if nodes else None
+
+
+def _edge_label(nodes):
+    count = _edge_count(nodes)
+    if count is None:
+        return "length unavailable"
+    return f"{count} edge" if count == 1 else f"{count} edges"
+
+
 def _classify_coupling(hops):
     """Classify path coupling strength from edge kinds.
 
@@ -1056,7 +1068,9 @@ def trace(ctx, source, target, k_paths, max_hops, exhaustive, field=False):
     Unlike ``impact`` (which shows the blast radius of one symbol), this
     command finds the shortest dependency path connecting two specific
     symbols. The default search is a bounded BFS capped at ``--max-hops``
-    edges. Pass ``--exhaustive`` for directed paths in the full indexed graph.
+    edges. Pass --exhaustive for directed paths in the full indexed graph.
+    In JSON use edge_count to compare a path to the limit. The legacy
+    hops field counts nodes including both endpoints.
     Scope either endpoint by its exact repo-relative file and symbol name.
 
     Use --field with TABLE.FIELD and schema.table.column in a joint index
@@ -1132,12 +1146,15 @@ def trace(ctx, source, target, k_paths, max_hops, exhaustive, field=False):
                                 "state": "graph_too_large_for_exhaustive",
                                 "partial_success": True,
                                 "hops": 0,
+                                "hops_definition": "path_node_count",
+                                "edge_count": None,
                                 "paths": 0,
                             },
                             source=source,
                             target=target,
                             paths=[],
                             path=None,
+                            edge_count=None,
                             state="graph_too_large_for_exhaustive",
                             partial_success=True,
                         )
@@ -1434,6 +1451,8 @@ def trace(ctx, source, target, k_paths, max_hops, exhaustive, field=False):
                 no_path_summary: dict = {
                     "verdict": no_path_verdict,
                     "hops": 0,
+                    "hops_definition": "path_node_count",
+                    "edge_count": None,
                     "paths": 0,
                     "state": no_path_state,
                     "partial_success": partial,
@@ -1450,6 +1469,7 @@ def trace(ctx, source, target, k_paths, max_hops, exhaustive, field=False):
                     source=source,
                     target=target,
                     path=None,
+                    edge_count=None,
                     paths=[],
                     coupling_summary="no directed path observed in the indexed search",
                     state=no_path_state,
@@ -1549,10 +1569,10 @@ def trace(ctx, source, target, k_paths, max_hops, exhaustive, field=False):
         # SAFE/passed verdict on the degraded path.
         def _compose_verdict():
             return (
-                f"trace: {len(first_hops)} hops {source}->{target}, "
+                f"trace: {_edge_label(first_hops)} {source}->{target}, "
                 f"{len(annotated_paths)} path"
                 f"{'s' if len(annotated_paths) != 1 else ''} found, "
-                f"{coupling_summary}{verdict_suffix}"
+                f"{coupling_summary}{verdict_suffix}" + ("" if exhaustive else f" (--max-hops={max_hops})")
             )
 
         trace_verdict = _run_check_eq(
@@ -1570,7 +1590,7 @@ def trace(ctx, source, target, k_paths, max_hops, exhaustive, field=False):
             return [
                 trace_verdict,
                 f"{len(annotated_paths)} paths",
-                f"{len(first_hops)} hops",
+                _edge_label(first_hops),
                 f"coupling: {coupling_summary}",
             ]
 
@@ -1611,6 +1631,8 @@ def trace(ctx, source, target, k_paths, max_hops, exhaustive, field=False):
             envelope_summary: dict = {
                 "verdict": trace_verdict,
                 "hops": len(first_hops),
+                "hops_definition": "path_node_count",
+                "edge_count": _edge_count(first_hops),
                 "paths": len(annotated_paths),
                 "coupling": coupling_summary,
                 "state": "ok" if annotated_paths else "no_path",
@@ -1626,6 +1648,8 @@ def trace(ctx, source, target, k_paths, max_hops, exhaustive, field=False):
                 source=source,
                 target=target,
                 hops=len(first_hops),
+                hops_definition="path_node_count",
+                edge_count=_edge_count(first_hops),
                 path=first_hops if annotated_paths else None,
                 coupling_summary=coupling_summary,
                 state="ok" if annotated_paths else "no_path",
@@ -1633,6 +1657,7 @@ def trace(ctx, source, target, k_paths, max_hops, exhaustive, field=False):
                 paths=[
                     {
                         "hops": len(ap.get("hops", [])),
+                        "edge_count": _edge_count(ap.get("hops")),
                         "coupling": ap.get("coupling", ""),
                         "quality": ap.get("quality", 0.0),
                         "hub_count": ap.get("hub_count", 0),
@@ -1678,7 +1703,7 @@ def trace(ctx, source, target, k_paths, max_hops, exhaustive, field=False):
             if len(annotated_paths) == 1:
                 ap = annotated_paths[0]
                 hub_note = f", {ap['hub_count']} hub{'s' if ap['hub_count'] != 1 else ''}" if ap["hub_count"] else ""
-                click.echo(f"Path ({len(ap['hops'])} hops, quality={ap['quality']}, {ap['coupling']}{hub_note}):")
+                click.echo(f"Path ({_edge_label(ap['hops'])}, quality={ap['quality']}, {ap['coupling']}{hub_note}):")
                 _print_path(ap["hops"])
             else:
                 for idx, ap in enumerate(annotated_paths, 1):
@@ -1687,7 +1712,7 @@ def trace(ctx, source, target, k_paths, max_hops, exhaustive, field=False):
                     )
                     click.echo(
                         f"\n=== Path {idx} of {len(annotated_paths)} "
-                        f"({len(ap['hops'])} hops, quality={ap['quality']}, "
+                        f"({_edge_label(ap['hops'])}, quality={ap['quality']}, "
                         f"{ap['coupling']}{hub_note}) ==="
                     )
                     _print_path(ap["hops"])

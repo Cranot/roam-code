@@ -6,11 +6,14 @@ modules named in ``pytest_plugins`` and the project modules these import,
 up to 3 imports deep (``_LOADED_DEPTH``): an environment write or process
 start there keeps the test as possible reach, never as proven coverage.  A
 conftest fixture a test requests by name, or one marked ``autouse``, is
-read as part of the test.  An import under ``if TYPE_CHECKING:`` never runs
+read as part of the test. Direct imports in a plain conftest fixture
+are scoped to its requests. Dynamic requests, plugins, indirect helper
+dependencies and custom activation settings keep the broader import set.
+An import under ``if TYPE_CHECKING:`` never runs
 and proves nothing.
 
-Blind spots, named rather than chased: dynamic imports (``importlib``,
-``__import__`` with a computed name); environment setters and process
+Blind spots, named rather than chased: computed module names and
+``__import__``; environment setters and process
 launchers fetched through ``getattr`` (``getattr(subprocess, 'run')``);
 argv changed at run time before the launch, by ``setup_module`` or other
 module-level mutation; fixtures requested dynamically through
@@ -31,10 +34,14 @@ import shlex
 import stat
 import sys
 import tempfile
+import time
+import unicodedata
 from collections import deque
+from contextlib import contextmanager
 from dataclasses import dataclass
+from fnmatch import fnmatch
 from functools import cache
-from itertools import chain
+from itertools import chain, islice
 from pathlib import Path, PurePosixPath
 
 import click
@@ -47,7 +54,7 @@ from roam.commands.changed_files import (
     is_test_file,
     resolve_exact_changed_files,
 )
-from roam.commands.resolve import ensure_index, find_symbol_with_alternatives, resolve_file_symbols
+from roam.commands.resolve import _parse_file_hint, ensure_index, find_symbol_with_alternatives, resolve_file_symbols
 from roam.db.connection import batched_in, find_project_root, open_db
 from roam.db.edge_kinds import CALL_EDGE_KINDS
 from roam.index import file_roles, test_conventions
@@ -60,7 +67,13 @@ from roam.output.formatter import (
     resolution_disclosure,
     to_json,
 )
-from roam.output.test_commands import affected_test_commands, node_file_inputs, test_run_lines, unknown_runner_message
+from roam.output.test_commands import (
+    affected_test_commands,
+    node_file_inputs,
+    node_runner_review,
+    test_run_lines,
+    unknown_runner_message,
+)
 
 _MAX_HOPS = 10
 
@@ -221,8 +234,22 @@ def _parse_python(root, path):
     try:
         source = (root / path).read_text(encoding="utf-8", errors="replace")
         tree = ast.parse(source)
-        # Python normalizes non-ASCII identifiers, so use the AST in that case.
-        tree.roam_may_mark_fixtures = "usefixtures" in source or not source.isascii()
+        # Match Python's identifier normalization for the cheap prefilter.
+        # Extract fixture names from the original AST, preserving string literals.
+        source = unicodedata.normalize("NFKC", source)
+        tree.roam_may_mark_fixtures = "usefixtures" in source
+        tree.roam_dynamic_fixtures = any(
+            marker in source
+            for marker in (
+                "getfixturevalue",
+                "getfuncargvalue",
+                "pytest_generate_tests",
+                "pytest_plugins",
+                "__wrapped__",
+                "__pytest_wrapped__",
+                "pytest_fixture_setup",
+            )
+        )
         return tree
     except (OSError, SyntaxError, ValueError):
         return None
@@ -232,7 +259,11 @@ def _registry_dict(tree, line):
     """The string-keyed dict literal assigned on *line*, else None."""
     if tree is None:
         return None
-    for node in ast.walk(tree):
+    # A module-level assignment on this line precedes every nested
+    # assignment in ast.walk order. Avoid traversing an entire large
+    # detector module just to reject its top-level list registry.
+    assignments = [n for n in tree.body if isinstance(n, (ast.Assign, ast.AnnAssign)) and n.lineno == line]
+    for node in assignments or ast.walk(tree):
         if isinstance(node, (ast.Assign, ast.AnnAssign)) and node.lineno == line:
             value = node.value
             if (
@@ -244,18 +275,18 @@ def _registry_dict(tree, line):
     return None
 
 
-def _keys_for_handler(registry, module, name):
-    """Registry keys whose ``("module", "fn")`` value names the handler."""
-    exact, by_name = set(), set()
+def _index_handler_keys(registry):
+    """Index each literal once, preserving aliases and the name-only fallback."""
+    exact, by_name = {}, {}
     for key, value in zip(registry.keys, registry.values):
         if not (isinstance(value, ast.Tuple) and len(value.elts) == 2):
             continue
         mod_node, fn_node = value.elts
         if not all(isinstance(n, ast.Constant) and isinstance(n.value, str) for n in (mod_node, fn_node)):
             continue
-        if fn_node.value == name:
-            (exact if mod_node.value == module else by_name).add(key.value)
-    return exact or by_name
+        exact.setdefault((mod_node.value, fn_node.value), set()).add(key.value)
+        by_name.setdefault(fn_node.value, set()).add(key.value)
+    return exact, by_name
 
 
 def _keyed_registries(conn, root):
@@ -278,22 +309,26 @@ def _keyed_registries(conn, root):
         "WHERE e.kind = 'dispatch'"
     ).fetchall()
     trees = {}
-    parsed = {}  # registry_id -> ast.Dict | None
+    bindings = {}  # registry_id -> (exact, by_name) or None
     registries = {}
     handler_keys = {}
     for r in rows:
         rid = r["source_id"]
-        if rid not in parsed:
+        if rid not in bindings:
             if r["path"] not in trees:
                 trees[r["path"]] = _parse_python(root, r["path"])
-            parsed[rid] = _registry_dict(trees[r["path"]], r["line_start"])
-            if parsed[rid] is not None:
-                keys = frozenset(k.value for k in parsed[rid].keys)
+            registry = _registry_dict(trees[r["path"]], r["line_start"])
+            bindings[rid] = _index_handler_keys(registry) if registry is not None else None
+            if registry is not None:
+                keys = frozenset(k.value for k in registry.keys)
                 registries[rid] = (r["path"], r["source_name"], keys)
-        if parsed[rid] is None:
+        if bindings[rid] is None:
             continue
-        for key in _keys_for_handler(parsed[rid], _python_module_name(r["target_path"]), r["target_name"]):
-            handler_keys.setdefault(r["target_id"], set()).add(key)
+        exact, by_name = bindings[rid]
+        name = r["target_name"]
+        matches = exact.get((_python_module_name(r["target_path"]), name)) or by_name.get(name)
+        if matches:
+            handler_keys.setdefault(r["target_id"], set()).update(matches)
     return registries, handler_keys
 
 
@@ -344,7 +379,156 @@ def _runtime_imports(tree):
     return modules
 
 
-def _test_module_imports(conn, root, target_modules, exclude):
+def _test_js_module_imports(conn, root, targets, exclude, uninspected):
+    """Check indexed JS/TS module dependencies that have no matching symbol edge."""
+    paths = sorted(
+        p
+        for p in targets
+        if p.lower().endswith((".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts", ".vue", ".svelte"))
+    )
+    if not paths:
+        return {}
+
+    from roam.languages.js_imports import JsImportSyntaxUnavailable, js_module_specifiers
+    from roam.languages.js_resolution import ModuleExports
+
+    rows = batched_in(
+        conn,
+        "SELECT src.path, src.language, dst.path AS target FROM file_edges fe "
+        "JOIN files src ON src.id = fe.source_file_id "
+        "JOIN files dst ON dst.id = fe.target_file_id "
+        "WHERE fe.kind='imports' AND fe.symbol_count=0 AND dst.path IN ({ph}) "
+        "AND src.language IN ('javascript', 'typescript', 'tsx')",
+        paths,
+    )
+    candidates = {}
+    for row in rows:
+        path = row["path"]
+        if path not in exclude and is_test_file(path):
+            candidates.setdefault((path, row["language"]), set()).add(row["target"])
+
+    # A module edge alone also admits type queries and stale imports.
+    # Recheck the current syntax and the exact local target for each candidate.
+    root = root.resolve()
+    resolver = ModuleExports(root, {})
+    hits = {}
+    for (path, lang), expected in sorted(candidates.items()):
+        try:
+            file = root / path
+            if not file.resolve().is_relative_to(root):
+                raise ValueError("Test path outside project")
+            uses = {}
+            js_module_specifiers(file.read_text(encoding="utf-8-sig"), lang, module_uses=uses)
+            for (_, spec, _), use in uses.items():
+                if use not in {"value_import", "side_effect_import", "commonjs_require", "dynamic_import"}:
+                    continue
+                target = resolver.module_path(path, spec)
+                if target in expected:
+                    hits[path] = target
+                    break
+        except (OSError, ValueError, RecursionError, JsImportSyntaxUnavailable):
+            if uninspected is None:
+                raise
+            uninspected.append(path)
+    return hits
+
+
+class _TestSources:
+    """One bounded snapshot for dispatch fingerprinting, import and input checks.
+
+    Cache only successful byte reads. A later request always reads the files
+    again. Publication checks deliberately bypass this snapshot.
+    """
+
+    def __init__(self):
+        self.data = {}
+        self.remaining = 32 * 1024 * 1024
+
+    def read(self, root, path):
+        if path in self.data:
+            return self.data[path]
+        raw = (root / path).read_bytes()
+        if len(raw) <= self.remaining:
+            self.data[path] = raw
+            self.remaining -= len(raw)
+        return raw
+
+    def text(self, root, path, *, strict):
+        raw = self.read(root, path)
+        # Match Path.read_text's universal newlines. Input evidence requires
+        # strict decoding even if import discovery tolerated invalid bytes.
+        value = raw.decode("utf-8-sig") if strict else raw.decode("utf-8", errors="replace")
+        return value.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _literal_module_loads(tree):
+    """Recognize literal absolute imports through unambiguous module-scope importlib bindings."""
+    loaders = {}
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Import):
+            for alias in stmt.names:
+                if alias.name == "importlib":
+                    loaders[alias.asname or alias.name] = alias
+        elif isinstance(stmt, ast.ImportFrom) and not stmt.level and stmt.module == "importlib":
+            for alias in stmt.names:
+                if alias.name == "import_module":
+                    loaders[alias.asname or alias.name] = alias
+    if not loaders:
+        return set()
+    # Ambiguity anywhere in this test file withholds the dynamic-import hint.
+    # Leave ordinary static imports and dispatch reachability independent.
+    for node in ast.walk(tree):
+        if isinstance(node, ast.alias):
+            name = node.asname or node.name.split(".")[0]
+            if loaders.get(name) is not node:
+                loaders.pop(name, None)
+        elif isinstance(node, ast.Name) and not isinstance(node.ctx, ast.Load):
+            loaders.pop(node.id, None)
+        elif (
+            isinstance(node, ast.Attribute)
+            and node.attr == "import_module"
+            and not isinstance(node.ctx, ast.Load)
+            and isinstance(node.value, ast.Name)
+        ):
+            loaders.pop(node.value.id, None)
+        elif isinstance(node, ast.arg):
+            loaders.pop(node.arg, None)
+        elif isinstance(
+            node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.ExceptHandler, ast.MatchAs, ast.MatchStar)
+        ):
+            loaders.pop(node.name, None)
+        elif isinstance(node, ast.MatchMapping):
+            loaders.pop(node.rest, None)
+        if not loaders:
+            return set()
+
+    modules, stack = set(), [tree]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, ast.If) and _type_checking(node):
+            stack.extend(node.orelse)
+            continue
+        stack.extend(ast.iter_child_nodes(node))
+        if not isinstance(node, ast.Call):
+            continue
+        if len(node.args) == 1 and not node.keywords:
+            arg = node.args[0]
+        elif not node.args and len(node.keywords) == 1 and node.keywords[0].arg == "name":
+            arg = node.keywords[0].value
+        else:
+            continue
+        fn = node.func
+        if not isinstance(arg, ast.Constant) or not isinstance(arg.value, str) or arg.value.startswith("."):
+            continue
+        method = isinstance(fn, ast.Attribute) and fn.attr == "import_module"
+        receiver = fn.value if method else fn
+        alias = loaders.get(receiver.id) if isinstance(receiver, ast.Name) else None
+        if alias and alias.name == ("importlib" if method else "import_module") and node.lineno >= alias.lineno:
+            modules.add(arg.value)
+    return modules
+
+
+def _test_module_imports(conn, root, target_modules, exclude, sources):
     """``{test_file: module}`` for Python tests importing a target module."""
     hits = {}
     if not target_modules:
@@ -355,15 +539,19 @@ def _test_module_imports(conn, root, target_modules, exclude):
         if path in exclude or not is_test_file(path):
             continue
         try:
-            source = (root / path).read_text(encoding="utf-8", errors="replace")
+            source = sources.text(root, path, strict=False)
         except OSError:
             continue
         if not any(leaf in source for leaf in leaves):
             continue
-        if not target_modules & _imported_modules(source):
+        check_loaders = "importlib" in source and "import_module" in source
+        if not check_loaders and not target_modules & _imported_modules(source):
             continue
         try:  # an import only a type checker reads never runs: no proof
-            imported = _runtime_imports(ast.parse(source))
+            tree = ast.parse(source)
+            imported = _runtime_imports(tree)
+            if check_loaders:
+                imported.update(_literal_module_loads(tree))
         except (SyntaxError, ValueError):
             continue
         for module in sorted(target_modules):
@@ -971,6 +1159,21 @@ def _autouse(fn):
     )
 
 
+def _fixture_marks(tree):
+    """Reuse the same fixture requests for local resolution and imported effects."""
+    if not hasattr(tree, "roam_fixture_marks"):
+        names = set()
+        dynamic = False
+        if tree.roam_may_mark_fixtures:
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.Call) or not _function_name(node.func).endswith("usefixtures"):
+                    continue
+                names.update(a.value for a in node.args if isinstance(a, ast.Constant) and isinstance(a.value, str))
+                dynamic |= any(not isinstance(a, ast.Constant) for a in node.args)
+        tree.roam_fixture_marks = frozenset(names), dynamic
+    return tree.roam_fixture_marks
+
+
 def _requested(fn):
     """Fixture names *fn* requests through its parameters."""
     args = fn.args
@@ -1263,6 +1466,11 @@ class _DispatchScope:
         self._registry_readers = {}
         self._stops = {}
         self._conftest_fixtures = {}
+        self._fixture_imports = {}
+        self.implicit_fixtures = True
+        self.command_parents = None
+        self.test_sources = None
+        self._conftest_paths = tuple(p for p in module_paths.values() if PurePosixPath(p).name == "conftest.py")
         self._is_test = cache(is_test_file)
         self._module_sources = cache(self._module_sources)
         self._has_process_bindings = cache(self._has_process_bindings)
@@ -1327,6 +1535,9 @@ class _DispatchScope:
                     for child in ast.iter_child_nodes(node)
                     if isinstance(child, (ast.stmt, ast.ExceptHandler, ast.match_case))
                 )
+            info["bare_conftest"] = any(
+                name == "conftest" or name.startswith("conftest.") for name in info["qualnames"].values()
+            )
             for fn, names in declarations.items():
                 written = {n.id for n in _own_body(fn) if isinstance(n, ast.Name) and not isinstance(n.ctx, ast.Load)}
                 for decl in names:
@@ -1368,6 +1579,16 @@ class _DispatchScope:
                 loads, plugins = self._loads(tree, imports, path)
                 effects = {
                     "loads": loads,
+                    "dynamic": tree.roam_dynamic_fixtures,
+                    # An imported fixture or base class may request a fixture
+                    # the local class/fixture walk could not see.
+                    "requested": frozenset(
+                        param.arg
+                        for defs in info["functions"].values()
+                        for fn in defs
+                        for param in (*fn.args.posonlyargs, *fn.args.args, *fn.args.kwonlyargs)
+                    ),
+                    "marks": _fixture_marks(tree),
                     "plugins": plugins,
                     "launches": _launches(tree, imports, info["qualnames"]),
                 }
@@ -1415,7 +1636,37 @@ class _DispatchScope:
 
         return local(names), None if plugins is None else local(plugins)
 
-    def loaded_effects(self, path, conftests):
+    def _conftest_imports(self, path):
+        """Split eager imports from imports inside ordinary module-level fixtures.
+
+        Keep import *sites* separate. The same package can also be loaded
+        eagerly or by another fixture. Decorator aliases, stacked decorators,
+        hooks and unknown options retain the original conservative behavior.
+        """
+        if path in self._fixture_imports:
+            return self._fixture_imports[path]
+        info = self.file(path)
+        tree = info["tree"]
+        imports = info["import_nodes"]
+        deferred = {}
+        sites = set()
+        for fn in tree.body:
+            if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)) or len(fn.decorator_list) != 1:
+                continue
+            decorator = fn.decorator_list[0]
+            if isinstance(decorator, ast.Call) and not decorator.args and not decorator.keywords:
+                decorator = decorator.func
+            if self.qualname(decorator, path) != "pytest.fixture":
+                continue
+            local = [node for node in fn.body if isinstance(node, (ast.Import, ast.ImportFrom))]
+            if local:
+                deferred[(path, fn.lineno, fn.col_offset)] = fn.name, self._loads(tree, local, path)[0]
+                sites.update(local)
+        eager = self._loads(tree, [n for n in imports if n not in sites], path)[0]
+        self._fixture_imports[path] = eager, deferred
+        return eager, deferred
+
+    def loaded_effects(self, path, conftests, active=None):
         """Return whether loaded code launches, and the paths to check for environment writes.
 
         The code is the conftests that apply, the modules named in their or
@@ -1431,12 +1682,25 @@ class _DispatchScope:
         launches = False
         seen = {path}
         frontier = []
+        dormant = set()
         for start in (path, *conftests):
             info = self._module_effects(start)
             if info is None or info["plugins"] is None:
                 return True, ()
             seen.add(start)
-            frontier += [*info["loads"], *info["plugins"]]
+            loads = info["loads"]
+            if active is not None:
+                if info["dynamic"]:
+                    return self.loaded_effects(path, conftests)
+                if start != path:
+                    eager, deferred = self._conftest_imports(start)
+                    loads = set(eager)
+                    for key, (name, paths) in deferred.items():
+                        if key in active:
+                            loads.update(paths)
+                        elif paths:
+                            dormant.add(name)
+            frontier += [*loads, *info["plugins"]]
         for _depth in range(_LOADED_DEPTH):
             following = []
             for module in frontier:
@@ -1446,6 +1710,14 @@ class _DispatchScope:
                 info = self._module_effects(module)
                 if info is None or info["plugins"] is None:
                     return True, ()
+                marks, computed = info["marks"]
+                if dormant and (
+                    info["dynamic"]
+                    or computed
+                    or not dormant.isdisjoint(marks)
+                    or not dormant.isdisjoint(info["requested"])
+                ):
+                    return self.loaded_effects(path, conftests)
                 launches |= info["launches"]
                 following += [*info["loads"], *info["plugins"]]
             frontier = following
@@ -1636,7 +1908,7 @@ class _DispatchScope:
             reach.update(self._root_reach(fn, path))
         return reach
 
-    def fixture_reach(self, path, conftests):
+    def fixture_reach(self, path, conftests, active=None):
         """Reach of the conftest fixtures that run with *path*'s tests: requested by name or ``usefixtures``, or autouse.
 
         Each test resolves a name as pytest resolves it: its class bodies
@@ -1668,14 +1940,9 @@ class _DispatchScope:
                 reach.any = True
                 continue
             conftest_scopes.append((p, scope))
-        marked = set()
-        if info["tree"].roam_may_mark_fixtures:
-            for node in ast.walk(info["module"]):
-                if not isinstance(node, ast.Call) or not _function_name(node.func).endswith("usefixtures"):
-                    continue
-                marked |= {a.value for a in node.args if isinstance(a, ast.Constant) and isinstance(a.value, str)}
-                if not all(isinstance(a, ast.Constant) for a in node.args):
-                    reach.any = True  # a fixture named by a computed value may be any of them
+        marked, computed = _fixture_marks(info["tree"])
+        if computed:
+            reach.any = True  # a fixture named by a computed value may be any of them
         classes = {n.name: n for n in info["module"].body if isinstance(n, ast.ClassDef)}
         local_scopes = {}
 
@@ -1717,6 +1984,8 @@ class _DispatchScope:
                     todo |= requested - done - {name}
                     if name not in requested:
                         break
+        if active is not None:
+            active.update(run)
         for fn, p in run.values():
             reach.update(self._root_reach(fn, p))
         return reach
@@ -1785,6 +2054,7 @@ class _DispatchScope:
         ctx = self._context(fn, path, root)
         test_side = self._is_test(path)
         process_bindings = test_side and self._has_process_bindings(path)
+        bare_conftest = test_side and self.file(path)["bare_conftest"]
         summary = _Summary()
         invoked, called = self._invoked_calls(fn, ctx)
         registry_loops = []
@@ -1839,6 +2109,8 @@ class _DispatchScope:
             if d:
                 promoted = id(node) in invoked
                 self._call(node, d, isinstance(func, ast.Attribute), ctx, summary, promoted, test_side)
+                continue
+            if bare_conftest and self._possible_conftest_call(node, ctx, summary, id(node) in invoked):
                 continue
             if "invoke" not in (func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", "")):
                 continue
@@ -1897,6 +2169,26 @@ class _DispatchScope:
                 for callee in self._defs(d):
                     if callee is not fn:
                         self._fold_possible(self._summary(callee, d[1][0]), reach)
+
+    def _possible_conftest_call(self, call, ctx, summary, promoted):
+        """A bare import can bind to tests/conftest.py under pytest's import path.
+
+        Preserve the actual arguments, including aliases. Python's import
+        path is runtime state, so even a literal command is only possible.
+        """
+        path = ctx["path"]
+        name = self.qualname(call.func, path)
+        if not name or not name.startswith("conftest."):
+            return False
+        found = False
+        for source in _applying_conftests(path, self._conftest_paths):
+            d = self.readable(("function", (source, name.removeprefix("conftest."))))
+            if d:
+                sub = _Summary()
+                self._call(call, d, False, ctx, sub, promoted, True)
+                self._fold_possible(sub, summary.reach)
+                found = True
+        return found
 
     def _fold_possible(self, sub, reach):
         """Add what *sub* reaches as possible reach: it may run, with unknown arguments."""
@@ -2536,9 +2828,11 @@ def _dispatch_reach(scope, test_paths):
         if info is None:
             continue
         applying = _applying_conftests(path, conftests)
-        launches, loaded = scope.loaded_effects(path, applying)
+        active = None if scope.implicit_fixtures else set()
+        fixture_reach = scope.fixture_reach(path, applying, active)
+        launches, loaded = scope.loaded_effects(path, applying, active)
         writes = None
-        fixture_reach = scope.fixture_reach(path, applying)
+        wildcard_seen = False
         for fn_name in [*sorted(info["functions"]), None]:  # None: module-level code runs on import
             reach = scope.reach_root(path, fn_name)
             if fn_name is None:
@@ -2551,16 +2845,21 @@ def _dispatch_reach(scope, test_paths):
                 if writes is None:
                     writes = any(scope.writes_environment(p) for p in loaded)
                 reach.any = writes
-            if reach.every or reach.run or reach.may or reach.any:
+            # A wildcard is a file-level possibility. Preserve all keyed
+            # evidence and per-function registry iterations, but store an
+            # otherwise identical wildcard only once per file.
+            if reach.every or reach.run or reach.may or (reach.any and not wildcard_seen):
                 yield path, fn_name or "<module>", reach.every, sorted(reach.run), sorted(reach.may), reach.any
+                wildcard_seen |= reach.any
         scope.release(path)
 
 
-def _dispatch_source_stamp(root, paths):
+def _dispatch_source_stamp(root, paths, sources=None, tests=()):
     """Fingerprint live source bytes, including edits the index has not seen."""
     digest = hashlib.sha256()
     for path in paths:
-        digest.update(hashlib.sha256((root / path).read_bytes()).digest())
+        raw = sources.read(root, path) if sources is not None and path in tests else (root / path).read_bytes()
+        digest.update(hashlib.sha256(raw).digest())
     return digest.hexdigest()
 
 
@@ -2592,13 +2891,28 @@ def _read_dispatch_cache(path, key, test_paths):
     if len(payload) > _DISPATCH_CACHE_MAX_BYTES:
         raise ValueError("dispatch sidecar exceeds its size limit")
     envelope = json.loads(payload)
-    if not isinstance(envelope, list) or len(envelope) != 2:
+    if not isinstance(envelope, list) or len(envelope) not in (2, 3):
         raise ValueError("invalid dispatch sidecar envelope")
-    cached_key, rows = envelope
+    cached_key, rows = envelope[:2]
     if not isinstance(cached_key, str) or not re.fullmatch(r"[0-9a-f]{64}", cached_key) or not isinstance(rows, list):
         raise ValueError("invalid dispatch sidecar key or rows")
     if cached_key != key:
         return None
+
+    if len(envelope) != 3 or not isinstance(envelope[2], list):
+        raise ValueError("missing nested command edges")
+    parents = {}
+    for pair in envelope[2]:
+        if not (
+            isinstance(pair, list)
+            and len(pair) == 2
+            and (pair[0] is None or isinstance(pair[0], str))
+            and pair[0] not in parents
+            and isinstance(pair[1], list)
+            and all(isinstance(k, str) for k in pair[1])
+        ):
+            raise ValueError("invalid nested command edges")
+        parents[pair[0]] = set(pair[1])
 
     roots = set(test_paths)
     for row in rows:
@@ -2616,12 +2930,14 @@ def _read_dispatch_cache(path, key, test_paths):
             and isinstance(any_key, bool)
         ):
             raise ValueError("invalid dispatch sidecar row fields")
-    return rows
+    return rows, parents
 
 
-def _write_dispatch_cache(path, key, rows):
+def _write_dispatch_cache(path, key, rows, parents):
     """Publish a rebuildable sidecar atomically from a private sibling directory."""
-    payload = json.dumps([key, rows], ensure_ascii=True, separators=(",", ":")).encode("ascii")
+    # Store edges independently of the handler requested by this caller.
+    edges = [[child, sorted(parents[child])] for child in sorted(parents, key=lambda k: (k is None, k))]
+    payload = json.dumps([key, rows, edges], ensure_ascii=True, separators=(",", ":")).encode("ascii")
     if len(payload) > _DISPATCH_CACHE_MAX_BYTES:
         raise ValueError("dispatch sidecar exceeds its size limit")
     # Every writer owns its staging directory. Concurrent replacements are
@@ -2630,6 +2946,88 @@ def _write_dispatch_cache(path, key, rows):
         with tempfile.NamedTemporaryFile(dir=staging, delete=False) as handle:
             handle.write(payload)
         os.replace(handle.name, path)
+
+
+def _implicit_fixtures(root, test_paths):
+    """External fixture activation makes per-test pruning unreliable.
+
+    Only this decision affects reach. Recheck it before publishing cache
+    rows so creating a config or changing an override also invalidates them.
+    """
+    if os.environ.get("PYTEST_ADDOPTS") or os.environ.get("PYTEST_PLUGINS"):
+        return True
+    if not any(PurePosixPath(p).name == "conftest.py" for p in test_paths):
+        return False
+    directories = {d for p in test_paths for d in PurePosixPath(p).parents}
+    for directory in directories:
+        for config in (
+            "pytest.ini",
+            ".pytest.ini",
+            "pytest.toml",
+            ".pytest.toml",
+            "pyproject.toml",
+            "setup.cfg",
+            "tox.ini",
+        ):
+            try:
+                contents = (root / directory / config).read_bytes().lower()
+            except FileNotFoundError:
+                continue
+            if any(key in contents for key in (b"usefixtures", b"python_functions", b"python_classes")):
+                return True
+    return False
+
+
+# Small projects can race harmlessly through the cheaper atomic replacement.
+_DISPATCH_JOIN_MIN_FILES = 64
+_DISPATCH_JOIN_TIMEOUT = 60.0
+
+
+@contextmanager
+def _dispatch_builder(path, test_count):
+    """Let another process finish a costly scan, with bounded independent fallback.
+
+    Only cold requests take this lock. The stable sibling survives process
+    exit, but its OS lock does not. Replacing the data file cannot change
+    the identity of the locked file.
+    """
+    if test_count < _DISPATCH_JOIN_MIN_FILES:
+        yield False
+        return
+
+    from roam.guard_log import _lock_file_nonblocking, _open_lock_file
+
+    handle = None
+    locked = False
+    try:
+        try:
+            handle = _open_lock_file(path.with_suffix(".lock"))
+            deadline = time.monotonic() + _DISPATCH_JOIN_TIMEOUT
+            delay = 0.02
+            # On Windows two creators can both observe a zero-length
+            # file. The second initialization write can then collide
+            # with the first process's byte lock. Retry that race once.
+            retried = False
+            while True:
+                try:
+                    locked = _lock_file_nonblocking(handle)
+                except PermissionError:
+                    if retried:
+                        raise
+                    retried = True
+                if locked:
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                time.sleep(min(delay, remaining))
+                delay = min(delay * 2, 0.25)
+        except (OSError, ImportError) as exc:
+            log_swallowed("affected-tests:dispatch-coordination", exc)
+        yield locked
+    finally:
+        if handle is not None:
+            handle.close()  # Releases the OS lock even after a failed scan.
 
 
 def _dispatch_cache_rows(conn, scope, test_paths, python_paths, *, log_errors=False):
@@ -2642,7 +3040,8 @@ def _dispatch_cache_rows(conn, scope, test_paths, python_paths, *, log_errors=Fa
     cache_path = Path(db_path).with_name(Path(db_path).name + ".dispatch.json")
     source_paths = sorted(set(python_paths) | {p for p, _ in chain(scope.registries, scope.flood)})
     try:
-        source_stamp = _dispatch_source_stamp(scope.root, source_paths)
+        scope.implicit_fixtures = _implicit_fixtures(scope.root, test_paths)
+        source_stamp = _dispatch_source_stamp(scope.root, source_paths, scope.test_sources, set(test_paths))
         analyzer = _dispatch_analyzer_stamp()
     except OSError as exc:
         if log_errors:
@@ -2657,6 +3056,7 @@ def _dispatch_cache_rows(conn, scope, test_paths, python_paths, *, log_errors=Fa
                 sys.platform,
                 sys.flags.optimize,
                 os.environ.get("PYTHONHASHSEED"),
+                scope.implicit_fixtures,
                 sorted(scope.module_paths.items()),
                 sorted(scope.flood.items()),
                 # Scope analysis uses registry membership. Handler keys are
@@ -2670,8 +3070,9 @@ def _dispatch_cache_rows(conn, scope, test_paths, python_paths, *, log_errors=Fa
     ).hexdigest()
     status = {"state": "miss"}
     try:
-        rows = _read_dispatch_cache(cache_path, key, test_paths)
-        if rows is not None:
+        cached = _read_dispatch_cache(cache_path, key, test_paths)
+        if cached is not None:
+            rows, scope.command_parents = cached
             return rows, {"state": "hit"}
     except FileNotFoundError:
         status["reason"] = "sidecar_missing"
@@ -2682,16 +3083,45 @@ def _dispatch_cache_rows(conn, scope, test_paths, python_paths, *, log_errors=Fa
     else:
         status["reason"] = "key_mismatch"
 
-    rows = list(_dispatch_reach(scope, test_paths))
-    try:
-        if source_stamp != _dispatch_source_stamp(scope.root, source_paths):
-            raise OSError("project source changed during dispatch scan")
-        _write_dispatch_cache(cache_path, key, rows)
-    except (OSError, ValueError) as exc:
-        if log_errors:
-            log_swallowed("affected-tests:dispatch-cache-write", exc)
-        status.update(state="write_failed", write_error=f"{type(exc).__name__}: {exc}")
-    return rows, status
+    def unchanged():
+        return scope.implicit_fixtures == _implicit_fixtures(
+            scope.root, test_paths
+        ) and source_stamp == _dispatch_source_stamp(scope.root, source_paths)
+
+    with _dispatch_builder(cache_path, len(test_paths)) as coordinated:
+        changed = False
+        if coordinated:
+            # A writer may have published between the miss and our turn.
+            # Recheck source bytes and settings after waiting, including
+            # edits that have not yet reached the SQLite index.
+            try:
+                cached = _read_dispatch_cache(cache_path, key, test_paths)
+                if cached is not None:
+                    if unchanged():
+                        rows, scope.command_parents = cached
+                        return rows, {"state": "hit"}
+                    changed = True
+                    scope.implicit_fixtures = True  # Activation settings may have changed too.
+            except FileNotFoundError:
+                pass
+            except (OSError, ValueError, RecursionError) as exc:
+                status.update(state="unusable", read_error=f"{type(exc).__name__}: {exc}")
+
+        rows = list(_dispatch_reach(scope, test_paths))
+        scope.command_parents = _nested_command_parents(scope)
+        try:
+            if changed or not unchanged():
+                raise OSError("project source changed during dispatch scan")
+            _write_dispatch_cache(cache_path, key, rows, scope.command_parents)
+        except (OSError, ValueError) as exc:
+            # The first fingerprint can predate an edit. Subsequent import
+            # and input scans must not reuse those bytes after a failed check.
+            if scope.test_sources is not None:
+                scope.test_sources.data.clear()
+            if log_errors:
+                log_swallowed("affected-tests:dispatch-cache-write", exc)
+            status.update(state="write_failed", write_error=f"{type(exc).__name__}: {exc}")
+        return rows, status
 
 
 def _report_dispatch_cache_errors(status):
@@ -2700,7 +3130,85 @@ def _report_dispatch_cache_errors(status):
             click.echo(f"Dispatch cache {phase}: {error}", err=True)
 
 
-def _dispatch_relations(conn, root, registries, reached, handler_keys, exclude, *, dispatch_cache=None):
+def _nested_command_parents(scope):
+    """Trace possible CLI re-entry in registered handler modules.
+
+    A test can invoke a parent command which invokes the group again.
+    Module-level evidence includes conditional helper calls, so even a
+    literal route is only a possibility. Unresolved argv stays broad.
+    """
+    owners = {}
+    for path, name in sorted(scope.registries):
+        info = scope.file(path)
+        for node in info["globals"].get(name, ()) if info else ():
+            if not isinstance(node, ast.Dict) or not all(
+                isinstance(k, ast.Constant) and isinstance(k.value, str) for k in node.keys
+            ):
+                continue
+            exact, _ = _index_handler_keys(node)
+            for (module, _fn), keys in exact.items():
+                if module in scope.module_paths:
+                    owners.setdefault(scope.module_paths[module], set()).update(keys)
+
+    parents = {}
+    for path, keys in owners.items():
+        try:
+            if b"invoke" not in (scope.root / path).read_bytes():
+                continue
+        except OSError:
+            parents.setdefault(None, set()).update(keys)
+            continue
+        info = scope.file(path)
+        if not info:
+            parents.setdefault(None, set()).update(keys)
+            continue
+        for node in ast.walk(info["tree"]):
+            if (
+                not isinstance(node, ast.Call)
+                or not node.args
+                or not isinstance(node.func, (ast.Name, ast.Attribute))
+                or _function_name(node.func) != "invoke"
+            ):
+                continue
+            group = scope.target(node.args[0], path)
+            if scope.click_kind(group) != "group":
+                continue
+            args = _invocation_args(node, 1)
+            children = {None}
+            if (
+                args
+                and isinstance(args[0], (ast.List, ast.Tuple))
+                and all(isinstance(word, ast.Constant) and isinstance(word.value, str) for word in args[0].elts)
+            ):
+                reach = _Reach()
+                argv = tuple(_slot({word.value}) for word in args[0].elts)
+                _reach_argv(argv, scope.arity(group), True, reach)
+                children = reach.run or reach.may or {None}
+            for child in children:
+                parents.setdefault(child, set()).update(keys)
+
+    return parents
+
+
+def _nested_command_routes(scope, targets, wildcard):
+    parents = scope.command_parents
+    if parents is None:  # no cache path, or a cache input was unavailable
+        parents = _nested_command_parents(scope)
+    # Shortest named routes take precedence over a less specific forwarding
+    # site. Visit a parent once even in mutually recursive compositions.
+    routes = {key: key for key in sorted(targets)}
+    for seeds in (sorted(targets), (None,)):
+        pending = deque(seeds)
+        while pending:
+            child = pending.popleft()
+            for parent in sorted(parents.get(child, ())):
+                if parent not in routes:
+                    routes[parent] = f"{parent} -> {routes.get(child, wildcard)}"
+                    pending.append(parent)
+    return {name: route for name, route in routes.items() if name not in targets}
+
+
+def _dispatch_relations(conn, root, registries, reached, handler_keys, exclude, *, dispatch_cache=None, sources=None):
     """Tests proven to run a handler key, every key, or a possible handler key."""
     cli_hits, every_hits, possible_hits = {}, {}, {}
     if not reached:
@@ -2721,25 +3229,45 @@ def _dispatch_relations(conn, root, registries, reached, handler_keys, exclude, 
         module = _python_module_name(path)
         if module:
             module_paths.setdefault(module, path)
-        if path not in exclude and is_test_file(path):
+        # Caller-specific exclusions usually affect only projection. An
+        # excluded conftest also changes fixture reach for other test files,
+        # so keep that exclusion in the scope and in the source-stamped key.
+        if is_test_file(path) and not (path in exclude and path.replace("\\", "/").rsplit("/", 1)[-1] == "conftest.py"):
             test_paths.append(path)
     by_registry = {registries[rid][:2] for rid in reached}
     registry_name = registries[reached[0]][1]
     scope = _DispatchScope(root, module_paths, flood, by_registry)
+    scope.test_sources = sources
     rows, status = _dispatch_cache_rows(conn, scope, test_paths, python_paths, log_errors=dispatch_cache is None)
     if dispatch_cache is not None:
         dispatch_cache.update(status)
+    wildcard = f"{registry_name}[*]"
+    nested = _nested_command_routes(scope, handler_keys, wildcard)
     for path, name, every, run, may, any_key in rows:
+        if path in exclude:
+            continue
         if every:
             every_hits[(path, name)] = flood.get((path, name), 1)
         if path not in cli_hits:
             hit = min(handler_keys.intersection(run), default=None)
             if hit is not None:
                 cli_hits[path] = hit
-        if path not in possible_hits:
-            maybe = min(handler_keys.intersection(may), default=None)
-            if maybe is not None or any_key:
-                possible_hits[path] = maybe if maybe is not None else f"{registry_name}[*]"
+        # A broad launch in a shared helper must not mask a later named
+        # possibility in this file. Neither is proof of execution.
+        previous = possible_hits.get(path, wildcard)
+        maybe = min(handler_keys.intersection(may), default=None)
+        if maybe is not None and (previous.endswith("[*]") or " -> " in previous):
+            possible_hits[path] = maybe
+        elif previous.endswith("[*]"):
+            forwarded = min(
+                (nested[k] for k in chain(run, may) if k in nested),
+                key=lambda route: (route.endswith("[*]"), route.count(" -> "), route),
+                default=None,
+            )
+            if forwarded and (previous == wildcard or not forwarded.endswith("[*]")):
+                possible_hits[path] = forwarded
+            elif any_key:
+                possible_hits.setdefault(path, wildcard)
     return cli_hits, every_hits, possible_hits
 
 
@@ -2749,6 +3277,11 @@ def _dispatch_relations(conn, root, registries, reached, handler_keys, exclude, 
 
 
 _KIND_ORDER = {"DIRECT": 0, "CLI_INVOKE": 1, "TRANSITIVE": 2, "MODULE_IMPORT": 3, "CLI_POSSIBLE": 4, "COLOCATED": 5}
+
+
+def _wildcard_possible(entry):
+    via = entry.get("via")
+    return entry["kind"] == "CLI_POSSIBLE" and (not via or via.endswith("[*]"))
 
 
 def count_kinds(results):
@@ -2777,7 +3310,17 @@ def _test_case_name(path, name, kind, qualified_name="", decorators=""):
     return name
 
 
-def _gather_affected_tests(conn, target_sym_ids, target_file_paths, root=None, *, dispatch_cache=None):
+def _gather_affected_tests(
+    conn,
+    target_sym_ids,
+    target_file_paths,
+    root=None,
+    *,
+    dispatch_cache=None,
+    uninspected=None,
+    colocated_paths=None,
+    sources=None,
+):
     """Return a sorted list of affected test entries.
 
     Each entry is a dict with keys:
@@ -2786,6 +3329,8 @@ def _gather_affected_tests(conn, target_sym_ids, target_file_paths, root=None, *
         hops, via (optional).
     """
     root = Path(root) if root is not None else find_project_root()
+    if sources is None:
+        sources = _TestSources()
     registries, handler_keys = _keyed_registries(conn, root)
 
     # BFS from all target symbols; keyed registries are recorded, not expanded
@@ -2855,7 +3400,14 @@ def _gather_affected_tests(conn, target_sym_ids, target_file_paths, root=None, *
         target_keys.update(handler_keys.get(sid, ()))
     exclude = set(target_file_paths)
     cli_hits, every_hits, possible_hits = _dispatch_relations(
-        conn, root, registries, [rid for _h, rid in reached], target_keys, exclude, dispatch_cache=dispatch_cache
+        conn,
+        root,
+        registries,
+        [rid for _h, rid in reached],
+        target_keys,
+        exclude,
+        dispatch_cache=dispatch_cache,
+        sources=sources,
     )
     if every_hits:
         registry_hops, registry_id = reached[0]
@@ -2890,22 +3442,28 @@ def _gather_affected_tests(conn, target_sym_ids, target_file_paths, root=None, *
 
     # MODULE_IMPORT: the test imports a target module.
     target_modules = {m for m in map(_python_module_name, target_file_paths) if m}
-    import_hits = _test_module_imports(conn, root, target_modules, exclude)
+    import_hits = _test_module_imports(conn, root, target_modules, exclude, sources)
+    import_hits.update(_test_js_module_imports(conn, root, target_file_paths, exclude | seen_files, uninspected))
     for path, key in cli_hits.items():
         _add_file_entry(path, "CLI_INVOKE", key)
     for path, module in import_hits.items():
         _add_file_entry(path, "MODULE_IMPORT", module)
-    for path, via in sorted(possible_hits.items()):
+    for path, via in possible_hits.items():
         _add_file_entry(path, "CLI_POSSIBLE", via)
 
     # Colocated tests (filename-pattern match, not in call graph)
-    for cf in _find_colocated_tests(conn, set(target_file_paths)):
-        _add_file_entry(cf, "COLOCATED", None)
+    # A changed test is a target for real callers and imports. Its
+    # directory alone need not select its entire suite as neighbours.
+    sources = set(target_file_paths if colocated_paths is None else colocated_paths)
+    if sources:
+        for cf in _find_colocated_tests(conn, sources):
+            if cf not in exclude:
+                _add_file_entry(cf, "COLOCATED", None)
 
-    # Sort: DIRECT, CLI_INVOKE, TRANSITIVE by hop count, MODULE_IMPORT, CLI_POSSIBLE, COLOCATED
+    # A specific command is a better lead than a file-wide wildcard.
     results = sorted(
         test_entries.values(),
-        key=lambda e: (_KIND_ORDER.get(e["kind"], 9), e["hops"] or 999, e["file"]),
+        key=lambda e: (_KIND_ORDER.get(e["kind"], 9), _wildcard_possible(e), e["hops"] or 999, e["file"]),
     )
 
     return results
@@ -3059,10 +3617,44 @@ def _django_feature_reviews(conn, target_ids, target_paths, selected):
 # ---------------------------------------------------------------------------
 
 
+def _reads_loop_path(loop: ast.For) -> bool:
+    """Require a direct read on the iteration variable in this lexical scope."""
+    name = loop.target.id
+    pending = list(loop.body)
+    found = False
+    while pending:
+        node = pending.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            if node.name == name:
+                return False
+            continue
+        if isinstance(node, (ast.Lambda, ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+            continue
+        if isinstance(node, ast.Name) and node.id == name and not isinstance(node.ctx, ast.Load):
+            return False
+        if isinstance(node, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)) and node.name == name:
+            return False
+        if isinstance(node, ast.MatchMapping) and node.rest == name:
+            return False
+        if isinstance(node, ast.alias) and (node.asname or node.name.split(".")[0]) == name:
+            return False
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr in {"read_text", "read_bytes"}
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id == name
+        ):
+            found = True
+        pending.extend(ast.iter_child_nodes(node))
+    return found
+
+
 def _python_file_inputs(source, test_path, targets):
     """Recognize simple pathlib reads and possible input arguments, without running test code."""
     tree = ast.parse(source)
-    root_helper, path_type, subprocess_module = object(), object(), object()
+    root_helper, path_type, pathlib_module = object(), object(), object()
+    subprocess_module, shutil_module = object(), object()
 
     def literal(node):
         return node.value if isinstance(node, ast.Constant) and isinstance(node.value, str) else None
@@ -3084,13 +3676,34 @@ def _python_file_inputs(source, test_path, targets):
             part = literal(node.right)
             if base is not None and part:
                 return base / part
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and names.get(node.func.id) is path_type:
+        if isinstance(node, ast.Call) and (
+            (isinstance(node.func, ast.Name) and names.get(node.func.id) is path_type)
+            or (
+                isinstance(node.func, ast.Attribute)
+                and node.func.attr == "Path"
+                and isinstance(node.func.value, ast.Name)
+                and names.get(node.func.value.id) is pathlib_module
+            )
+        ):
             if len(node.args) == 1 and not node.keywords:
                 arg = node.args[0]
                 if isinstance(arg, ast.Name) and arg.id == "__file__":
                     return PurePosixPath(test_path)
                 if value := literal(arg):
                     return PurePosixPath(value)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "with_name":
+            base = path_of(node.func.value, names)
+            leaf = literal(node.args[0]) if len(node.args) == 1 and not node.keywords else None
+            if (
+                base is not None
+                and base.name
+                and leaf
+                and leaf not in {".", ".."}
+                and "/" not in leaf
+                and "\\" not in leaf
+            ):
+                return base.with_name(leaf)
+            return None
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "resolve":
             return path_of(node.func.value, names)
         if isinstance(node, ast.Attribute) and node.attr == "parent":
@@ -3109,15 +3722,83 @@ def _python_file_inputs(source, test_path, targets):
                 return base.parents[idx.value]
         return None
 
+    def input_value(node, names):
+        # A fixed tuple of independently known paths can drive a file scan.
+        # Avoid mutable lists, unpacking and computed iterable contents.
+        if isinstance(node, ast.Tuple):
+            return tuple(path for part in node.elts if (path := path_of(part, names)) is not None)
+        if isinstance(node, ast.Name) and isinstance(names.get(node.id), tuple):
+            return names[node.id]
+        return path_of(node, names)
+
+    def file_argument(arg, names):
+        if (
+            isinstance(arg, ast.Call)
+            and isinstance(arg.func, ast.Name)
+            and arg.func.id == "str"
+            and "str" not in names
+            and len(arg.args) == 1
+            and not arg.keywords
+        ):
+            arg = arg.args[0]
+        path = path_of(arg, names)
+        return path.as_posix() if path is not None else literal(arg)
+
+    def directory_reads(loop, names):
+        # Match only the supplied change set. Never expand a pattern on disk.
+        iterator = loop.iter
+        if (
+            isinstance(iterator, ast.Call)
+            and isinstance(iterator.func, ast.Name)
+            and iterator.func.id == "sorted"
+            and "sorted" not in names
+            and len(iterator.args) == 1
+        ):
+            iterator = iterator.args[0]
+        if isinstance(iterator, (ast.Name, ast.Tuple)):
+            paths = input_value(iterator, names)
+            if isinstance(paths, tuple) and _reads_loop_path(loop):
+                yield from (path.as_posix() for path in paths if path.as_posix() in targets)
+            return
+        if not (
+            isinstance(iterator, ast.Call)
+            and isinstance(iterator.func, ast.Attribute)
+            and iterator.func.attr in {"glob", "rglob"}
+            and len(iterator.args) == 1
+            and not iterator.keywords
+        ):
+            return
+        base = path_of(iterator.func.value, names)
+        pattern = literal(iterator.args[0])
+        if base is None or base.is_absolute() or ".." in base.parts or not pattern:
+            return
+        recursive = iterator.func.attr == "rglob" or pattern.startswith("**/")
+        pattern = pattern.removeprefix("**/")
+        if not pattern or "/" in pattern or "\\" in pattern or "**" in pattern or not _reads_loop_path(loop):
+            return
+        # Path.glob uses the host platform's default case rules. Path
+        # operations below are lexical and never expand the glob.
+        base = Path(base)
+        for target in targets:
+            path = Path(target)
+            if path == base or ".." in path.parts or not path.is_relative_to(base):
+                continue
+            if (recursive or path.parent == base) and fnmatch(path.name, pattern):
+                yield target
+
     def scan(body, bindings):
         for stmt in body:
             if isinstance(stmt, (ast.Import, ast.ImportFrom)):
                 for alias in stmt.names:
                     name = alias.asname or alias.name
-                    bindings.pop(name, None)
+                    bindings[name] = None
                     if isinstance(stmt, ast.Import):
                         if alias.name == "subprocess":
                             bindings[name] = subprocess_module
+                        elif alias.name == "pathlib":
+                            bindings[name] = pathlib_module
+                        elif alias.name == "shutil":
+                            bindings[name] = shutil_module
                     elif stmt.module == "pathlib" and not stmt.level and alias.name == "Path":
                         bindings[name] = path_type
                     elif alias.name in {"repo_root", "project_root", "find_project_root"}:
@@ -3125,18 +3806,32 @@ def _python_file_inputs(source, test_path, targets):
                         bindings[name] = root_helper
                 continue
             if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                bindings.pop(stmt.name, None)
+                bindings[stmt.name] = None
                 local = bindings.copy()
                 if not isinstance(stmt, ast.ClassDef):
                     for arg in ast.walk(stmt.args):
                         if isinstance(arg, ast.arg):
-                            local.pop(arg.arg, None)
+                            local[arg.arg] = None
                 yield from scan(stmt.body, local)
                 continue
-            if isinstance(stmt, ast.Assign):
-                for dest in stmt.targets:
-                    if isinstance(dest, ast.Name):
-                        bindings[dest.id] = path_of(stmt.value, bindings)
+            # Keep branch-local bindings local and visit each read once.
+            if isinstance(stmt, ast.If):
+                if not _type_checking(stmt):
+                    yield from scan(stmt.body, bindings.copy())
+                yield from scan(stmt.orelse, bindings.copy())
+                stmt = stmt.test
+            elif isinstance(stmt, (ast.Try, ast.TryStar)):
+                for body_part in (stmt.body, stmt.orelse, stmt.finalbody):
+                    yield from scan(body_part, bindings.copy())
+                for handler in stmt.handlers:
+                    local = bindings.copy()
+                    if handler.name:
+                        local[handler.name] = None
+                    yield from scan(handler.body, local)
+                continue
+            if isinstance(stmt, ast.For) and isinstance(stmt.target, ast.Name):
+                yield from directory_reads(stmt, bindings)
+                bindings[stmt.target.id] = None
             for call in ast.walk(stmt):
                 if not isinstance(call, ast.Call) or not isinstance(call.func, ast.Attribute):
                     continue
@@ -3146,6 +3841,18 @@ def _python_file_inputs(source, test_path, targets):
                     if path is not None and path.as_posix() in targets:
                         yield path.as_posix()
                 elif (
+                    method.attr in {"copy", "copy2", "copyfile"}
+                    and isinstance(method.value, ast.Name)
+                    and bindings.get(method.value.id) is shutil_module
+                ):
+                    # Only the source can supply a copied fixture, never the destination.
+                    src = (
+                        call.args[0] if call.args else next((kw.value for kw in call.keywords if kw.arg == "src"), None)
+                    )
+                    value = file_argument(src, bindings)
+                    if value in targets:
+                        yield value
+                elif (
                     method.attr == "run"
                     and isinstance(method.value, ast.Name)
                     and bindings.get(method.value.id) is subprocess_module
@@ -3154,14 +3861,20 @@ def _python_file_inputs(source, test_path, targets):
                     and all(k.arg not in (None, "cwd", "shell") for k in call.keywords)
                 ):
                     for arg in call.args[0].elts[1:]:
-                        value = literal(arg)
+                        value = file_argument(arg, bindings)
                         if value in targets and "/" in value:
                             yield value
+            # RHS reads use the old binding, including p = shutil.copy(p, dst).
+            if isinstance(stmt, (ast.Assign, ast.AnnAssign)) and stmt.value is not None:
+                value = input_value(stmt.value, bindings)
+                for dest in stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]:
+                    if isinstance(dest, ast.Name):
+                        bindings[dest.id] = value
 
     return set(scan(tree.body, {}))
 
 
-def _test_file_inputs(conn, root, targets, selected):
+def _test_file_inputs(conn, root, targets, selected, sources):
     """Find additional candidates. An input path alone cannot establish coverage."""
     hits, unreadable = {}, []
     root = root.resolve()
@@ -3175,10 +3888,15 @@ def _test_file_inputs(conn, root, targets, selected):
             if not file.resolve().is_relative_to(root) or not file.is_file():
                 unreadable.append(path)
                 continue
-            source = file.read_text(encoding="utf-8-sig")
-            if path.endswith(".py") and not any(token in source for token in ("read_text", "read_bytes", "subprocess")):
+            source = sources.text(root, path, strict=True)
+            if path.endswith(".py") and not any(
+                token in source for token in ("read_text", "read_bytes", "subprocess", "shutil")
+            ):
                 continue
-            if len(leaves) < 32 and not any(leaf in source for leaf in leaves):
+            directory_scan = (
+                path.endswith(".py") and "glob" in source and ("read_text" in source or "read_bytes" in source)
+            )
+            if not directory_scan and len(leaves) < 32 and not any(leaf in source for leaf in leaves):
                 continue
             if path.endswith(".py"):
                 matches = _python_file_inputs(source, path, targets)
@@ -3191,19 +3909,44 @@ def _test_file_inputs(conn, root, targets, selected):
     return hits, unreadable
 
 
-def _include_file_inputs(conn, root, targets, entries):
+def _include_file_inputs(conn, root, targets, entries, sources=None):
     """Add file readers once for both file-level selection and Verify."""
     if not targets:
         return []
-    hits, unreadable = _test_file_inputs(conn, root, set(targets), {row["file"] for row in entries})
-    for path, via in hits.items():
-        entries.append(dict(file=path, symbol=None, symbol_kind=None, kind="FILE_INPUT", hops=None, via=via))
+    # A possible CLI launch or a naming convention can hide a file reader.
+    # Preserve stronger graph/import evidence and keep just one file hint.
+    weak = {"CLI_POSSIBLE", "COLOCATED"}
+    strong = {row["file"] for row in entries if row["kind"] not in weak}
+    hits, unreadable = _test_file_inputs(conn, root, set(targets), strong, sources or _TestSources())
+    if hits:
+        readers = [
+            dict(file=path, symbol=None, symbol_kind=None, kind="FILE_INPUT", hops=None, via=via)
+            for path, via in hits.items()
+        ]
+        entries[:] = (
+            [row for row in entries if row["kind"] not in weak]
+            + readers
+            + [row for row in entries if row["kind"] in weak and row["file"] not in hits]
+        )
     return unreadable
 
 
 _TEST_FILENAME = re.compile(
     r"(?:test_.*\.py|.*_test\.(?:go|py|rb)|.*_spec\.rb|.*\.(?:test|spec)\.[cm]?[jt]sx?|.*Tests?\.(?:php|java|cs|kt|swift))"
 )
+
+
+def _available_test_file(root, path):
+    """Check that the conventional test path is a real file inside this checkout."""
+    return bool(_TEST_FILENAME.fullmatch(PurePosixPath(path).name)) and _available_file(root, path)
+
+
+def _available_file(root, path):
+    file = Path(root) / path
+    try:
+        return file.resolve().is_relative_to(Path(root).resolve()) and file.is_file() and not file.is_symlink()
+    except (OSError, RuntimeError):
+        return False
 
 
 def _staged_test_inputs(root, paths):
@@ -3230,11 +3973,7 @@ def _staged_test_inputs(root, paths):
         elif path in deleted:
             reason = "deleted"
         else:
-            try:
-                available = file.resolve().is_relative_to(root) and file.is_file() and not file.is_symlink()
-            except (OSError, RuntimeError):
-                available = False
-            if not available:
+            if not _available_file(root, path):
                 reason = "unavailable"
             elif not _TEST_FILENAME.fullmatch(file.name):
                 reason = "support_or_unclassified"
@@ -3282,6 +4021,14 @@ def _looks_like_file(target):
     return "/" in target or "\\" in target or target.endswith(".py")
 
 
+def _qualified_file_target(target):
+    """Recognize path:symbol before whole-file routing in test selection and preflight."""
+    path, name = _parse_file_hint(target)
+    if path and ("/" in path or "." in path) and "/" not in name:
+        return path, name
+    return None, target
+
+
 def _exact_symbol_in_file(conn, path, name):
     """Keep a path-qualified test request within that file, even on a miss."""
     from roam.db.queries import SYMBOL_BY_NAME, SYMBOL_BY_QUALIFIED
@@ -3310,6 +4057,52 @@ def _emit_target_not_found(target, verdict, json_mode):
     raise SystemExit(1)
 
 
+def _test_reason(row):
+    """Explain one static match without promising discovery by the test runner."""
+    kind, via = row["kind"], row["via"]
+    if kind == "CHANGED_TEST":
+        return "staged test filename"
+    if kind == "DIRECT":
+        return "1 hop in the indexed graph"
+    if kind == "TRANSITIVE":
+        return f"{row['hops']} hops" + (f" via {via}" if via else "")
+    if kind == "CLI_INVOKE":
+        return f"invokes '{via}'"
+    if kind == "MODULE_IMPORT":
+        return f"imports {via}"
+    if kind == "FILE_INPUT":
+        return f"possible file input: {via}"
+    if kind == "CLI_POSSIBLE":
+        if _wildcard_possible(row):
+            return "possible CLI launch, command unresolved"
+        return f"may invoke '{via}'"
+    return "directory or naming convention"
+
+
+def _first_test_files(by_file, limit, *, entries, changed):
+    """Preserve the existing strength order and spend one slot per distinct file."""
+    selected = list(islice(by_file.values(), min(limit, len(by_file))))
+    counts = {
+        "first": limit,
+        "candidate_files": len(by_file),
+        "candidate_entries": entries,
+        "omitted_test_files": len(by_file) - len(selected),
+        "omitted_test_entries": entries - len(selected),
+    }
+    message = ""
+    if counts["omitted_test_entries"]:
+        message = f"Partial early list, {len(selected)} of {len(by_file)} test files."
+        if entries > len(by_file):
+            message += f" Showing {len(selected)} of {entries} matches."
+        # Staged tests always come first, once per path. Say if even those are cut.
+        if changed > limit:
+            omitted = changed - limit
+            counts["omitted_changed_tests"] = omitted
+            message += f" Omitted {omitted} staged test file{'s' if omitted != 1 else ''}."
+        message += " Rerun without --first for all candidates."
+    return selected, counts, message
+
+
 # ---------------------------------------------------------------------------
 # CLI command
 # ---------------------------------------------------------------------------
@@ -3333,13 +4126,19 @@ def _emit_target_not_found(target, verdict, json_mode):
 @click.argument("target", required=False, default=None)
 @click.option("--staged", is_flag=True, help="Find tests for staged changes")
 @click.option(
+    "--first",
+    type=click.IntRange(min=1),
+    metavar="N",
+    help="Suggest at most N distinct test files, with the strongest reason for each.",
+)
+@click.option(
     "--command",
     "show_command",
     is_flag=True,
     help="Output runnable commands in text mode. JSON includes the same commands in test_commands.",
 )
 @click.pass_context
-def affected_tests_cmd(ctx, target, staged, show_command):
+def affected_tests_cmd(ctx, target, staged, show_command, first=None):
     """Trace from a changed symbol or file to test files that exercise it.
 
     Unlike ``test-map`` (which maps test topology for a specific symbol),
@@ -3349,6 +4148,11 @@ def affected_tests_cmd(ctx, target, staged, show_command):
 
     TARGET is a symbol name or file path.  Use --staged to automatically
     find tests for all staged changes.
+
+    Use --first N for a quick first run. Roam computes the full static
+    selection, then keeps one match per file in strength order. The limit
+    applies to suggested files. Some runners execute a whole package.
+    Run broader checks before relying on the result.
 
     \b
     Kinds, strongest first:
@@ -3361,12 +4165,16 @@ def affected_tests_cmd(ctx, target, staged, show_command):
       TRANSITIVE     a test reaches the target through callers; at a keyed
                      registry the walk continues only into tests that run
                      every entry of the registry
-      MODULE_IMPORT  a test imports the target's module
+      MODULE_IMPORT  a Python test imports the target module, including a
+                     literal absolute import_module call through an unshadowed
+                     top-level importlib binding, or an indexed JS/TS dependency
+                     matches a value, side effect, require or dynamic import
+      FILE_INPUT     a test may read a changed file or pass it to a process.
+                     Includes shutil copies, fixed tuples and pathlib glob loops.
       CLI_POSSIBLE   the analysis cannot rule out that a test runs the
                      target: a computed or read-only key, the key after
                      the command, an unresolved argv or program
       COLOCATED      a test file matches by directory or naming convention
-      FILE_INPUT     a test may read a changed file or pass it to a process
     CLI_INVOKE, MODULE_IMPORT, CLI_POSSIBLE, COLOCATED and FILE_INPUT are file-level:
     they list only test files that no stronger entry already selects.
 
@@ -3380,8 +4188,7 @@ def affected_tests_cmd(ctx, target, staged, show_command):
     pytest_plugins, and project modules imported up to 3 imports deep.
     A conftest fixture a test requests by name, or an autouse one, counts
     as part of the test; an import under if TYPE_CHECKING: proves nothing.
-    Blind spots, named rather than chased: dynamic imports (importlib,
-    __import__ with a computed name), setters and launchers fetched through
+    Blind spots include computed module names, __import__, setters and launchers fetched through
     getattr (getattr(subprocess, 'run')), argv changed at run time before
     the launch by setup_module or other module-level mutation, fixtures
     requested dynamically through request.getfixturevalue, plugins
@@ -3488,10 +4295,8 @@ def affected_tests_cmd(ctx, target, staged, show_command):
         # Explicit target (may combine with --staged)
         if target:
             target_norm = target.replace("\\", "/")
-            path, _, name = target_norm.rpartition(":")
-            qualified = bool(
-                path and "." in path.rsplit("/", 1)[-1] and name and "/" not in name and "::" not in target
-            )
+            path, name = _qualified_file_target(target_norm)
+            qualified = path is not None
             # A qualified symbol like Response.json also looks like config.
             # Only promote a bare config name when the exact file exists.
             if not qualified and (
@@ -3569,9 +4374,20 @@ def affected_tests_cmd(ctx, target, staged, show_command):
         # Gather affected tests
         dispatch_cache = {}
         results = []
+        unreadable = []
+        sources = _TestSources()
         if all_sym_ids or all_file_paths:
-            results = _gather_affected_tests(conn, all_sym_ids, all_file_paths, dispatch_cache=dispatch_cache)
-        unreadable = _include_file_inputs(conn, find_project_root(), input_paths, results)
+            results = _gather_affected_tests(
+                conn,
+                all_sym_ids,
+                all_file_paths,
+                dispatch_cache=dispatch_cache,
+                uninspected=unreadable,
+                sources=sources,
+            )
+        unreadable = sorted(
+            set(unreadable).union(_include_file_inputs(conn, find_project_root(), input_paths, results, sources))
+        )
         if staged_tests or staged_reviews:
             # One entry per changed test. A stale edge must never turn a
             # staged deletion or a support path into a runnable test.
@@ -3584,12 +4400,41 @@ def affected_tests_cmd(ctx, target, staged, show_command):
         if not json_mode or sarif_mode:
             _report_dispatch_cache_errors(dispatch_cache)
 
-        seen_order = list(dict.fromkeys(r["file"] for r in results))
-        commands, unknown_runners = affected_test_commands(find_project_root(), seen_order)
+        # Review-only hints must not reintroduce files omitted by --first.
+        best_by_file = {}
+        for row in results:
+            best_by_file.setdefault(row["file"], row)
+        selection_counts = {}
+        selection_message = ""
+        if first is not None:
+            results, selection_counts, selection_message = _first_test_files(
+                best_by_file, first, entries=len(results), changed=len(staged_tests)
+            )
+            seen_order = [r["file"] for r in results]
+        else:
+            seen_order = list(best_by_file)
+        project = find_project_root()
+        launchers = {}
+        commands, unknown_runners = affected_test_commands(project, seen_order, runner_reviews=launchers)
+        runner_reviews = [
+            node_runner_review(project, manifest, entry, _REVIEW_LIMIT if i < _REVIEW_LIMIT else 0)
+            for i, (manifest, entry) in enumerate(launchers.items())
+        ]
+        runner_notice = ""
+        if unknown_runners:
+            count = len(unknown_runners)
+            runner_notice = f"Unknown runner for {count} file{'s' if count != 1 else ''}."
+        for review in runner_reviews[:_REVIEW_LIMIT]:
+            runner_notice += f" Check {review['manifest']} scripts.test and {review['entry']} for file selection."
+            if review.get("local_imports"):
+                first_import = review["local_imports"][0]
+                runner_notice += f" Line {first_import['line']} imports {first_import['path']}."
         pytest_cmd = "\n".join(entry["command"] for entry in commands if entry["runner"] == "pytest")
         unknown_message = unknown_runner_message(unknown_runners) if unknown_runners else ""
 
         if show_command and not json_mode and not sarif_mode:
+            if selection_message:
+                click.echo(f"# {selection_message}")
             if staged_message:
                 click.echo(f"# {staged_message}")
             if config_message:
@@ -3601,6 +4446,8 @@ def affected_tests_cmd(ctx, target, staged, show_command):
                 click.echo(command)
             if unknown_message:
                 click.echo(f"# {unknown_message}")
+                if runner_reviews:
+                    click.echo(f"# {runner_notice}")
             if not seen_order and not staged_message and not config_message:
                 click.echo("# No test candidates found. Check runtime inputs before skipping tests.")
             return
@@ -3614,6 +4461,10 @@ def affected_tests_cmd(ctx, target, staged, show_command):
 
             sarif = affected_tests_to_sarif({"summary": {"target": target_label}, "tests": results})
             notices = [staged_message] if staged_incomplete else []
+            if runner_notice:
+                notices.append(runner_notice)
+            if selection_message:
+                notices.append(selection_message)
             if staged_tests:
                 notices.append(f"{len(staged_tests)} staged test candidates outside graph rules. Use JSON for paths.")
             if ambiguity:
@@ -3623,7 +4474,9 @@ def affected_tests_cmd(ctx, target, staged, show_command):
             click.echo(write_sarif(with_sarif_disclosures(sarif, notices)))
             return
 
-        if results:
+        if selection_message:
+            verdict = f"{selection_message} Target {target_label}."
+        elif results:
             verdict = (
                 f"{len(results)} test candidate{'s' if len(results) != 1 else ''} in "
                 f"{len(seen_order)} file{'s' if len(seen_order) != 1 else ''} for {target_label}"
@@ -3637,8 +4490,8 @@ def affected_tests_cmd(ctx, target, staged, show_command):
         if ambiguity:
             verdict = f"{ambiguity} {verdict}"
         elif resolution_tier not in {"fuzzy", "file_substring"}:
-            reviews = _django_feature_reviews(conn, all_sym_ids, all_file_paths, set(seen_order))
-            reviews.extend(_selftest_reviews(conn, all_sym_ids, all_file_paths, set(seen_order)))
+            reviews = _django_feature_reviews(conn, all_sym_ids, all_file_paths, best_by_file.keys())
+            reviews.extend(_selftest_reviews(conn, all_sym_ids, all_file_paths, best_by_file.keys()))
         review_counts = {}
         if reviews:
             review_counts["review_suggestions"] = len(reviews)
@@ -3647,6 +4500,8 @@ def affected_tests_cmd(ctx, target, staged, show_command):
             verdict = f"{verdict.rstrip('.')}. Review {len(reviews)} additional file{'s' if len(reviews) != 1 else ''}."
         if results or reviews:
             search_hint = ""
+        if runner_notice:
+            verdict = f"{verdict.rstrip('.')}. {runner_notice}"
 
         # JSON output
         if json_mode:
@@ -3673,6 +4528,10 @@ def affected_tests_cmd(ctx, target, staged, show_command):
                 resolution_tier,
                 target=resolved_target_label if resolved_target_label is not None else target_label,
             )
+            # A static selection can be complete even if the package's
+            # launcher is unknown. A requested first run needs both.
+            if selection_message or (runner_notice and (first is not None or show_command)):
+                disclosure["partial_success"] = True
             if ambiguity:
                 disclosure["partial_success"] = True
                 disclosure["target_matches"] = len(choices)
@@ -3693,8 +4552,10 @@ def affected_tests_cmd(ctx, target, staged, show_command):
                             **staged_status,
                             "target": target_label,
                             "selection_scope": "static_candidates",
+                            **({"unknown_runner_count": len(unknown_runners)} if unknown_runners else {}),
                             "total_tests": len(results),
-                            **({"changed_test": len(staged_tests)} if staged_tests else {}),
+                            **selection_counts,
+                            **({"changed_test": kind_counts["changed_test"]} if staged_tests else {}),
                             "direct": kind_counts["direct"],
                             "transitive": kind_counts["transitive"],
                             "colocated": kind_counts["colocated"],
@@ -3702,6 +4563,10 @@ def affected_tests_cmd(ctx, target, staged, show_command):
                             "module_import": kind_counts["module_import"],
                             "file_input": kind_counts.get("file_input", 0),
                             "cli_possible": kind_counts["cli_possible"],
+                            "candidate_files_by_kind": count_kinds(best_by_file.values()),
+                            "candidate_cli_wildcard_files": sum(
+                                _wildcard_possible(row) for row in best_by_file.values()
+                            ),
                             "test_files": len(seen_order),
                             **({"next_commands": [search_hint]} if search_hint else {}),
                             **review_counts,
@@ -3715,6 +4580,7 @@ def affected_tests_cmd(ctx, target, staged, show_command):
                                 "kind": r["kind"],
                                 "hops": r["hops"],
                                 "via": r["via"],
+                                **({"reason": _test_reason(r)} if first is not None else {}),
                             }
                             for r in results
                         ],
@@ -3722,6 +4588,7 @@ def affected_tests_cmd(ctx, target, staged, show_command):
                         test_commands=[] if ambiguity else commands,
                         **({"target_choices": choices[:8]} if choices else {}),
                         unknown_runner_files=unknown_runners,
+                        **({"runner_reviews": runner_reviews} if runner_reviews else {}),
                         **(
                             {
                                 "review_suggestions": reviews[:_REVIEW_LIMIT],
@@ -3772,25 +4639,7 @@ def affected_tests_cmd(ctx, target, staged, show_command):
             else:
                 label = r["file"]
 
-            if r["kind"] == "CHANGED_TEST":
-                detail = "(staged test filename)"
-            elif r["kind"] == "DIRECT":
-                detail = f"({r['hops']} hop)"
-            elif r["kind"] == "TRANSITIVE":
-                via_str = f" via {r['via']}" if r["via"] else ""
-                detail = f"({r['hops']} hops{via_str})"
-            elif r["kind"] == "CLI_INVOKE":
-                detail = f"(invokes '{r['via']}')"
-            elif r["kind"] == "MODULE_IMPORT":
-                detail = f"(imports {r['via']})"
-            elif r["kind"] == "FILE_INPUT":
-                detail = f"(possible file input: {r['via']})"
-            elif r["kind"] == "CLI_POSSIBLE":
-                detail = f"(may invoke '{r['via']}')"
-            else:
-                detail = "(same directory)"
-
-            click.echo(f"  {kind_tag} {label:<55s} {detail}")
+            click.echo(f"  {kind_tag} {label:<55s} ({_test_reason(r)})")
 
         if reviews:
             _print_review_suggestions(reviews)

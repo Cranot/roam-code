@@ -1,14 +1,19 @@
 # roam-code
 
-**Local codebase intelligence for AI coding agents**
+**Local code intelligence for coding agents and the people who review their work.**
 
-Roam runs on your machine. Your agent can look up callers in a local code
-index, compare a loop with alternatives from a curated algorithm catalog,
-and check a patch for related code it missed.
+Roam runs on your machine. It gives your agent a local index of your codebase
+and a library of reusable checks. Trace a dependency across files, compare
+algorithms, choose tests for a patch and see where a rewrite changed the
+results you recorded.
 
-The same analysis is available through the CLI and MCP. Your agent can reuse
-it across edits. You can inspect the source locations and check results
-behind a recommendation before deciding what ships.
+Consider a checkout rewrite. The card refund is right in both versions.
+**Did the customer get their €10 of store credit back?** Run both versions
+and ask Roam to compare the saved fields. You supply the refund policy.
+[Try the two payment cases](https://roam-code.com/docs/command-reference#refund-example).
+
+Use the CLI directly or connect your agent through MCP. The connected
+tools depend on the preset you choose.
 
 [![PyPI version](https://img.shields.io/pypi/v/roam-code?style=flat-square&color=blue)](https://pypi.org/project/roam-code/)
 [![GitHub stars](https://img.shields.io/github/stars/Cranot/roam-code?style=flat-square)](https://github.com/Cranot/roam-code/stargazers)
@@ -24,10 +29,20 @@ behind a recommendation before deciding what ships.
 <sub>Free under Apache 2.0 · No account or API key for local analysis · Static checks run without model calls</sub>
 
 <!-- BEGIN auto-count:readme-headline-counts -->
-<sub>288 commands · 259 MCP tools (17 in the default `core` preset) · 28 languages</sub>
+<sub>290 commands · 261 MCP tools (17 in the default `core` preset) · 28 languages</sub>
 <!-- END auto-count:readme-headline-counts -->
 
 ## Why Roam is different
+
+A question you settle today can become a check the next person runs.
+Here are four ways to start, each with a different kind of evidence.
+
+| Start with | What Roam can give your agent | What you still need |
+| --- | --- | --- |
+| A function you plan to edit | Indexed callers with source locations | Check which callers actually use the behavior |
+| [A repeated search](#try-an-alternative-implementation) | A candidate lookup and cases to try | Decide which duplicate should win and measure the cost |
+| [Two versions of a rule](#did-the-rewrite-change-who-gets-a-refund) | Differences by case ID in saved results | State the expected outcome and run both versions |
+| [A field that changed during migration](#trace-a-field-across-a-migration) | Possible links between storage, application code and an export | Check the value where the user sees it |
 
 **Your agent is about to change checkout rounding. Where should it look first?**
 
@@ -139,6 +154,19 @@ right project.
 
 Prefer an isolated install? Replace the MCP install above with
 `pipx install "roam-code[mcp]"` or `uv tool install "roam-code[mcp]"`.
+
+For a one-off session with uvx, run the first command in the project folder.
+Use the second command to start the stdio server from the same folder.
+In a client, set the command to `uvx` and supply the remaining arguments
+separately. Keep the package and version as a single argument.
+
+```bash
+uvx --from "roam-code[mcp]==14.4.0" roam index
+uvx --from "roam-code[mcp]==14.4.0" roam mcp
+```
+
+Ask for `roam_search_symbol` on a function you know and check its file and line.
+
 [Container setup](docs/containers.md) · [MCP tools and presets](#mcp-server)
 · [Instructions for agents](docs/agent-cli.md)
 
@@ -235,7 +263,8 @@ receives it.
 | B | Keep payment | Refund |
 | **Refunds** | **1** | **1** |
 
-**Two decisions changed.** Roam can help an agent find the edited helper,
+**Two decisions changed.** A matching count can hide two mistakes.
+Roam can help an agent find the edited helper,
 compare the decisions by account ID and turn the example into a regression
 test. Your harness runs the two implementations and supplies the observations.
 
@@ -253,6 +282,17 @@ The [claim format](docs/concepts/verification-evidence.md#review-many-source-cit
 uses local Git objects. The [case comparison](docs/concepts/detector-evidence.md#compare-the-same-inputs-across-two-implementations)
 uses an indexed function and a declared population. Missing observations
 stay unknown. A passing test covers the inputs you supplied.
+
+### Can the old reader still use the cache?
+
+A rollout can keep the row count and change which rows appear. Run
+`roam states rollout.json --using count` to see which cases that check
+misses. Run `roam cutover rollout.json` to see whether every step has
+a tested route back. Both review the [observations you supply](docs/concepts/detector-evidence.md#check-a-rollout-and-its-return-paths)
+without running a deployment. For a supported path, `goal_return_path`
+shows the order of states on the way back. [Try the reader and cache
+example](https://roam-code.com/docs/command-reference#rollout), then remove
+one return step and see which evidence is missing.
 
 ### Trace a field across a migration
 
@@ -306,7 +346,7 @@ roam --json verify --auto
 <summary>Explore all commands, aliases and output formats</summary>
 
 <!-- BEGIN auto-count:readme-canonical-mention -->
-**Start with these five commands.** Use `understand`, `context`, `retrieve`, `preflight`, and `critique` for everyday exploration and change review. You can discover the rest as you need them: **288 commands (281 canonical + 7 aliases) organised into 7 categories**. An alias is another name for the same command; you do not need to memorize them. The remaining ~283 commands beyond those five are detail surface for specialised workflows — they are called by agents on demand, not memorised.
+**Start with these five commands.** Use `understand`, `context`, `retrieve`, `preflight`, and `critique` for everyday exploration and change review. You can discover the rest as you need them: **290 commands (283 canonical + 7 aliases) organised into 7 categories**. An alias is another name for the same command; you do not need to memorize them. The remaining ~285 commands beyond those five are detail surface for specialised workflows — they are called by agents on demand, not memorised.
 <!-- END auto-count:readme-canonical-mention -->
 
 <!-- BEGIN auto-count:readme-sarif-surface-mention -->
@@ -317,7 +357,7 @@ The full surface spans **7 categories** — Getting Started, Daily Workflow, Cod
 
 <details>
 <!-- BEGIN auto-count:readme-cli-command-list-summary -->
-<summary><strong>Full command reference — canonical command list (all 281)</strong></summary>
+<summary><strong>Full command reference — canonical command list (all 283)</strong></summary>
 <!-- END auto-count:readme-cli-command-list-summary -->
 
 Use the [complete command index](docs/COMMANDS.md) or the
@@ -354,7 +394,7 @@ restart it and confirm the tool appears in the client.
 <summary>Default tools and package configuration</summary>
 
 There are 8 selectable presets (`core`, `review`, `refactor`, `debug`, `architecture`, `compliance`, `compile-curated`, `full`).
-The MCP inventory is 259 (17 in default core preset). Choose the smallest
+The MCP inventory is 261 (17 in default core preset). Choose the smallest
 preset that includes the tools your agent needs.
 
 <!-- BEGIN auto-count:readme-mcp-core-preset-tools -->
@@ -365,7 +405,7 @@ Core preset tools: `roam_alerts`, `roam_ask`, `roam_batch_search`, `roam_couplin
 31-recipe registry without calling a model.
 
 <!-- BEGIN auto-count:readme-mcp-tool-list-link -->
-The full 259-tool table with descriptions lives in [`docs/mcp-tools.md`](docs/mcp-tools.md).
+The full 261-tool table with descriptions lives in [`docs/mcp-tools.md`](docs/mcp-tools.md).
 <!-- END auto-count:readme-mcp-tool-list-link -->
 
 **Which preset ships where.** The Claude Code plugin selects `core` for a
@@ -375,7 +415,7 @@ working on Roam can test the wider surface. The difference is intentional.
 </details>
 
 <!-- MCP Registry ownership token: keep identical to server.json -> name. -->
-<!-- mcp-name: io.github.cranot/roam-code -->
+<!-- mcp-name: io.github.Cranot/roam-code -->
 
 ## Integration with AI coding tools
 

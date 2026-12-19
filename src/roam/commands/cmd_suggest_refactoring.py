@@ -131,19 +131,21 @@ def _best_symbol_for_smell(
     *,
     line: int | None,
     symbol_name: str,
+    spans: list[tuple[int, int]] | None = None,
 ) -> dict | None:
     if not symbols:
         return None
 
     if line is not None:
-        matches = []
-        for sym in symbols:
-            start, end = _line_span(sym)
+        bounds = spans if spans is not None else map(_line_span, symbols)
+        best = best_key = None
+        for sym, (start, end) in zip(symbols, bounds, strict=True):
             if start <= line <= end:
-                matches.append((end - start, start, sym))
-        if matches:
-            matches.sort(key=lambda t: (t[0], t[1], t[2]["name"]))
-            return matches[0][2]
+                key = (end - start, start, sym["name"])
+                if best_key is None or key < best_key:
+                    best, best_key = sym, key
+        if best is not None:
+            return best
 
     if symbol_name:
         wanted = symbol_name.lower()
@@ -164,12 +166,19 @@ def _build_smell_index(findings: list[dict], candidates: list[dict]) -> dict[int
         if key:
             by_name[key].append(sym)
 
+    # Prepare each file's bounds on its first line lookup. Name-only and
+    # unrelated files need no conversion. Keep this cache local to the read.
+    spans_by_file: dict[str, list[tuple[int, int]]] = {}
     index: dict[int, dict] = {}
     for finding in findings:
         path, line = _parse_location(str(finding.get("location") or ""))
         symbol_name = str(finding.get("symbol_name") or "")
+        symbols = by_file.get(path, [])
+        if line is not None and symbols and path not in spans_by_file:
+            spans_by_file[path] = list(map(_line_span, symbols))
         bucket = _best_symbol_for_smell(
-            by_file.get(path, []),
+            symbols,
+            spans=spans_by_file.get(path),
             line=line,
             symbol_name=symbol_name,
         )

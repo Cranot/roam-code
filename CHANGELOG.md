@@ -7,6 +7,59 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- `states` finds a minimum set of checks distinguishing observed state
+  pairs. `cutover` looks for a tested return from every rollout step.
+  Both read the same [local model](https://github.com/Cranot/roam-code/blob/main/docs/concepts/detector-evidence.md#check-a-rollout-and-its-return-paths)
+  and are available through the full MCP preset.
+- `fingerprint --counterparts PLAN` and `roam_fingerprint(counterparts=...)`
+  shortlist possible matches across two source trees before indexing.
+  Inspect term locations, source references, weak overlaps and missing
+  coverage in the [review guide](https://github.com/Cranot/roam-code/blob/main/docs/concepts/detector-evidence.md#find-possible-counterparts-across-source-trees).
+
+- `evidence-diff --claims` can find changed PHP helpers with
+  `--changed-context N` and encode repeated group members as indices with
+  `--compact-claims`. `roam_evidence_diff` now accepts claim manifests
+  and can run before indexing.
+- `case-table --runner-results` joins separate reference and observed
+  JSONL captures against a common input plan. Missing outputs remain
+  unknown. For a complete membership comparison, `--emit-test` also
+  returns the paired document for replay.
+- `algo --procedure-frame` and its `math` alias list inputs, calls,
+  work areas, writes and unresolved statements in a FoxPro procedure
+  or memo method.
+- `affected-tests --first N` suggests a limited first run, explains
+  each selected test file and counts the matches left out. It also checks
+  JS and TS module imports when the index lacks a matching symbol edge.
+
+See [reviewing citations](https://github.com/Cranot/roam-code/blob/main/docs/concepts/verification-evidence.md#find-changed-helpers-with-a-small-review-budget)
+and [comparing separate runs](https://github.com/Cranot/roam-code/blob/main/docs/concepts/detector-evidence.md#compare-separate-program-runs)
+for examples and limits.
+
+### Fixed
+
+- Python call tracing now follows a local alias assigned once from a
+  same-file helper that imports and returns one module. Conditional
+  imports and ambiguous assignments can still leave gaps.
+- For supported rollouts, `cutover` lists the states from the goal back
+  to the start in `goal_return_path`. The shared `return_steps` graph
+  also covers returns from intermediate states.
+- `workflow` previews use the same argument binding as the recipe runner.
+- `roam index` refreshes files with outdated stored math signals. Before
+  refresh, affected scans disclose incomplete evidence. When switching to
+  an older release, rebuild its index with `roam index --force` before
+  comparing detector output.
+- `trace` now reports `edge_count` in the same units as `--max-hops`.
+  The legacy JSON `hops` count still includes both endpoints.
+- `affected-tests` respects a custom Node test launcher even when
+  a Vitest include matches. Inspect direct local imports in `runner_reviews`
+  before choosing a command.
+- Packet comparisons disclose empty inputs, incompatible repository
+  or schema declarations and differences in declared revisions.
+- When a JavaScript test runner is unknown, `affected-tests` can point
+  to a local Node test entry for review while withholding the command.
+
 ## [14.4.0] — 2026-12-18
 
 A rewrite can issue the right number of refunds to the wrong accounts.

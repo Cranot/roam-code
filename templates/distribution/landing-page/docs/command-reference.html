@@ -21,10 +21,10 @@
   <meta property="og:image" content="https://roam-code.com/og-code-analysis.png">
   <meta property="og:image:width" content="1731">
   <meta property="og:image:height" content="909">
-  <meta property="og:image:alt" content="Roam — Give your agent a code map.">
+  <meta property="og:image:alt" content="Roam — What changes? What must stay true?">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:image" content="https://roam-code.com/og-code-analysis.png">
-  <meta name="twitter:image:alt" content="Roam — Give your agent a code map.">
+  <meta name="twitter:image:alt" content="Roam — What changes? What must stay true?">
 
   <script type="application/ld+json">
   {
@@ -88,7 +88,7 @@
       compare two implementations on the same inputs or choose a test that
       can tell them apart.
     </p>
-    <nav class="route-jumps" aria-label="On this page"><a href="#start-here">First commands</a><a href="#trace-a-change">Trace a change</a><a href="#compare-behavior">Compare behavior</a><a href="#review-claims">Recheck a rule</a><a href="#algorithm-choices">Review an algorithm</a><a href="#complete-reference">All commands</a></nav>
+    <nav class="route-jumps" aria-label="On this page"><a href="#start-here">First commands</a><a href="#trace-a-change">Trace a change</a><a href="#compare-behavior">Compare behavior</a><a href="#review-claims">Recheck a rule</a><a href="#rollout">Check a rollback</a><a href="#algorithm-choices">Review an algorithm</a><a href="#complete-reference">All commands</a></nav>
     <div class="callout">
       <strong>Check your installation.</strong> Run <code>roam --version</code> and
       <code>roam &lt;command&gt; --help</code> for the options your copy supports.
@@ -224,7 +224,7 @@
         <thead><tr><th>Command</th><th>What it does</th></tr></thead>
         <tbody>
           <tr><td><code>roam mcp</code></td><td>Start the MCP server (stdio transport)</td></tr>
-          <tr><td><code>roam mcp --list-tools</code></td><td>Print every MCP tool exposed by the active preset (default: 17 tools including the <code>roam_expand_toolset</code> meta-tool; 259 in <code>full</code>)</td></tr>
+          <tr><td><code>roam mcp --list-tools</code></td><td>Print every MCP tool exposed by the active preset (default: 17 tools including the <code>roam_expand_toolset</code> meta-tool; 261 in <code>full</code>)</td></tr>
           <tr><td><code>roam mcp-setup &lt;client&gt;</code></td><td>Generate config for Claude Code, Cursor, Windsurf, VS Code, Gemini CLI, Codex CLI</td></tr>
           <tr><td><code>roam fleet plan</code></td><td>Partition work across N agents (Louvain + co-change + PageRank)</td></tr>
           <tr><td><code>roam orchestrate</code></td><td>Multi-agent coordination plan with conflict-aware partitions</td></tr>
@@ -256,10 +256,22 @@
 <pre><code>roam search calculate_total
 roam --json uses billing/totals.py:calculate_total
 roam --json affected-tests billing/totals.py:calculate_total</code></pre>
-      <p>Read the caller, then open a suggested test. Find the assertion
-        that would fail if this calculation were wrong. Run it with the
-        project's own test runner. An indexed link alone cannot tell you
-        what the test asserts.</p>
+      <p>Read the caller, then open a test suggested by <code>roam affected-tests</code>.
+        Find the assertion that would fail if this calculation were wrong.
+        A test can call checkout and check only the order ID. Would it
+        notice an incorrect total? Run the test with the project’s own runner.</p>
+      <details class="route-check">
+        <summary>Which three test files should I try first?</summary>
+        <p>For a long list, ask for up to three files. Read the
+          <code>reason</code> for each suggestion and check how many files
+          <code>summary.omitted_test_files</code> leaves out.</p>
+<pre><code>roam --json affected-tests billing/totals.py:calculate_total --first 3</code></pre>
+        <p>If a JavaScript project uses a custom launcher, inspect
+          <code>runner_reviews</code> when present. Confirm the command in
+          the project before running it. Remove <code>--first</code> to see
+          the wider selection. Roam suggests files here. You still need to
+          run the tests and check the results.</p>
+      </details>
 
       <h3>When the change is a type</h3>
       <p>A component can depend on <code>Item</code> through a field in
@@ -339,6 +351,19 @@ roam --json affected-tests --staged</code></pre>
       <p>Run <code>roam case-table --help</code> and check for <code>--cases</code>.
         This CLI workflow reads results you supply. Your own test harness
         runs the code. Keep the case file and detailed reports local.</p>
+      <details class="route-check" id="counterparts">
+        <summary>Where did the old calculation go in the rewrite?</summary>
+        <p>List the old and new files in a
+          <a href="https://github.com/Cranot/roam-code/blob/main/docs/concepts/detector-evidence.md#find-possible-counterparts-across-source-trees">local comparison plan</a>.
+          Save it as <code>plan.json</code> in the parent folder of both source
+          trees. Run this there, even before indexing.</p>
+<pre id="counterparts-command"><code>roam --json --budget 0 fingerprint --counterparts plan.json</code></pre>
+        <p>Inspect the source lines behind a match. Two routines might share
+          a rare field name and still round at different times. Check
+          <code>unexamined</code> and <code>summary.partial_success</code>,
+          then test the suspected pair with a value that would expose the
+          rounding difference. Keep paths and source terms private.</p>
+      </details>
 
       <details>
         <summary>Run the four-case checkout example with Python and Git</summary>
@@ -416,6 +441,73 @@ roam --json case-table cart.py:checkout --cases ../cart-cases.json</code></pre>
           alone cannot update old observations.</p>
       </details>
 
+      <h3 id="refund-example">Where did the €10 go?</h3>
+      <p>Reproduce the <a href="/#compare-behavior">refund example</a> with
+        one card payment and one split payment. For this shop, a full refund
+        returns the card charge and restores any store credit. Both versions
+        agree on the card. Only one follows the whole rule.</p>
+      <details>
+        <summary>Run the two payment cases with Python, Git and Roam</summary>
+        <p>Check that <code>roam case-table --help</code> lists <code>--cases</code>.
+          In a fresh empty folder outside a repository, create a subfolder
+          called <code>shop</code>. Enter it and save this as <code>shop.py</code>.
+          The script runs both functions on the same inputs in cents. It creates
+          <code>refunds.json</code> in the parent folder and refuses to overwrite it.</p>
+<pre id="refund-example-source"><code>import hashlib
+import json
+from pathlib import Path
+
+
+def original(basket, credit):
+    card = basket - credit
+    return {"charge": card, "refund": card, "restored_credit": credit}
+
+
+def rewrite(basket, credit):
+    card = basket - credit
+    return {"charge": card, "refund": card, "restored_credit": 0}
+
+
+cases = []
+for name, credit in [("card-only", 0), ("split-payment", 1000)]:
+    amounts = {"basket": 10000, "credit": credit}
+    cases.append({
+        "id": name,
+        "inputs": amounts,
+        "reference": original(**amounts),
+        "observed": rewrite(**amounts),
+    })
+
+document = {
+    "target": "shop.py:rewrite",
+    "sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+    "task": "accumulation",
+    "reference_kind": "agreed",
+    "reference": "Refund the card charge and restore the credit in cents",
+    "cases": cases,
+}
+with open("../refunds.json", "x", encoding="utf-8") as output:
+    json.dump(document, output)</code></pre>
+        <p>Run these commands from <code>shop</code>. The index ties the comparison
+          to this copy of <code>rewrite</code>. Roam reads the saved results.</p>
+<pre id="refund-example-commands"><code>git init --quiet
+git add -- shop.py
+git -c user.name=Example -c user.email=local-example commit --no-gpg-sign -qm Example -- shop.py
+roam index
+python shop.py
+roam --json --budget 0 case-table shop.py:rewrite --cases ../refunds.json</code></pre>
+        <p>Expect one difference in two comparisons. In <code>rows</code>,
+          <code>card-only</code> matches. For <code>split-payment</code>, both
+          versions charge and refund 9000 cents. Compare <code>restored_credit</code>
+          under <code>reference</code> and <code>observed</code>. It falls from
+          1000 to 0. Check the amounts by field even when the command exits successfully.</p>
+        <p>To try the repair, return <code>credit</code> in place of the constant
+          <code>0</code> in <code>rewrite</code>. Give the script a fresh output name
+          such as <code>../repaired.json</code>. Refresh the index, run the script
+          again and point <code>--cases</code> at the new file. Both examples
+          should match. Partial refunds still need their own rule and test.</p>
+      </details>
+
       <h3>Use the result in your own workflow</h3>
       <p>Choose an exact indexed <code>path:symbol</code>. Record the source
         digest and relevant dependencies for each run. Reset the starting
@@ -425,6 +517,12 @@ roam --json case-table cart.py:checkout --cases ../cart-cases.json</code></pre>
         and <code>summary.partial_success</code>. A successful exit can still
         report differences. If repeated runs disagree, investigate those
         cases before interpreting the proposed replay.</p>
+      <p>If the versions run in different environments, agree on one input
+        plan first. Use <code>case-table --runner-results</code> with the
+        <a href="https://github.com/Cranot/roam-code/blob/main/docs/concepts/detector-evidence.md#compare-separate-program-runs">two JSON Lines captures</a>
+        to match results by case ID. A case skipped by both runners still
+        counts as missing. Check <code>summary.missing_references</code> and
+        <code>summary.missing_observations</code> before interpreting zero differences.</p>
       <p>After the repair, try these two views of the updated cases.
         For your own project, substitute the file for the indexed revision.</p>
 <pre><code>roam --json algo --cases ../fixed.json
@@ -558,6 +656,75 @@ roam --json --budget 0 case-table refunds.py:refund --cases ../cases.json --emit
         See the <a href="/docs/agent-contract#review-claims">agent checklist for
         missing context</a> and the
         <a href="https://github.com/Cranot/roam-code/blob/main/docs/concepts/detector-evidence.md#generate-a-membership-regression">regression test limits</a>.</p>
+    </section>
+
+    <section id="rollout">
+      <h2>Can the old version read the new cache?</h2>
+      <p>Imagine a list with two members, A and B. Your upgrade works.
+        Then you switch back to the old reader. It still finds two members,
+        but now they’re A and C. Which check would catch that, and which
+        step should you reverse first?</p>
+      <p>Try this example with the CLI in an empty folder. Both commands
+        read observations you supply. They need no index and make no
+        changes to your application.</p>
+      <details class="route-check">
+        <summary>Save the four example observations and five steps as rollout.json</summary>
+<pre id="rollout-model" tabindex="0" aria-label="Example rollout model"><code>{
+  "schema": "roam-transition-v1",
+  "axes": {"reader": ["old", "new"], "cache": ["old", "new"]},
+  "checks": ["count", "members"],
+  "observations": [
+    {"at": {"reader": "old", "cache": "old"}, "values": {"count": 2, "members": "AB"}, "status": "pass", "evidence": "baseline"},
+    {"at": {"reader": "new", "cache": "old"}, "values": {"count": 2, "members": "AB"}, "status": "pass", "evidence": "upgrade"},
+    {"at": {"reader": "new", "cache": "new"}, "values": {"count": 2, "members": "AB"}, "status": "pass", "evidence": "rewrite"},
+    {"at": {"reader": "old", "cache": "new"}, "values": {"count": 2, "members": "AC"}, "status": "fail", "evidence": "downgrade"}
+  ],
+  "cutover": {
+    "start": {"reader": "old", "cache": "old"},
+    "goal": {"reader": "new", "cache": "new"},
+    "transitions": [
+      {"from": {"reader": "old", "cache": "old"}, "to": {"reader": "new", "cache": "old"}, "phase": "forward", "status": "pass", "evidence": "switch"},
+      {"from": {"reader": "new", "cache": "old"}, "to": {"reader": "new", "cache": "new"}, "phase": "forward", "status": "pass", "evidence": "warm"},
+      {"from": {"reader": "new", "cache": "old"}, "to": {"reader": "old", "cache": "old"}, "phase": "rollback", "status": "pass", "evidence": "switch-back"},
+      {"from": {"reader": "new", "cache": "new"}, "to": {"reader": "new", "cache": "old"}, "phase": "rollback", "status": "pass", "evidence": "restore-cache"},
+      {"from": {"reader": "new", "cache": "new"}, "to": {"reader": "old", "cache": "new"}, "phase": "rollback", "status": "fail", "evidence": "reader-only"}
+    ]
+  }
+}</code></pre>
+      </details>
+<pre id="rollout-commands"><code>roam --json --budget 0 states rollout.json --using count
+roam --json --budget 0 cutover rollout.json</code></pre>
+      <p><code>roam states</code> compares the four combinations of reader
+        and cache. The count misses all three comparisons between a passing
+        and a failing result. Look for <code>members</code> in
+        <code>selection.add_checks</code>. It separates all three here.
+        Try fresh cases before relying on that check.</p>
+      <p><code>roam cutover</code> looks for a route with a way back from
+        every step. This example returns <code>supported</code> even though
+        one shortcut failed.</p>
+      <dl class="rollout-paths">
+        <div><dt>Forward</dt><dd>Switch to the new reader.</dd><dd>Write the new cache.</dd></div>
+        <div><dt>Back from the goal</dt><dd>Restore the old cache.</dd><dd>Switch to the old reader.</dd></div>
+      </dl>
+      <p>Read <code>goal_return_path</code> for the state IDs in order
+        from the completed upgrade back to the start.
+        Halfway through the upgrade, you can still switch straight back.
+        Once the new cache is written, switching readers alone gives you
+        A and C. Find that failed shortcut in <code>failed_examples</code>.</p>
+      <details class="route-check">
+        <summary>What if nobody tested the switch back?</summary>
+        <p>In a copy of the model, remove the transition with evidence
+          <code>switch-back</code>. Rerun the second command on the copy.
+          Expect <code>unknown</code> and <code>no_return_path</code>.
+          Now restore that transition and change only its status to
+          <code>fail</code>. Rerun it. The route is now <code>blocked</code>.
+          Both reviews exit zero. Inspect <code>summary.status</code>.</p>
+      </details>
+      <p>For your project, check the
+        <a href="https://github.com/Cranot/roam-code/blob/main/docs/concepts/detector-evidence.md#check-a-rollout-and-its-return-paths">model format and limits</a>.
+        Verify the underlying runs and use the
+        <a href="/docs/agent-contract#return-paths">agent checklist</a>
+        to trace each return. Only the supplied steps were reviewed.</p>
     </section>
 
     <section id="algorithm-choices">
@@ -989,6 +1156,8 @@ roam --json algo --task repeated-lookup</code></pre>
       <tr id="command-risk"><td><a href="#command-risk"><code>roam risk</code></a></td><td>Show domain-weighted risk ranking of symbols.</td></tr>
       <tr id="command-migration-safety"><td><a href="#command-migration-safety"><code>roam migration-safety</code></a></td><td>Check migration files for non-idempotent (unsafe if run twice) operations.</td></tr>
       <tr id="command-api-drift"><td><a href="#command-api-drift"><code>roam api-drift</code></a></td><td>Detect mismatches between backend API responses and frontend type definitions.</td></tr>
+      <tr id="command-states"><td><a href="#command-states"><code>roam states</code></a></td><td>Find which checks distinguish states in a roam-transition-v1 JSON file.</td></tr>
+      <tr id="command-cutover"><td><a href="#command-cutover"><code>roam cutover</code></a></td><td>Review rollout and rollback evidence in a roam-transition-v1 JSON file.</td></tr>
       <tr id="command-case-table"><td><a href="#command-case-table"><code>roam case-table</code></a></td><td>Propose a known-answer table for SYMBOL before editing code.</td></tr>
       <tr id="command-path-coverage"><td><a href="#command-path-coverage"><code>roam path-coverage</code></a></td><td>Find critical untested paths from entry points to sensitive sinks.</td></tr>
       <tr id="command-capsule"><td><a href="#command-capsule"><code>roam capsule</code></a></td><td>Export the structural graph as a portable JSON capsule.</td></tr>

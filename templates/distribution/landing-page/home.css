@@ -215,8 +215,9 @@
   mask-image:radial-gradient(ellipse at 60% 48%,black,transparent 74%);
 }
 .home-page .home-eyebrow,.home-page .home-number,.home-page .home-basics { font-family:var(--font-mono); letter-spacing:.065em; font-weight:500; text-transform:uppercase; }
+.home-page .home-interface { white-space:nowrap; }
 .home-page .signal { display:inline-block; width:.6rem; height:.6rem; border-radius:50%; margin-right:.6rem; background:currentColor; box-shadow:0 0 0 4px #0066571a; }
-.home-page h1 { font-size:clamp(2.4rem,5.75vw,5.3rem); line-height:1.02; letter-spacing:-.065em; text-wrap:balance; font-weight:600; }
+.home-page h1 { font-size:clamp(2.4rem,4.85vw,4.08rem); line-height:1.02; letter-spacing:-.065em; text-wrap:balance; font-weight:600; }
 .home-page .home-intro .home-lede { color:#334e48; font-size:clamp(1.05rem,1.42vw,1.22rem); line-height:1.55; margin-top:1.4rem; max-width:35rem; }
 .home-page .home-intro .home-actions { margin-block:1.55rem 1rem; }
 .home-page .home-hero .home-button { color:#fff; background:var(--home-blue); font-weight:600; }
@@ -229,18 +230,18 @@
   border-radius:.75rem; background:#fff; font-size:.875rem; line-height:1.5;
   color:var(--home-muted); box-shadow:0 .4rem 1rem #193b2e08;
 }
-.home-page .query-run code { color:inherit; background:none; padding:0; overflow-wrap:anywhere; }
 .home-page .query-run > p {
-  background:#e4efe8; color:#103e34; border-bottom:1px solid var(--home-line);
-  border-radius:.7rem .7rem 0 0; padding:.7rem 1rem; font-weight:500;
+  background:#e4efe8; color:#103e34;
+  border-radius:.7rem .7rem 0 0; padding:.7rem 1rem; font-weight:600;
 }
-.home-page .query-run > p code { font-size:.95rem; }
-.home-page .query-run > p code::before { content:"$ "; color:var(--home-blue); }
-.home-page .query-result { padding:.85rem 1rem .5rem; }
-.home-page .query-result ul { display:flex; flex-wrap:wrap; gap:.3rem 1rem; list-style:none; margin:.4rem 0 .1rem; padding:0; }
-.home-page .query-result li { display:flex; align-items:center; gap:.35rem; color:var(--home-ink); }
-.home-page .query-result li::before { content:""; width:.36rem; height:.36rem; border:1.5px solid var(--home-blue); border-radius:50%; }
-.home-page .query-result a { display:inline-block; padding-block:.45rem; font-weight:600; }
+.home-page .query-run a {
+  display:flex; flex-wrap:wrap; align-items:baseline; gap:.1rem .7rem;
+  padding:.65rem 1rem; border-top:1px solid var(--home-line); color:var(--home-ink);
+}
+.home-page .query-run a:last-child { border-radius:0 0 .7rem .7rem; }
+.home-page .query-run a:hover,.home-page .query-run a:focus-visible { background:#f0f8f2; }
+.home-page .query-run a span { flex:auto; font-weight:500; text-decoration:underline; text-underline-offset:.2em; text-decoration-color:#8eafa5; }
+.home-page .query-run a code { color:var(--home-blue); font-size:.8rem; background:none; padding:0; overflow-wrap:anywhere; }
 .home-page .home-hero-atlas { --atlas-panel:#102827; --atlas-bg:#0d2222; --atlas-ink:#effff9; --atlas-accent:#a8ff84; --atlas-muted:#b6d5cd; --atlas-line:#34524e; --accent-soft:#16473e; --accent-deep:#e5ffcb; --ink:#effff9; --bg:#102827; color-scheme:dark; border-radius:1rem; box-shadow:0 1.5rem 3.5rem -1.5rem #0924215c,0 0 0 5px #10282708; }
 .home-page .home-hero-atlas .atlas-widget-title { border-radius:1rem 1rem 0 0; padding-block:.85rem; }
 .home-page .home-hero-atlas .home-atlas-topline { padding-top:.85rem; }
@@ -305,7 +306,7 @@
 @media (max-width:68rem) {
 .home-page .home-hero { justify-items:center; }
 .home-page .home-intro,.home-page .home-hero-atlas { width:100%; max-width:42rem; }
-.home-page h1 { font-size:clamp(2.35rem,8vw,4.7rem); }
+.home-page h1 { font-size:clamp(2rem,8vw,4.2rem); }
 }
 @media (max-width:48rem) {
 .home-page .replay-demo,.home-page .trial { grid-template-columns:minmax(0,1fr); gap:1.5rem; }
@@ -313,8 +314,9 @@
 .home-page .home-hero::before { display:none; }
 .home-page .home-hero { padding-block:1.5rem; }
 .home-page .home-intro { padding-block:.5rem; }
-.home-page h1 { font-size:clamp(2.25rem,10.8vw,4.7rem); }
+.home-page h1 { font-size:clamp(1.75rem,8.7vw,4.2rem); }
 .home-page .home-intro .home-eyebrow { font-size:.8rem; letter-spacing:.04em; }
+.home-page .home-interface { display:none; }
 .home-page .home-intro .home-actions { margin-block:1.2rem .65rem; }
 .home-page .home-intro .home-lede { margin-top:1rem; }
 .home-page .home-actions { gap:.6rem 1.1rem; }

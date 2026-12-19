@@ -6,6 +6,11 @@ with diff-sensitive auto-selection.
 
 from __future__ import annotations
 
+import json
+
+import click
+import pytest
+
 from roam.commands.cmd_verify import (
     _ALL_CHECKS,
     _DEFAULT_CHECKS,
@@ -91,6 +96,67 @@ def test_resolve_precedence(tmp_path):
     assert "taint" not in resolve_selected_checks(None, False, empty, [])
     # `--checks all` opts into every available check incl. complexity + cycles
     assert resolve_selected_checks("all", False, empty, []) == list(_ALL_CHECKS)
+
+
+@pytest.mark.parametrize("value", ["test", "test,syntax", "syntax,", ",syntax", "syntax,,tests", "", " ", "all,syntax"])
+def test_explicit_checks_never_fall_back(value):
+    with pytest.raises(click.UsageError, match="INVALID_OPTIONS.*--checks"):
+        resolve_selected_checks(value, True, {"checks": ["syntax"]}, ["app.py"])
+
+
+def test_explicit_checks_preserve_order_and_deduplicate():
+    assert resolve_selected_checks(" tests, syntax,tests ", True, {}, []) == ["syntax", "tests"]
+    assert resolve_selected_checks(" ALL ", True, {}, []) == list(_ALL_CHECKS)
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["--checks", "test,syntax", "--summary"],
+        ["--checks", "test", "--checks", "syntax"],
+        ["--checks", "syntax,", "--report"],
+        ["--checks", "", "--off"],
+    ],
+)
+def test_invalid_checks_refused_before_index_or_toggle(tmp_path, monkeypatch, cli_runner, args):
+    from roam.cli import cli
+
+    monkeypatch.chdir(tmp_path)
+    result = cli_runner.invoke(cli, ["--json", "verify", *args])
+    assert result.exit_code == 2, result.output
+    output = json.loads(result.stdout)
+    assert output["error_code"] == "INVALID_OPTIONS"
+    assert output["summary"]["state"] == "invalid_checks"
+    assert output["summary"]["checks_run"] == []
+    assert output["summary"]["partial_success"] is True
+    assert output["summary"]["verification_complete"] is False
+    assert output["_meta"]["cacheable"] is False
+    assert not (tmp_path / ".roam" / "verify.yaml").exists()
+    assert not (tmp_path / ".roam" / "index.db").exists()
+
+
+def test_explicit_checks_text_error_names_misspelling(tmp_path, monkeypatch, cli_runner):
+    from roam.cli import cli
+
+    monkeypatch.chdir(tmp_path)
+    result = cli_runner.invoke(cli, ["verify", "--checks", "test,syntax"])
+    assert result.exit_code == 2, result.output
+    assert "INVALID_OPTIONS" in result.output and "'test'" in result.output and "--checks" in result.output
+    assert "Did you mean 'tests'?" in " ".join(result.output.split())
+
+
+def test_repeated_checks_retain_explicit_test_requirement(tmp_path, monkeypatch, cli_runner):
+    from roam.cli import cli
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "app.py").write_text("value = 1\n", encoding="utf-8")
+    indexed = cli_runner.invoke(cli, ["index"])
+    assert indexed.exit_code == 0, indexed.output
+    result = cli_runner.invoke(cli, ["--json", "verify", "--checks", "tests", "--checks", "syntax", "app.py"])
+    assert result.exit_code == 5, result.output
+    summary = json.loads(result.stdout)["summary"]
+    assert summary["checks_run"] == ["syntax", "tests"]
+    assert "tests_incomplete" in summary["incomplete_reasons"]
 
 
 def test_structural_checks_available_and_opt_in():

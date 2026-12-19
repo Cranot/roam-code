@@ -222,24 +222,18 @@ def build_interval_index(conn, file_paths: Iterable[str]) -> dict:
     symbols of one file (small in practice; per-file symbol count is
     bounded by the file's class/method count).
     """
-    paths = [p for p in file_paths if p]
-    if not paths:
-        return {}
-    # File ID lookup
-    rows = conn.execute("SELECT id, path FROM files").fetchall()
-    id_to_path = {r["id"]: r["path"] for r in rows}
-    path_to_id = {r["path"]: r["id"] for r in rows}
-
-    file_ids = [path_to_id[p] for p in paths if p in path_to_id]
-    if not file_ids:
-        return {}
-
     from roam.db.connection import batched_in
 
+    # A match list may repeat the same file across batches. Resolve each
+    # literal path once and let SQLite restrict the join to those files.
+    paths = list(dict.fromkeys(p for p in file_paths if p))
     out: dict[str, list[tuple[int, int, dict]]] = defaultdict(list)
-    sql = "SELECT id, file_id, name, qualified_name, kind, line_start, line_end FROM symbols WHERE file_id IN ({ph})"
-    for r in batched_in(conn, sql, file_ids):
-        fp = id_to_path.get(r["file_id"])
+    sql = (
+        "SELECT s.id, f.path, s.name, s.qualified_name, s.kind, s.line_start, s.line_end "
+        "FROM files f JOIN symbols s ON s.file_id = f.id WHERE f.path IN ({ph})"
+    )
+    for r in batched_in(conn, sql, paths):
+        fp = r["path"]
         if not fp or r["line_start"] is None or r["line_end"] is None:
             continue
         out[fp].append(

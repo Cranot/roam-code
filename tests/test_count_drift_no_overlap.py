@@ -336,6 +336,27 @@ def test_marker_aware_substitution_never_touches_marker_blocks() -> None:
     assert not any("99999" in before for before, _after in hits)
 
 
+def test_homepage_syncs_exact_inventory_only() -> None:
+    mod = _sync_module()
+    counts = mod._live_counts()
+    page = mod.REPO_ROOT / "templates/distribution/landing-page/index.html"
+    prose = "200+ CLI capabilities, 130+ MCP tools, 12 language families. Example with 3 commands."
+    text = (
+        "MCP server (1 core / 2 full preset tools) "
+        "3 commands · 2 MCP tools (1 in the default core preset) · 4 languages " + prose
+    )
+    for path, patterns, _ in mod.iter_replacements():
+        if path == page:
+            for pattern, replacement in patterns:
+                text = pattern.sub(replacement, text)
+    core, full = counts["mcp_core_tools"], counts["mcp_tools"]
+    assert text == (
+        f"MCP server ({core} core / {full} full preset tools) "
+        f"{counts['commands']} commands · {full} MCP tools ({core} in the default core preset) · "
+        f"{mod._live_languages()} languages {prose}"
+    )
+
+
 def test_new_patterns_fix_simulated_free_form_drift() -> None:
     """The new free-form patterns must actually correct drifted prose.
 

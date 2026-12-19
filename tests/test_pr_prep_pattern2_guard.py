@@ -125,3 +125,151 @@ def test_pr_prep_clean_path_unchanged(monkeypatch):
     assert summary["failed_subcommands"] == []
     assert summary["ready_to_open"] is True
     assert summary["verdict"].startswith("READY")
+
+
+@pytest.mark.parametrize(
+    "risk_summary",
+    [
+        {},
+        {"risk_score": None},
+        {"risk_score": True},
+        {"risk_score": -1},
+        {"risk_score": 101},
+        {"risk_score": "0"},
+        {"risk_score": 0, "partial_success": True},
+        {"risk_score": 0, "state": "index_stale"},
+        {"risk_score": 0, "score_classification": "unknown"},
+    ],
+)
+def test_incomplete_risk_never_approves(monkeypatch, risk_summary):
+    import roam.commands.cmd_pr_prep as mod
+
+    def fake_capture(args):
+        if args[0] == "diff":
+            return {"summary": {"changed_files": 1, "affected_symbols": 0}}
+        return {"summary": risk_summary}
+
+    monkeypatch.setattr(mod, "_capture_json_subcommand", fake_capture)
+    monkeypatch.setattr(mod, "_git_diff_text", lambda _r: "")
+    monkeypatch.setattr(mod, "ensure_index", lambda: None)
+    result = CliRunner().invoke(cli, ["--json", "pr-prep"], catch_exceptions=False)
+    assert result.exit_code == 0
+    summary = _json.loads(result.output)["summary"]
+    assert summary["partial_success"] and not summary["ready_to_open"]
+    assert "pr-risk" in summary["failed_subcommands"]
+    assert summary["verdict"].startswith("PARTIAL")
+    if risk_summary.get("risk_score") is None:
+        assert summary["pr_risk_score"] is None
+
+
+def test_pr_review_on_deleted_and_unavailable_ranges(tmp_path, monkeypatch):
+    from tests.conftest import git_commit, git_init, index_in_process
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".gitignore").write_text(".roam/\n")
+    (tmp_path / "core.py").write_text("def f():\n    return 1\n")
+    (tmp_path / "old.py").write_text("def old():\n    return 2\n")
+    # A same-named survivor must never stand in for the deleted file.
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "sub" / "old.py").write_text("def other():\n    return 3\n")
+    git_init(tmp_path)
+    (tmp_path / "core.py").write_text("def f():\n    return 4\n")
+    git_commit(tmp_path, "edit")
+    (tmp_path / "old.py").unlink()
+    git_commit(tmp_path, "remove")
+    output, rc = index_in_process(tmp_path)
+    assert rc == 0, output
+    runner = CliRunner()
+
+    def invoke(cmd, scope):
+        result = runner.invoke(cli, ["--json", cmd, scope], catch_exceptions=False)
+        assert result.exit_code == 0, result.output
+        return _json.loads(result.output)
+
+    for scope in ("HEAD~1..HEAD", "HEAD~3..HEAD"):
+        report = invoke("pr-prep", scope)
+        summary = report["summary"]
+        assert summary["partial_success"] and not summary["ready_to_open"]
+        assert "pr-risk" in summary["failed_subcommands"]
+        assert summary["pr_risk_score"] is None
+        assert report["pr_risk"]["summary"]["risk_score"] is None
+        assert report["pr_risk"]["summary"]["partial_success"]
+        assert summary["verdict"].startswith("PARTIAL")
+        analysis = invoke("pr-analyze", scope)["summary"]
+        assert analysis["verdict_code"] == "REVIEW"
+        assert analysis["pr_risk_score"] is None
+        assert analysis["blast_radius"] is None
+        assert analysis["blast_radius_pct"] is None
+        assert "all signals below review thresholds" not in analysis["reasons"]
+
+    mixed = invoke("pr-prep", "HEAD~2..HEAD")
+    assert mixed["summary"]["partial_success"] and not mixed["summary"]["ready_to_open"]
+    assert mixed["diff"]["summary"]["partial_success"]
+    assert mixed["diff"]["summary"]["changed_files_total"] == 2
+    assert mixed["diff"]["unmapped_files"] == ["old.py"]
+    assert mixed["pr_risk"]["summary"]["changed_files_total"] == 2
+    assert mixed["pr_risk"]["summary"]["changed_files"] == 1
+    assert mixed["pr_risk"]["unmapped_files"] == ["old.py"]
+    assert [row["path"] for row in mixed["pr_risk"]["per_file"]] == ["core.py"]
+    assert invoke("pr-prep", "HEAD..HEAD")["summary"]["state"] == "no_changes"
+    valid = invoke("pr-prep", "HEAD~2..HEAD~1")["summary"]
+    assert valid["changed_files"] == 1
+    assert not valid["partial_success"]
+    assert valid["failed_subcommands"] == []
+    analysis = invoke("pr-analyze", "HEAD~2..HEAD~1")
+    assert analysis["summary"]["pr_risk_score"] == valid["pr_risk_score"]
+    assert analysis["summary"]["blast_radius_pct"] == analysis["pr_prep"]["pr_risk"]["blast_radius_pct"]
+    assert analysis["summary"]["blast_radius_definition"] == "pr_risk_score_0_to_100"
+
+
+@pytest.mark.parametrize("failed", ["diff", "critique", "pr-risk", "gate", "empty_gate", None])
+def test_review_checks_process_exit_even_for_parseable_children(monkeypatch, failed):
+    from types import SimpleNamespace
+
+    import roam.commands.cmd_pr_prep as mod
+
+    def invoke(self, cli, args, **kwargs):
+        name = args[1]
+        summary = {
+            "diff": {"changed_files": 1, "affected_symbols": 0},
+            "pr-risk": {"risk_score": 57, "risk_level": "high"},
+            "critique": {
+                "high_severity": 6 if failed == "gate" else 0,
+                "partial_success": True,
+                "state": "partial_critique",
+                "check_status": {"impact": "ran", "clones-not-edited": "skipped:no_clone_pairs"},
+            },
+        }[name]
+        code = 2 if failed == name else 0
+        if failed in ("gate", "empty_gate") and name == "critique":
+            code = 5
+        return SimpleNamespace(output=_json.dumps({"summary": summary}), exit_code=code)
+
+    monkeypatch.setattr(mod.IndexCompositeRunner, "invoke", invoke)
+    monkeypatch.setattr(mod, "_git_diff_text", lambda _r: "diff --git a/core.py b/core.py")
+    monkeypatch.setattr(mod, "ensure_index", lambda: None)
+    result = CliRunner().invoke(cli, ["--json", "pr-prep"], catch_exceptions=False)
+    assert result.exit_code == 0
+    data = _json.loads(result.output)
+    summary = data["summary"]
+    if failed == "gate":
+        assert not summary["ready_to_open"]
+        assert not summary["partial_success"]
+        assert summary["failed_subcommands"] == []
+        assert summary["verdict"].startswith("NOT READY")
+        assert summary["high_severity_findings"] == 6
+        assert data["critique"]["exit_code"] == 5
+    elif failed == "empty_gate":
+        assert not summary["ready_to_open"]
+        assert summary["failed_subcommands"] == ["critique"]
+    elif failed:
+        assert not summary["ready_to_open"]
+        assert summary["partial_success"]
+        assert summary["failed_subcommands"] == [failed]
+        assert data[failed.replace("-", "_")]["exit_code"] == 2
+    else:
+        assert summary["ready_to_open"]
+        assert summary["critique_checks_skipped"] == ["clones-not-edited"]
+        assert "1 skipped" in summary["verdict"]
+        assert summary["pr_risk_level"] == "high"
+        assert summary["pr_risk_ready_below"] == 70

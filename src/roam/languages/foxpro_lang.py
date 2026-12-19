@@ -1119,6 +1119,256 @@ def _field_assignments(text: str) -> Iterator[str]:
     yield text[start:].strip()
 
 
+def _checked_memo_methods(packed: bytes, path: Path) -> list[tuple[FoxProMethod, str]]:
+    methods = sorted(_memo_methods(packed, str(path), strict=True), key=lambda pair: pair[0].memo_byte_start)
+    for i, (method, _) in enumerate(methods):
+        if i and method.memo_byte_start < methods[i - 1][0].memo_byte_end_exclusive:
+            raise ValueError("Overlapping FoxPro method ranges")
+    return methods
+
+
+_FRAME_CALLS = {
+    "rounding": ("ROUND", "INT", "CEILING", "FLOOR"),
+    "window": ("MESSAGEBOX", "INPUTBOX", "GETFILE", "PUTFILE"),
+    "file_read": ("FOPEN", "FREAD", "FILETOSTR", "FILE", "FGETS"),
+    "file_write": ("FCREATE", "FWRITE", "STRTOFILE", "FPUTS"),
+    "construction": ("CREATEOBJECT", "NEWOBJECT"),
+    "connection": ("SQLCONNECT", "SQLSTRINGCONNECT", "SQLEXEC", "SQLDISCONNECT"),
+    "order": ("SEEK", "RECNO", "EOF", "BOF", "FOUND"),
+    "dynamic": ("EVALUATE", "EXECSCRIPT"),
+}
+_FRAME_KINDS = {name: kind for kind, names in _FRAME_CALLS.items() for name in names}
+_FRAME_NAME = r"[a-z_]\w*"
+_FRAME_ALIAS = rf"({_FRAME_NAME})(?![\w.&])"
+_FRAME_CALL_SUFFIX = re.compile(r"\s*\(")
+_FRAME_UNRESOLVED = {"dynamic", "implicit_write"}
+_FRAME_PRIORITY = {
+    "input": 0,
+    "public": 0,
+    "private": 0,
+    **dict.fromkeys(_FRAME_UNRESOLVED, 1),
+    "window": 2,
+    "connection": 2,
+    "file_write": 2,
+    "file_read": 2,
+    "rounding": 2,
+    "member": 4,
+}
+_FRAME_FIELD = re.compile(rf"(?:({_FRAME_NAME})\s*(?:\.|->)\s*)?({_FRAME_NAME})\s+WITH\b", re.I)
+
+
+def _frame_expressions(code: str, arrays: set[str]) -> Iterator[tuple[str, str]]:
+    """Keep ambiguous dotted members separate from alias->field and explicit built-in calls."""
+    for hit in re.finditer(rf"(?<![\w.])({_FRAME_NAME})(\.|->)({_FRAME_NAME})\b", code, re.I):
+        name = f"{hit[1]}.{hit[3]}"
+        if hit[1].casefold() == "m":
+            yield "memory", hit[3]
+        elif _FRAME_CALL_SUFFIX.match(code, hit.end()):
+            if hit[2] == ".":
+                yield "method_call", name
+        elif hit[2] == "->":
+            yield "field_reference", name
+        else:
+            assignment = hit.start() == 0 and re.match(r"\s*=(?!=)", code[hit.end() :])
+            yield "member_write" if assignment else "member", name
+    for hit in re.finditer(rf"(?<![\w.>])({_FRAME_NAME})\s*\(", code, re.I):
+        name = hit[1].upper()
+        if name in _FRAME_KINDS and name.casefold() not in arrays:
+            yield _FRAME_KINDS[name], name
+    for call in _function_calls(code):
+        if call.upper() not in _VFP_BUILTINS and call.upper() not in _FRAME_KINDS and call.casefold() not in arrays:
+            yield "call", call
+
+
+def _frame_signals(statement: str, arrays: set[str]) -> Iterator[tuple[str, str]]:
+    """Recognize selected VFP spellings, without carrying state across branches or calls."""
+    code = _RE_DOTTED_LOGICAL.sub(r" \1 ", _RE_LITERAL.sub("''", statement))
+    if _RE_ARRAY_DECLARATION.match(statement):
+        arrays.update(name[1].casefold() for name in _RE_ARRAY_NAME.finditer(statement))
+    declaration = re.match(r"^(LPARAMETERS|PARAMETERS|PUBLIC|PRIVATE)\s+(.*)", code, re.I)
+    routine = _RE_FUNC.match(code)
+    if routine or declaration:
+        if routine:
+            args = re.match(r"\s*\((.*)\)", code[routine.end() :])
+            if not args:
+                return
+            kind, names = "input", args[1]
+        else:
+            scope = declaration[1].lower()
+            kind, names = ("input" if scope.endswith("parameters") else scope), declaration[2]
+        for part in _field_assignments(names):
+            name = re.match(rf"(?:ARRAY\s+)?{_FRAME_ALIAS}", part, re.I)
+            if name and name[1].upper() not in {"ALL", "LIKE", "EXCEPT"}:
+                yield kind, name[1]
+            else:
+                yield "dynamic", kind.upper()
+        return
+
+    if "&" in code:
+        command = re.match(_FRAME_NAME, code, re.I)
+        yield "dynamic", command[0].upper() if command else "MACRO"
+        return
+    if _RE_ARRAY_DECLARATION.match(code):
+        return
+    yield from _frame_expressions(code, arrays)
+    if re.search(r"(?<![\w.])THISFORM(?:SET)?\.", code, re.I):
+        yield "window", "THISFORM"
+    if _RE_DO_FORM.match(code):
+        yield "window", "DO FORM"
+    elif match := _RE_DO_FILE.match(code):
+        if match[1].upper() not in {"CASE", "WHILE"}:
+            yield "call", match[1]
+    elif re.match(r"^DO\s+\(", code, re.I):
+        yield "dynamic", "DO"
+
+    order = re.match(r"^(SET\s+ORDER|GO(?:TO)?\s+(?:TOP|BOTTOM)|SCAN|SEEK|LOCATE|SKIP)\b", code, re.I)
+    if order:
+        yield "order", " ".join(order[1].upper().split())
+
+    yield from _frame_data_operations(code)
+
+
+def _frame_data_operations(code: str) -> Iterator[tuple[str, str]]:
+    """Only explicit targets bind writes. A previous SELECT may be on a different path."""
+    if re.match(r"^SELECT\s+", code, re.I):
+        if area := re.fullmatch(rf"SELECT\s+({_FRAME_NAME}|\d+)", code, re.I):
+            yield "work_area", area[1]
+        elif re.search(r"\bFROM\s+", code, re.I):
+            for source in re.finditer(r"\b(?:FROM|JOIN)\s+(\S+)", code, re.I):
+                if re.fullmatch(_FRAME_NAME, source[1], re.I):
+                    yield "table_read", source[1]
+                else:
+                    yield "dynamic", "FROM"
+        else:
+            yield "dynamic", "SELECT"
+    if cursor := re.search(rf"\b(?:CREATE|INTO)\s+CURSOR\s+{_FRAME_ALIAS}", code, re.I):
+        yield "cursor", cursor[1]
+    if opened := re.match(rf"USE\s+{_FRAME_ALIAS}", code, re.I):
+        if opened[1].upper() != "IN":
+            yield "table_open", opened[1]
+        if alias := re.search(rf"\s+ALIAS\s+{_FRAME_ALIAS}", code, re.I):
+            yield "work_area", alias[1]
+    elif re.match(r"USE\s+", code, re.I):
+        yield "dynamic", "USE"
+
+    if update := re.match(rf"(?:UPDATE|INSERT\s+INTO|DELETE\s+FROM)\s+{_FRAME_ALIAS}", code, re.I):
+        yield "table_write", update[1]
+    elif re.match(r"(?:UPDATE|INSERT\s+INTO|DELETE\s+FROM)\s+", code, re.I):
+        yield "dynamic", "SQL WRITE"
+    elif replace := re.match(r"REPL(?:ACE)?\s+(?:(?:ALL|REST)\s+)?", code, re.I):
+        bound = re.search(rf"\s+IN\s+({_FRAME_NAME})$", code, re.I)
+        for part in _field_assignments(code[replace.end() :]):
+            field = _FRAME_FIELD.match(part)
+            if not field:
+                yield "dynamic", "REPLACE"
+            elif alias := field[1] or (bound and bound[1]):
+                yield "field_write", f"{alias}.{field[2]}"
+            else:
+                yield "implicit_write", field[2]
+    elif mutation := re.match(r"^(APPEND\s+BLANK|DELETE|RECALL|GATHER|ZAP)\b", code, re.I):
+        if bound := re.search(rf"\s+IN\s+({_FRAME_NAME})$", code, re.I):
+            yield "table_write", bound[1]
+        else:
+            yield "implicit_write", mutation[1].upper()
+
+
+def foxpro_procedure_frame(
+    path: Path, name: str, digest: str, qualified: str, start: int, end: int, limit: int
+) -> tuple[dict, dict]:
+    """Bind the indexed definition to current program or paired memo bytes before scanning."""
+    from roam.index.parser import FOXPRO_MEMO_SUFFIXES, _find_sct_path, _pack_scx_sct
+
+    maximum = 8 * 1024 * 1024
+    if path.stat().st_size > maximum:
+        raise ValueError("Choose a FoxPro source file up to 8 MiB")
+    source = path.read_bytes()
+    suffix = path.suffix.lower()
+    paired = suffix in FOXPRO_MEMO_SUFFIXES
+    if paired:
+        companion = _find_sct_path(path)
+        if companion is None or not 0 < companion.stat().st_size <= maximum:
+            raise ValueError("Supply one matching FoxPro memo file up to 8 MiB and run roam index")
+        source = _pack_scx_sct(path, source, report=False)
+    elif suffix not in (".prg", ".mpr"):
+        raise ValueError("Choose an indexed FoxPro program, menu, form or class library")
+    if hashlib.sha256(source).hexdigest() != digest:
+        raise ValueError("FoxPro source differs from the indexed snapshot. Run roam index")
+    fields = {"sha256": digest, "qualified_name": qualified}
+    if paired:
+        methods = [
+            (method, code)
+            for method, code in _checked_memo_methods(source, path)
+            if method.qualified_name.casefold() == name.casefold()
+        ]
+        if len(methods) != 1:
+            raise ValueError("Choose a unique, fully qualified FoxPro method")
+        method, code = methods[0]
+        if method.qualified_name != qualified or method.synthetic_line != start:
+            raise ValueError("FoxPro method differs from the index. Run roam index")
+        table, memo = _unpack_scx_sct(source)
+        fields.update(
+            line_kind="method_relative",
+            foxpro_method=asdict(method),
+            table_sha256=hashlib.sha256(table).hexdigest(),
+            memo_sha256=hashlib.sha256(memo).hexdigest(),
+        )
+        lines = enumerate(code.split("\n"), 1)
+    else:
+        matches = [
+            symbol
+            for symbol in FoxProExtractor().extract_symbols(None, source, str(path))
+            if symbol["kind"] in {"function", "method"}
+            and name.casefold() in {symbol["name"].casefold(), symbol["qualified_name"].casefold()}
+        ]
+        if len(matches) != 1 or any(
+            matches[0][key] != expected
+            for key, expected in (("qualified_name", qualified), ("line_start", start), ("line_end", end))
+        ):
+            raise ValueError("Choose a unique FoxPro procedure and run roam index")
+        fields.update(line_kind="physical", line_start=start, line_end=end)
+        lines = enumerate(_logical_lines(_decode_source(source))[start - 1 : end], start)
+
+    groups = {}
+    arrays = set()
+    unresolved = 0
+    for number, statement in lines:
+        if not statement or statement.startswith("#"):
+            continue
+        unknown = False
+        for kind, spelling in _frame_signals(statement, arrays):
+            unknown |= kind in _FRAME_UNRESOLVED
+            key = kind, spelling.casefold()
+            group = groups.setdefault(key, {"kind": kind, "name": spelling, "line": number, "count": 0})
+            group["count"] += 1
+        unresolved += unknown
+    # Do not let a long list of ambiguous members hide late unresolved writes.
+    ordered = sorted(groups.values(), key=lambda item: _FRAME_PRIORITY.get(item["kind"], 3))
+    items = ordered[: min(limit or 512, 512)]
+    omitted = len(groups) - len(items)
+    summary = {
+        "verdict": (
+            f"FoxPro static review: {len(groups)} group{'s' if len(groups) != 1 else ''}, "
+            f"{unresolved} unresolved statement{'s' if unresolved != 1 else ''}, {omitted} omitted"
+        ),
+        "partial_success": bool(unresolved or omitted),
+        "unresolved_statements": unresolved,
+        "total_groups": len(groups),
+        "omitted": omitted,
+    }
+    fields.update(
+        observations=items,
+        definition=(
+            "Selected lexical hints grouped by kind and case-insensitive spelling. Count includes repeated matches. "
+            "Lines mark the first statement, starting at 1 in the program or method. Inputs, declarations and "
+            "unresolved operations appear first. At most 512 groups. "
+            "Dotted members may be fields or properties. Review implicit writes and recognized dynamic expressions. "
+            "Check runtime work areas, data flow, calls and side effects separately. "
+            "Absence of hints cannot establish isolation."
+        ),
+    )
+    return summary, fields
+
+
 def iter_foxpro_field_refs(path: Path, table: str, column: str) -> Iterator[dict]:
     """Yield one static field observation per statement in a program or paired source.
 
@@ -1169,10 +1419,7 @@ def iter_foxpro_field_refs(path: Path, table: str, column: str) -> Iterator[dict
     raw = path.read_bytes()
     if suffix in FOXPRO_MEMO_SUFFIXES:
         packed = _pack_scx_sct(path, raw, report=False)
-        methods = sorted(_memo_methods(packed, str(path), strict=True), key=lambda pair: pair[0].memo_byte_start)
-        for i, (method, code) in enumerate(methods):
-            if i and method.memo_byte_start < methods[i - 1][0].memo_byte_end_exclusive:
-                raise ValueError("Overlapping FoxPro method ranges")
+        methods = _checked_memo_methods(packed, path)
         for method, code in methods:
             for number, statement in enumerate(code.split("\n"), 1):
                 if kind := classify(statement):

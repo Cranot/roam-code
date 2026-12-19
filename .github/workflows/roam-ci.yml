@@ -550,8 +550,8 @@ jobs:
           uv export \
             --locked \
             --no-default-groups \
-            --extra dev \
-            --group ci \
+            --extra mcp \
+            --group ci-fallback \
             --no-emit-project \
             --no-annotate \
             --output-file "${requirements}"
@@ -571,6 +571,8 @@ jobs:
           uv pip check --python "${environment}/bin/python"
 
       - name: Run wheel-drift tests against the installed wheel
+        env:
+          ROAM_WHEEL_MANIFEST: ${{ github.workspace }}/server.json
         # cwd OUTSIDE the source tree so importlib.resources resolves
         # ONLY through the installed wheel — never through the src/
         # filesystem fallback that editable installs use.

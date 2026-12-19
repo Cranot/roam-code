@@ -796,3 +796,211 @@ def test_claims_cut_never_relabels_direct_context_as_indirect(monkeypatch):
             assert exposure == {"one": "direct", "two": "direct"}
             assert summary["indirect_only_claims"] == 0
             assert summary["context_search_limited"] is (budget < 10)
+
+
+def _expand_claims(tmp_path, base, head, claims, limit=1, **extra):
+    manifest = _write_packet(tmp_path / "claims.json", {"base": base, "head": head, "claims": claims, **extra})
+    rc, out = _invoke("--claims", str(manifest), "--changed-context", str(limit), json_mode=True)
+    assert rc == 0, out
+    return _json.loads(out)
+
+
+def test_changed_context_selects_shared_method_by_identity_and_keeps_stale_citations_out(tmp_path, monkeypatch):
+    header = "<?php\nnamespace Demo;\n"
+    owner = (
+        header
+        + """class Cart {
+ function price() { return $this->amount(); }
+ function amount() { return Rate::get(); }
+ function tax() { return Tax::get(); }
+}
+"""
+    )
+    rate = header + "class Rate {\n public static function get() { return 7; }\n}\n"
+    tax = rate.replace("Rate", "Tax")
+    other = rate.replace("Demo", "Other")
+    files = {"Z rules.php": rate, "A.php": tax, "B.php": other}
+    base, head = _claim_pair(
+        tmp_path, monkeypatch, {"Cart.php": owner, **files}, {k: v.replace("7", "8") for k, v in files.items()}
+    )
+    # The checked-out file is not part of this comparison.
+    (tmp_path / "Z rules.php").write_text("<?php", encoding="utf-8")
+    cite = {"path": "Cart.php", "start": 4, "end": 4}
+    levy = dict(cite, start=6, end=6)
+    claims = [
+        {"id": "tax", "citations": [levy] * 5},
+        {"id": "a", "citations": [cite]},
+        {"id": "b", "citations": [cite]},
+        {"id": "stale", "citations": [dict(levy, base_blob="a" * 40)]},
+    ]
+    first = _expand_claims(tmp_path, base, head, claims)
+    manual = _screen(tmp_path, base, head, claims, ["Z rules.php"])
+    for key in ("claims", "context_hints", "review_groups", "files"):
+        assert first[key] == manual[key]
+    plan = first["changed_context"]
+    assert plan["selected"] == ["Z rules.php"]
+    assert plan["candidates"] == 3 and plan["matching_files"] == 2
+    assert plan["omitted"] == 1
+    assert first["summary"]["partial_success"] is True
+    assert first["review_groups"] == [{"target": r"Z rules.php:Demo\Rate\get", "ids": ["a", "b"]}]
+    assert first["claims"][-1]["citations"][0]["reason"] == "base_blob_mismatch"
+    both = _expand_claims(tmp_path, base, head, claims[:-1], 2)
+    assert both["summary"]["review"] == 3
+    assert not both["summary"]["partial_success"]
+    assert both["changed_context"]["selected"] == ["Z rules.php", "A.php"]
+    rc, text = _invoke("--claims", str(tmp_path / "claims.json"), "--changed-context", "1")
+    assert rc == 0 and "Z rules.php" in text and "1 matching" in text
+    assert not (tmp_path / ".roam/index.db").exists()
+
+
+def test_changed_context_does_not_guess_ambiguous_names_or_drop_direct_reviews(tmp_path, monkeypatch):
+    header = "<?php\nnamespace Demo;\n"
+    cart = header + "class Cart {\n function run() { return Rate::get(); }\n function other() {return 1;}\n}\n"
+    rate = header + "class Rate {\n public static function get() { return 7; }\n}\n"
+    before = {"Cart.php": cart, "first.php": rate, "second.php": rate}
+    base, head = _claim_pair(
+        tmp_path, monkeypatch, before, {p: v.replace("7", "9").replace("1", "3") for p, v in before.items()}
+    )
+    rows = [{"id": str(i), "citations": [dict(path="Cart.php", start=i, end=i)]} for i in [4, 5]]
+    data = _expand_claims(tmp_path, base, head, rows)
+    assert data["changed_context"]["selected"] == []
+    assert data["changed_context"]["ambiguous_targets"] == 1
+    assert data["summary"]["partial_success"] is True
+    assert data["review_groups"] == [{"target": r"Cart.php:Demo\Cart\other", "ids": ["5"]}]
+    from roam.commands import cmd_evidence_diff as cmd
+
+    monkeypatch.setattr(cmd, "_CHANGED_CONTEXT_MAX_FILES", 1)
+    limited = _expand_claims(tmp_path, base, head, rows)
+    assert limited["changed_context"]["state"] == "file_limit"
+    assert limited["changed_context"]["candidates"] == 2
+    assert limited["review_groups"] == data["review_groups"]
+    assert "file_limit" in limited["summary"]["verdict"]
+
+
+def test_changed_context_uses_hidden_target_and_discloses_unparsed_candidate(tmp_path, monkeypatch):
+    header = "<?php\nnamespace Demo;\n"
+    missing = " ".join(f"A{i}::get();" for i in range(24))
+    cart = header + "class Cart {\n function run() { " + missing + " return ZZ::get(); }\n}\n"
+    z = header + "class ZZ {\n public static function get() { return 7; }\n}\n"
+    base, head = _claim_pair(
+        tmp_path,
+        monkeypatch,
+        {"Cart.php": cart, "z.php": z},
+        {"z.php": z.replace("7", "8"), "bad.php": "<?php function broken("},
+    )
+    rows = [{"id": "cart", "citations": [dict(path="Cart.php", start=4, end=4)]}]
+    narrow = _screen(tmp_path, base, head, rows)
+    assert all(r["target"] != r"Demo\ZZ\get" for r in narrow["context_hints"])
+    result = _expand_claims(tmp_path, base, head, rows)
+    assert result["changed_context"]["unexamined"] == ["bad.php"]
+    assert result["summary"]["review"] == 1 and result["summary"]["partial_success"]
+    assert result["summary"]["context_hints_omitted"] == 4
+
+
+def test_compact_claim_indices_round_trip_both_group_orders(tmp_path, monkeypatch):
+    header = "<?php\nnamespace Demo;\n"
+    owner = header + "class Cart {\n function run() { return Missing::get() + 1; }\n}\n"
+    base, head = _claim_pair(tmp_path, monkeypatch, {"Cart.php": owner}, {"Cart.php": owner.replace("+ 1", "+ 2")})
+    claims = [{"id": cid * 80, "citations": [dict(path="Cart.php", start=4, end=4)]} for cid in "zba"]
+    normal = _screen(tmp_path, base, head, claims)
+    rc, out = _invoke("--claims", str(tmp_path / "claims.json"), "--compact-claims", json_mode=True)
+    assert rc == 0
+    data = _json.loads(out)
+    assert data["claims"] == normal["claims"]
+    assert data["summary"] == normal["summary"]
+    assert data["group_id_format"] == "zero_based_claim_indices"
+    for field in ("context_hints", "review_groups"):
+        assert normal[field]
+        for group, expected in zip(data[field], normal[field], strict=True):
+            assert "ids" not in group
+            assert group["target"] == expected["target"]
+            assert [data["claims"][n]["id"] for n in group["claim_indices"]] == expected["ids"]
+
+
+def test_mcp_claims_without_index_uses_pinned_objects_and_refuses_stdin(tmp_path, monkeypatch):
+    from roam.mcp_server import roam_evidence_diff
+
+    src = "<?php\nnamespace Demo;\nclass Cart {\n function run() { return Tax::get(); }\n}\n"
+    tax = "<?php\nnamespace Demo;\nclass Tax {\n static function get() { return 1; }\n}\n"
+    base, head = _claim_pair(
+        tmp_path, monkeypatch, {"Cart.php": src, "Tax.php": tax}, {"Tax.php": tax.replace("1", "2")}
+    )
+    claims = [{"id": "total", "citations": [{"path": "Cart.php", "start": 4, "end": 4}]}]
+    packet = _write_packet(tmp_path / "manifest.json", {"base": base, "head": head, "claims": claims})
+    result = roam_evidence_diff(claims=str(packet), changed_context=1, compact_claims=True)
+    assert result["summary"]["review"] == 1, result
+    assert result["review_groups"][0]["claim_indices"] == [0]
+    assert not (tmp_path / ".roam/index.db").exists()
+    assert roam_evidence_diff(claims="-")["error_code"] == "USAGE_ERROR"
+    assert roam_evidence_diff(old_path="a", claims=str(packet))["error_code"] == "USAGE_ERROR"
+
+
+def test_changed_context_scan_failure_keeps_base_results(tmp_path, monkeypatch):
+    from roam.commands import cmd_evidence_diff as cmd
+
+    def fail(*args):
+        raise OSError("listing unavailable")
+
+    original = "<?php\nnamespace Demo;\nclass Order {\n function run() { return Tax::get() + 1; }\n}\n"
+    base, head = _claim_pair(tmp_path, monkeypatch, {"order.php": original}, {"order.php": original.replace("1", "2")})
+    rows = [{"id": "order", "citations": [dict(path="order.php", start=4, end=4)]}]
+    narrow = _screen(tmp_path, base, head, rows)
+    monkeypatch.setattr(cmd, "_changed_php_paths", fail)
+    extra = _expand_claims(tmp_path, base, head, rows)
+    assert extra["claims"] == narrow["claims"]
+    assert extra["summary"]["review"] == 1
+    assert extra["changed_context"]["state"] == "unavailable"
+    assert extra["summary"]["partial_success"] is True
+    assert extra["summary"]["git_processes"] is None
+    assert "unavailable" in extra["summary"]["verdict"]
+
+
+def test_changed_context_unchanged_inputs_skip_listing_and_validate_options(tmp_path, monkeypatch):
+    original = "<?php\nnamespace Demo;\nclass Cart {\n function run() { return 1; }\n}\n"
+    base, head = _claim_pair(tmp_path, monkeypatch, {"cart.php": original}, {"other.txt": "x"})
+    rows = [{"id": "cart", "citations": [dict(path="cart.php", start=4, end=4)]}]
+    data = _expand_claims(tmp_path, base, head, rows)
+    assert data["changed_context"]["state"] == "no_targets"
+    assert data["summary"]["git_processes"] == 2 and not data["summary"]["partial_success"]
+    assert data["summary"]["unchanged_inputs"] == 1
+    for args in (
+        ["--changed-context", "1"],
+        ["--changed-context", "33"],
+        ["--compact-claims"],
+        ["--claims", str(tmp_path / "claims.json"), "--compact-claims"],
+    ):
+        assert _invoke(*args)[0] == 2
+
+
+def test_changed_context_never_manufactures_a_unique_callee_across_snapshots(tmp_path, monkeypatch):
+    header = "<?php\nnamespace Demo;\n"
+    owner = header + "class Cart {\n function run() { return Tax::get(); }\n}\n"
+    tax = header + "class Tax {\n static function get() { return 7; }\n}\n"
+    base, head = _claim_pair(
+        tmp_path,
+        monkeypatch,
+        {"Cart.php": owner, "a.php": tax, "b.php": tax},
+        {"a.php": tax.replace("7", "8"), "b.php": tax.replace("get", "other")},
+    )
+    claims = [{"id": "total", "citations": [dict(path="Cart.php", start=4, end=4)]}]
+    result = _expand_claims(tmp_path, base, head, claims)
+    assert not result["review_groups"]
+    assert result["changed_context"]["ambiguous_targets"] == 1
+    assert result["summary"]["unresolved_php_targets"] == 1
+    assert result["summary"]["partial_success"]
+
+
+def test_changed_context_single_path_cannot_stand_in_for_a_move(tmp_path, monkeypatch):
+    header = "<?php\nnamespace Demo;\n"
+    owner = header + "class Cart {\n function run() { return Tax::get(); }\n}\n"
+    tax = header + "class Tax {\n static function get() { return 7; }\n}\n"
+    blank = header + "class EmptyClass {}\n"
+    base, head = _claim_pair(
+        tmp_path, monkeypatch, {"Cart.php": owner, "a.php": tax, "b.php": blank}, {"a.php": blank, "b.php": tax}
+    )
+    claims = [{"id": "total", "citations": [dict(path="Cart.php", start=4, end=4)]}]
+    result = _expand_claims(tmp_path, base, head, claims)
+    assert not result["review_groups"]
+    assert result["changed_context"]["unpaired_targets"] == 1
+    assert result["summary"]["unresolved_php_targets"] == 1
+    assert result["summary"]["partial_success"]

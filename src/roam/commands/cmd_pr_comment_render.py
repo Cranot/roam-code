@@ -174,11 +174,15 @@ def _section_header(verdict: str, drift: dict, baseline_age_days: int | None) ->
     return out
 
 
-def _section_scores(summary: dict, drift: dict, blast: int, ai_score: int) -> list[str]:
+def _section_scores(summary: dict, drift: dict, blast: int | None, ai_score: int) -> list[str]:
     """Single line of pipe-separated score segments."""
     blast_delta = drift.get("blast_radius_delta") or 0 if drift else 0
     ai_delta = drift.get("ai_likelihood_delta") or 0 if drift else 0
-    blast_seg = f"blast-radius **{blast}/100**" + _delta_before_after(blast, blast_delta)
+    blast_seg = "pr-risk unavailable"
+    if blast is not None:
+        blast_seg = f"pr-risk **{blast}/100**" + _delta_before_after(blast, blast_delta)
+    if summary.get("blast_radius_pct") is not None:
+        blast_seg += f" · blast radius {summary['blast_radius_pct']}%"
     ai_seg = f"ai-likelihood **{ai_score}/100**" + _delta_before_after(ai_score, ai_delta)
     rv = summary.get("rule_violations", 0)
     if drift:
@@ -198,17 +202,19 @@ def _section_drift_banner(drift: dict) -> list[str]:
     if not drift or not (drift.get("regression") or drift.get("improvement")):
         return []
     out: list[str] = []
+    delta = drift.get("blast_radius_delta")
+    risk_change = f"{delta:+d}" if delta is not None else "unavailable"
     if drift.get("regression"):
         out.append(
             "> **Regression vs previous analysis.** "
-            f"blast {drift.get('blast_radius_delta', 0):+d} · "
+            f"pr-risk {risk_change} · "
             f"ai {drift.get('ai_likelihood_delta', 0):+d} · "
             f"new violations: {drift.get('new_violation_count', 0)}."
         )
     elif drift.get("improvement"):
         out.append(
             "> **Improvement vs previous analysis.** "
-            f"blast {drift.get('blast_radius_delta', 0):+d} · "
+            f"pr-risk {risk_change} · "
             f"ai {drift.get('ai_likelihood_delta', 0):+d} · "
             f"resolved violations: {drift.get('resolved_violation_count', 0)}."
         )
@@ -387,7 +393,7 @@ def _render_github_markdown(envelope: dict, include_links: bool, baseline_age_da
     drift = envelope.get("drift") or {}
 
     verdict = summary.get("verdict") or "UNKNOWN"
-    blast = summary.get("blast_radius") or 0
+    blast = summary.get("pr_risk_score", summary.get("blast_radius"))
     ai_score = summary.get("ai_likelihood") or 0
 
     lines: list[str] = []
@@ -415,10 +421,14 @@ def _render_plain(envelope: dict) -> str:
     summary = envelope.get("summary") or {}
     rationale = envelope.get("rationale") or {}
     verdict = summary.get("verdict") or "UNKNOWN"
+    score = summary.get("pr_risk_score", summary.get("blast_radius"))
+    risk = f"pr-risk {score}/100" if score is not None else "pr-risk unavailable"
+    if summary.get("blast_radius_pct") is not None:
+        risk += f"  blast radius {summary['blast_radius_pct']}%"
     lines = [
         f"Roam Agent Review — Verdict: {verdict}",
         "",
-        f"blast-radius {summary.get('blast_radius', 0)}/100  "
+        f"{risk}  "
         f"ai-likelihood {summary.get('ai_likelihood', 0)}/100  "
         f"rule violations {summary.get('rule_violations', 0)}",
         "",

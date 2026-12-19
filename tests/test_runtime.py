@@ -751,3 +751,54 @@ class TestHotspotsEvalExecFalsePositive:
         assert any(h.get("pattern_id") == "py-eval-exec" for h in data.get("hotspots", [])), (
             "Bare eval(user_input) must still fire py-eval-exec"
         )
+
+
+@pytest.mark.parametrize("kind", ["otel", "zipkin", "jaeger"])
+def test_duration_ranks_share_one_ordering(monkeypatch, kind):
+    from roam.runtime import trace_ingest
+
+    durations = [7, 1, 4, 1, 9, 3]
+    if kind == "otel":
+        spans = [{"startTimeUnixNano": 1, "endTimeUnixNano": 1 + x * 1_000_000} for x in durations]
+        spans.append({})  # no duration, still included in the call count
+    else:
+        spans = [{"duration": x * 1000} for x in durations]
+    orders = []
+
+    def ordered(seq):
+        orders.append(tuple(seq))
+        return sorted(seq)
+
+    monkeypatch.setattr(trace_ingest, "sorted", ordered, raising=False)
+    summarize = getattr(trace_ingest, f"_summarize_{kind}_group_for_stable_upsert")
+    result = summarize(spans)
+    assert result.call_count == len(spans)
+    assert result.p50_latency_ms == 3.5
+    assert result.p99_latency_ms == pytest.approx(8.9)
+    assert orders == [tuple(durations)]
+    assert summarize([]).p50_latency_ms is None
+    assert summarize([]).p99_latency_ms is None
+
+
+def test_otel_preserves_deterministic_metadata_fallbacks():
+    from roam.runtime import trace_ingest
+
+    summarize = trace_ingest._summarize_otel_group_for_stable_upsert
+    attrs = [
+        {"key": k, "value": v}
+        for k, v in [
+            ("db.system", "postgresql"),
+            ("db.system", "mysql"),
+            ("db.statement", "select 1"),
+            ("db.statement", "delete from events"),
+        ]
+    ]
+    first = summarize([{"attributes": attrs}])
+    assert first.db_system == "mysql"
+    assert first.db_operation == first.db_statement_type == "DELETE"
+    attrs.append({"key": "db.operation", "value": "update"})
+    second = summarize([{"attributes": list(reversed(attrs))}])
+    assert second.db_operation == "UPDATE"
+    assert second.db_statement_type == "DELETE"
+    assert summarize([{}]).db_operation is None
+    assert summarize([{}]).db_statement_type is None

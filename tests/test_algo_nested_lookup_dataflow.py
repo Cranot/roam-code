@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import json
 
+import pytest
 from click.testing import CliRunner
 
 from tests.conftest import invoke_cli, parse_json_output
@@ -353,3 +354,140 @@ def test_write_without_equality_not_flagged(project_factory, monkeypatch):
             "filterAndCollect writes inside a threshold check, not a "
             f"per-iter equality. Must NOT be flagged. Got: {flagged}"
         )
+
+
+@pytest.mark.parametrize("old_version", [None, "0.9.0"], ids=["missing", "outdated"])
+def test_incremental_rebuilds_stale_math_signals(project_factory, cli_runner, monkeypatch, old_version):
+    """Same sum, different owner. Neither mtime nor an extractor stamp catches this."""
+    from roam.cli import cli
+    from roam.db.connection import open_db
+    from roam.index.indexer import Indexer
+
+    negative = (
+        _PHP_TRUE_FILTERED_LOOKUP.replace("===", "!==")
+        .replace("annualFundSummary", "annualNegative")
+        .replace("InsuranceReportController", "OtherController")
+    )
+    project = project_factory({"eq.php": _PHP_TRUE_FILTERED_LOOKUP, "ne.php": negative, "config.py": "VALUE = 1\n"})
+    monkeypatch.chdir(project)
+
+    def query(command="algo"):
+        result = cli_runner.invoke(cli, ["--json", command, "--task", "nested-lookup", "--limit", "0"])
+        assert result.exit_code == 0, result.output
+        return json.loads(result.stdout)
+
+    def locations():
+        return [row["location"] for row in query()["findings"]]
+
+    assert locations() == ["eq.php:3"]
+    with open_db() as conn:
+        notes = json.loads(conn.execute("SELECT notes FROM index_manifest ORDER BY id DESC LIMIT 1").fetchone()[0])
+        notes.pop("math_signals_version", None)
+        if old_version is not None:
+            notes["math_signals_version"] = old_version
+        conn.execute("UPDATE index_manifest SET notes = ?", (json.dumps(notes),))
+        swapped = conn.execute("UPDATE math_signals SET loop_eq_with_dependent_write=1-loop_eq_with_dependent_write")
+        assert swapped.rowcount == 2
+
+    assert locations() == ["ne.php:3"]
+    stale = query("math")
+    parsed = []
+    original = Indexer._process_single_file
+
+    def trace(self, conn, rel_path, *args, **kwargs):
+        parsed.append(rel_path)
+        return original(self, conn, rel_path, *args, **kwargs)
+
+    monkeypatch.setattr(Indexer, "_process_single_file", trace)
+    result = cli_runner.invoke(cli, ["--json", "index"])
+    assert result.exit_code == 0, result.output
+    assert locations() == ["eq.php:3"]
+    assert sorted(parsed) == ["eq.php", "ne.php"]
+    assert stale["summary"]["partial_success"]
+    assert "math signals" in stale["_meta"]["index_state_reason"]
+    assert "roam index" in stale["_meta"]["index_state_reason"]
+    assert "math signals" in stale["summary"]["verdict"]
+    assert "roam index" in stale["summary"]["verdict"]
+    assert not query()["summary"]["partial_success"]
+    parsed.clear()
+    result = cli_runner.invoke(cli, ["--json", "index"])
+    assert result.exit_code == 0, result.output
+    assert not parsed
+    assert locations() == ["eq.php:3"]
+
+
+def test_math_signal_version_controls_doctor_and_queries(project_factory, cli_runner, monkeypatch):
+    """A stamped zero can be correct. A nonzero on an old generation is still unverified."""
+    from roam.cli import cli
+    from roam.commands.cmd_doctor import _check_stale_math_signal_column
+    from roam.db.connection import open_db
+
+    project = project_factory({"app.py": "def simple():\n    return 0\n"})
+    monkeypatch.chdir(project)
+    assert _check_stale_math_signal_column()["passed"]
+    with open_db() as conn:
+        conn.execute("UPDATE math_signals SET loop_eq_with_dependent_write=1")
+        conn.execute("UPDATE index_manifest SET notes = '{}'")
+    check = _check_stale_math_signal_column()
+    assert not check["passed"]
+    assert "roam index" in check["detail"]
+    assert "version" in check["detail"]
+    for command in ["algo", "math"]:
+        result = cli_runner.invoke(cli, ["--json", command, "--task", "nested-lookup"])
+        assert result.exit_code == 0, result.output
+        data = json.loads(result.stdout)
+        assert data["summary"]["partial_success"]
+        assert "math signals" in data["_meta"]["index_state_reason"]
+        assert "math signals" in data["summary"]["verdict"]
+        assert "ran cleanly" not in data["summary"]["verdict"]
+        text = cli_runner.invoke(cli, [command, "--task", "nested-lookup"])
+        assert text.exit_code == 0, text.output
+        assert f"VERDICT: {data['summary']['verdict']}" in text.stdout
+        sarif = cli_runner.invoke(cli, ["--sarif", command, "--task", "nested-lookup"])
+        assert sarif.exit_code == 0, sarif.output
+        assert "math signals" in json.dumps(json.loads(sarif.stdout)["runs"][0]["invocations"])
+    result = cli_runner.invoke(cli, ["--json", "search", "simple"])
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout)["_meta"]["index_state"] == "fresh"
+
+    # Signal drift must never mask actual source edits or bypass strict refusal.
+    (project / "app.py").write_text("def renamed():\n    return 1\n")
+    monkeypatch.setenv("ROAM_REFUSE_STALE_INDEX", "1")
+    result = cli_runner.invoke(cli, ["--json", "algo", "--task", "nested-lookup"])
+    assert result.exit_code == 1, result.output
+    assert json.loads(result.stdout)["error_code"] == "INDEX_STALE"
+
+
+def test_math_signal_failure_retries_only_the_incomplete_file(project_factory, cli_runner, monkeypatch):
+    from roam.cli import cli
+    from roam.commands.cmd_doctor import _check_stale_math_signal_column
+    from roam.index import complexity
+
+    project = project_factory({"eq.php": _PHP_TRUE_FILTERED_LOOKUP, "good.py": "def simple(): pass\n"}, index=False)
+    monkeypatch.chdir(project)
+    visits = []
+    original = complexity.compute_and_store
+
+    def flaky(conn, file_id, tree, source):
+        visits.append(source)
+        if b"<?php" in source and visits.count(source) == 1:
+            raise RuntimeError("signal failure")
+        return original(conn, file_id, tree, source)
+
+    monkeypatch.setattr(complexity, "compute_and_store", flaky)
+    result = cli_runner.invoke(cli, ["--json", "index"])
+    assert result.exit_code == 0, result.output
+    assert len(visits) == 2
+    assert not _check_stale_math_signal_column()["passed"]
+    result = cli_runner.invoke(cli, ["--json", "algo", "--task", "nested-lookup"])
+    assert result.exit_code == 0, result.output
+    assert "incomplete" in json.loads(result.stdout)["_meta"]["index_state_reason"]
+    result = cli_runner.invoke(cli, ["--json", "index"])
+    assert result.exit_code == 0, result.output
+    assert len(visits) == 3
+    assert _check_stale_math_signal_column()["passed"]
+    result = cli_runner.invoke(cli, ["--json", "algo", "--task", "nested-lookup"])
+    assert result.exit_code == 0, result.output
+    data = json.loads(result.stdout)
+    assert not data["summary"]["partial_success"]
+    assert [row["location"] for row in data["findings"]] == ["eq.php:3"]

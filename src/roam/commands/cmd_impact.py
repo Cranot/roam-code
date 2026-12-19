@@ -7,8 +7,8 @@ import time
 import click
 
 from roam.capability import roam_capability
-from roam.commands.resolve import _parse_file_hint, ensure_index, find_symbol, symbol_not_found
-from roam.db.connection import batched_in, open_db
+from roam.commands.resolve import _parse_file_hint, ensure_index, find_symbol, symbol_candidates, symbol_not_found
+from roam.db.connection import batched_in, find_project_root, open_db
 from roam.db.queries import SYMBOL_BY_NAME, SYMBOL_BY_QUALIFIED
 
 # W607-T -- hoisted from inside ``impact()`` so monkeypatch on
@@ -87,10 +87,9 @@ def _bounded_bfs(
     Caps applied:
 
     - ``max_depth``: traversal stops past ``max_depth`` hops (None = unlimited)
-    - ``max_callers``: at each frontier, fan-out is capped at this many new
-      nodes; further siblings are dropped (None = unlimited)
-    - ``deadline``: wall-clock cutoff in ``time.monotonic()`` units; checked
-      every 1000 nodes so we don't pay the syscall on tight loops
+    - ``max_callers``: total distinct dependents retained across frontiers
+    - ``deadline``: cutoff in ``time.monotonic()`` units, checked on entry
+      and every 1000 edges, including edges to already visited nodes.
 
     Returns ``(dependents_set, hit_caller_cap, hit_depth_cap, hit_timeout)``.
     """
@@ -100,41 +99,31 @@ def _bounded_bfs(
     if deadline is not None and time.monotonic() >= deadline:
         return dependents, False, False, True
 
-    hit_caller_cap = False
-    hit_depth_cap = False
-    hit_timeout = False
-
-    # Frontier-based BFS so we can apply per-frontier fan-out caps.
-    frontier: list = [sym_id]
+    frontier = [sym_id]
     depth = 0
-    nodes_visited = 0
+    edges_seen = 0
     while frontier:
-        if max_depth is not None and depth >= int(max_depth):
-            # Frontier still has items past the depth cap — flag and bail.
-            hit_depth_cap = True
-            break
-        next_frontier: list = []
+        at_limit = max_depth is not None and depth >= max_depth
+        next_frontier = []
         for node in frontier:
             for succ in RG.successors(node):
-                if succ in dependents or succ == sym_id:
+                if deadline is not None:
+                    edges_seen += 1
+                    if edges_seen % 1000 == 0 and time.monotonic() >= deadline:
+                        return dependents, False, False, True
+                if succ == sym_id or succ in dependents:
                     continue
-                if max_callers is not None and len(dependents) >= int(max_callers):
-                    hit_caller_cap = True
-                    break
+                # A nonempty terminal frontier can contain only leaves or
+                # cycle edges. Report a cap only when it hides a new node.
+                if at_limit:
+                    return dependents, False, True, False
+                if max_callers is not None and len(dependents) >= max_callers:
+                    return dependents, True, False, False
                 dependents.add(succ)
                 next_frontier.append(succ)
-                nodes_visited += 1
-                if deadline is not None and nodes_visited % 1000 == 0:
-                    if time.monotonic() >= deadline:
-                        hit_timeout = True
-                        break
-            if hit_caller_cap or hit_timeout:
-                break
-        if hit_caller_cap or hit_timeout:
-            break
         frontier = next_frontier
         depth += 1
-    return dependents, hit_caller_cap, hit_depth_cap, hit_timeout
+    return dependents, False, False, False
 
 
 def _collect_dependents(
@@ -162,13 +151,8 @@ def _collect_dependents(
 
     state = {"hit_caller_cap": False, "hit_depth_cap": False, "hit_timeout": False}
 
-    if max_callers is None and deadline is None:
-        # Legacy fast path — preserve original semantics exactly.
-        if max_hops is None:
-            dependents = nx.descendants(RG, sym_id)
-        else:
-            lengths = nx.single_source_shortest_path_length(RG, sym_id, cutoff=int(max_hops))
-            dependents = {n for n in lengths if n != sym_id}
+    if max_hops is None and max_callers is None and deadline is None:
+        dependents = nx.descendants(RG, sym_id)
     else:
         dependents, hit_cap, hit_depth, hit_to = _bounded_bfs(
             RG, sym_id, max_depth=max_hops, max_callers=max_callers, deadline=deadline
@@ -177,7 +161,9 @@ def _collect_dependents(
         state["hit_depth_cap"] = hit_depth
         state["hit_timeout"] = hit_to
     affected_files = set()
-    direct_callers = set(RG.successors(sym_id))
+    # Intersect against adjacency in place. A capped display of one row
+    # should never allocate a set of every direct caller of a popular API.
+    direct_callers = {dep for dep in dependents if RG.has_edge(sym_id, dep)}
     by_kind: dict[str, list] = {}
 
     for dep_id in dependents:
@@ -236,20 +222,22 @@ def _uncapped_blast_total(G, RG, sym_id, own_file_path):
     own file from affected_files) so the two commands are provably reporting
     the same metric when used together for change-safety.
 
-    Returns ``(total_symbols, total_files)``. On any failure the caller's
+    Returns the symbol count and complete set of affected files. Keep this
+    set so capped-away direct files cannot reappear as indirect references.
+    On any failure the caller's
     ``_run_check`` floor handles disclosure; here we just compute.
     """
     import networkx as nx
 
     if sym_id not in RG:
-        return 0, 0
+        return 0, set()
     deps = nx.descendants(RG, sym_id)
     files: set = set()
     for d in deps:
         fp = G.nodes.get(d, {}).get("file_path")
         if fp and fp != own_file_path:
             files.add(fp)
-    return len(deps), len(files)
+    return len(deps), files
 
 
 def _find_indirect_refs(conn, sym, already_affected_files: set, *, limit: int = 50, warnings_out=None) -> list[dict]:
@@ -263,7 +251,6 @@ def _find_indirect_refs(conn, sym, already_affected_files: set, *, limit: int = 
     """
     import re as _re
     from gettext import GNUTranslations
-    from pathlib import Path as _Path
 
     name = (sym["name"] or "").strip()
     qname = (sym["qualified_name"] or "").strip()
@@ -278,17 +265,18 @@ def _find_indirect_refs(conn, sym, already_affected_files: set, *, limit: int = 
     # (qualified) OR the symbol name length to be >= 5 to filter out
     # short generic names like "id" or "url".
     candidates = []
-    if qname:
-        candidates.append(_re.escape(qname))
+    if qname and qname != name:
+        candidates.append(qname)
     if len(name) >= 5:
-        candidates.append(_re.escape(name))
+        candidates.append(name)
     if not candidates:
         return []
-    pattern = _re.compile(r"['\"](?:" + "|".join(candidates) + r")['\"]")
+    pattern = _re.compile(r"""(['"])(?:""" + "|".join(map(_re.escape, candidates)) + r")\1")
+    root = find_project_root()
 
     # Narrow to source files only (exclude tests/docs/data).
     rows = conn.execute(
-        "SELECT path FROM files WHERE COALESCE(file_role, 'source') IN ('source','config','scripts')"
+        "SELECT path FROM files WHERE COALESCE(file_role, 'source') IN ('source','config','scripts') ORDER BY path"
     ).fetchall()
     refs: list[dict] = []
     unreadable = 0
@@ -297,7 +285,7 @@ def _find_indirect_refs(conn, sym, already_affected_files: set, *, limit: int = 
         rel = (r["path"] or "").replace("\\", "/")
         if rel == own_file or rel in affected_norm:
             continue
-        full = _Path(rel)
+        full = root / rel
         try:
             if not full.is_file():
                 raise OSError("Indexed path is unavailable")
@@ -314,8 +302,15 @@ def _find_indirect_refs(conn, sym, already_affected_files: set, *, limit: int = 
             if not first_error:
                 first_error = f"{type(exc).__name__}:{rel}"
             continue
+        # A quoted match requires the literal itself. Check after decoding
+        # so an unreadable file still contributes to the warning count.
+        if not any(candidate in text for candidate in candidates):
+            continue
+        line_no = 1
+        previous = 0
         for m in pattern.finditer(text):
-            line_no = text.count("\n", 0, m.start()) + 1
+            line_no += text.count("\n", previous, m.start())
+            previous = m.start()
             refs.append({"file": rel, "line": line_no, "match": m.group(0)})
             if len(refs) >= limit:
                 break
@@ -390,14 +385,7 @@ def _impact_target(conn, name):
     count = rows[0]["match_count"]
     if count == 1:
         return dict(rows[0]), [], 0
-    return (
-        None,
-        [
-            {"symbol": f"{row['file_path']}:{row['qualified_name'] or row['name']}", "line": row["line_start"]}
-            for row in rows
-        ],
-        count,
-    )
+    return None, symbol_candidates(rows), count
 
 
 @roam_capability(
@@ -427,7 +415,7 @@ def _impact_target(conn, name):
     type=int,
     default=None,
     help=(
-        "bound the BFS at N hops (legacy alias for --depth). "
+        "limit displayed dependents to N hops (legacy alias for --depth). "
         "``--hops 1`` mirrors ``roam uses``; ``--hops 2`` shows callers "
         "of callers; useful to scope a refactor to a controlled radius."
     ),
@@ -450,7 +438,7 @@ def _impact_target(conn, name):
     default=100,
     show_default=True,
     help=(
-        "cap total fan-out at N callers. When exceeded, the envelope sets "
+        "display up to N dependents with full totals. When exceeded, the envelope sets "
         "``truncated: true`` and ``partial_success: true``; the first N "
         "callers are returned."
     ),
@@ -461,8 +449,8 @@ def _impact_target(conn, name):
     default=30.0,
     show_default=True,
     help=(
-        "graceful wall-clock cap in seconds. On hit, returns what we have "
-        "with ``state: timeout`` + ``partial_success: true``."
+        "time budget in seconds for the displayed traversal. Full totals, "
+        "ranking and indirect references may require additional time."
     ),
 )
 @click.pass_context
@@ -748,13 +736,15 @@ def impact_cmd(ctx, name, hops, depth, max_callers, timeout):
             verdict = f"Symbol '{name}' exists in the index but is not in the dependency graph."
             if resolution_tier == "fuzzy":
                 verdict = f"{verdict} [fuzzy resolution -- target '{sym['qualified_name'] or sym['name']}' may not be what you meant]"
-            verdict = f"{verdict} (risk_level {_ngraph_canonical})"
+            if _w607t_warnings_out:
+                verdict = f"Dependency graph unavailable for '{name}'. Impact was not measured."
             tip = f"Run `roam index` to rebuild the graph, or use `roam symbol {name}` to view raw symbol data."
             _ng_summary: dict = {
                 "verdict": verdict,
                 "affected_symbols": 0,
                 "affected_files": 0,
                 "in_graph": False,
+                "risk_classification": "unknown",
                 "risk_level_canonical": _ngraph_canonical,
                 "risk_rank": risk_rank(_ngraph_canonical),
                 # W331: stamp definitions so MCP consumers see the
@@ -773,6 +763,7 @@ def impact_cmd(ctx, name, hops, depth, max_callers, timeout):
                 "direct_dependents": {},
                 "affected_file_list": [],
                 "indirect_refs": [],
+                "risk_classification": "unknown",
                 "risk_level_canonical": _ngraph_canonical,
                 "risk_rank": risk_rank(_ngraph_canonical),
                 **resolution_block,
@@ -834,15 +825,15 @@ def impact_cmd(ctx, name, hops, depth, max_callers, timeout):
         # W607-T -- _collect_dependents composes BFS + sf-test SQL lookups,
         # either of which can raise on a corrupted edge row or SQL-shape
         # regression. Floor to the same 6-tuple shape downstream consumers
-        # expect (empty sets + clean BFS state) so the success path still
-        # emits a leaf-style envelope with the marker attached.
+        # expect. Keep a failure sentinel so an empty floor cannot become
+        # a successful leaf result when the independent full pass fails.
         _collect_floor = (
             set(),  # dependents
             set(),  # affected_files
             set(),  # direct_callers
             {},  # by_kind
             set(),  # sf_test_files
-            {"hit_caller_cap": False, "hit_depth_cap": False, "hit_timeout": False},
+            {"hit_caller_cap": False, "hit_depth_cap": False, "hit_timeout": False, "failed": True},
         )
         (
             dependents,
@@ -873,33 +864,34 @@ def impact_cmd(ctx, name, hops, depth, max_callers, timeout):
         else:
             run_state = "ok"
 
-        # W335/W342 Pattern-3a — HONEST UNCAPPED TOTAL. The BFS above is
-        # bounded by ``--depth`` / ``--max-callers`` / ``--timeout`` so the
-        # ``dependents`` SET (and every displayed list derived from it) stays
-        # response-size-safe. But the reported COUNT must agree with
-        # ``preflight``'s blast-radius gate, which runs the FULL transitive
-        # ``nx.descendants`` reverse-reachability. Compute that uncapped total
-        # here using the IDENTICAL computation preflight uses
-        # (cmd_preflight._check_blast_radius) so the two commands are provably
-        # reporting the same metric for the same target. The verdict + summary
-        # counts below reflect this TRUE total; only the listed dependents stay
-        # capped. ``cap_applied`` makes the truncation LOUD (Pattern-1 variant-D
-        # lineage disclosure) instead of silently contradicting preflight.
+        # A complete BFS is the full reverse closure. Count it once, excluding
+        # only the target's own file. A cap, timeout or collection failure
+        # needs the independent full pass to retain preflight count parity.
         own_file_path = sym["file_path"]
-        total_symbols, total_files = _run_check(
-            "blast_total",
-            _uncapped_blast_total,
-            G,
-            RG,
-            sym_id,
-            own_file_path,
-            default=(len(dependents), len(affected_files)),
-        )
-        # Floor: the uncapped total can never be SMALLER than what the bounded
-        # BFS already reached (a depth/caller cap only ever drops dependents).
-        # If the uncapped pass floored (raise -> default), keep it consistent.
-        total_symbols = max(total_symbols, len(dependents))
-        total_files = max(total_files, len(affected_files))
+        affected_files.discard(own_file_path)
+        total_symbols, total_files = len(dependents), len(affected_files)
+        graph_files = affected_files
+        collection_failed = bfs_state.get("failed", False)
+        total_scope = "exact"
+        if truncated or collection_failed:
+            totals = _run_check(
+                "blast_total",
+                _uncapped_blast_total,
+                G,
+                RG,
+                sym_id,
+                own_file_path,
+            )
+            if totals is None:
+                total_scope = "unknown" if collection_failed else "lower_bound"
+                truncated = True
+                run_state = "incomplete"
+            else:
+                total_symbols, graph_files = totals
+                total_files = len(graph_files)
+                if collection_failed:
+                    run_state = "incomplete"
+                    truncated = True
         displayed_symbols = len(dependents)
         displayed_files = len(affected_files)
         cap_applied = total_symbols > displayed_symbols or total_files > displayed_files
@@ -915,26 +907,53 @@ def impact_cmd(ctx, name, hops, depth, max_callers, timeout):
             try:
                 from roam.graph.pagerank import personalized_pagerank
 
-                ppr = personalized_pagerank(RG, {sym_id: 1.0}, alpha=0.85)
+                ppr = _run_check(
+                    "personalized_pagerank", personalized_pagerank, RG, {sym_id: 1.0}, alpha=0.85, default={}
+                )
             except ImportError as _exc:
                 from roam.observability import log_swallowed
 
                 log_swallowed("cmd_impact:personalized_pagerank", _exc)
 
-        if not dependents and not truncated and not total_symbols:
+        # A graph leaf may still be dispatched through a string registry
+        # (including Roam's own CLI), or have convention-only Apex tests.
+        # Request one extra site so exactly 50 matches remain complete.
+        indirect_limit = 50
+        indirect_refs = _run_check(
+            "indirect_refs",
+            _find_indirect_refs,
+            conn,
+            sym,
+            graph_files,
+            limit=indirect_limit + 1,
+            warnings_out=_w607t_warnings_out,
+            default=[],
+        )
+        registry_warnings = [w for w in _w607t_warnings_out if w.startswith("impact_indirect_refs_failed:")]
+        indirect_truncated = len(indirect_refs) > indirect_limit
+        if indirect_truncated:
+            indirect_refs = indirect_refs[:indirect_limit]
+            truncated = True
+            if run_state == "ok":
+                run_state = "indirect_ref_cap"
+        if not total_symbols and indirect_refs and run_state == "ok":
+            run_state = "indirect_only"
+        if not dependents and not truncated and not total_symbols and not indirect_refs and not sf_test_files:
             # W641-followup-A — canonical risk-LEVEL projection. A leaf
             # symbol with zero dependents is the safest possible state:
             # canonical rank "low" (W631 floor). Augment the verdict with
             # the canonical bucket per LAW 6 (verdict line works standalone).
             _no_dep_canonical = normalize_risk_level("low") or "low"
             no_dep_verdict = f"no dependents found in the index (risk_level {_no_dep_canonical})"
+            if registry_warnings:
+                no_dep_verdict = "No indexed dependents. Indirect reference scan incomplete."
             if resolution_tier == "fuzzy":
                 no_dep_verdict = f"{no_dep_verdict} [fuzzy resolution -- target '{sym['qualified_name'] or sym['name']}' may not be what you meant]"
             _nd_summary: dict = {
                 "verdict": no_dep_verdict,
                 "affected_symbols": 0,
                 "affected_files": 0,
-                "state": "no_dependents",
+                "state": "incomplete" if registry_warnings else "no_dependents",
                 "risk_level_canonical": _no_dep_canonical,
                 "risk_rank": risk_rank(_no_dep_canonical),
                 # W331: even on the leaf-symbol path the consumer
@@ -946,6 +965,8 @@ def impact_cmd(ctx, name, hops, depth, max_callers, timeout):
                 # W1242 — Pattern-2 variant-D resolution disclosure.
                 **resolution_block,
             }
+            if registry_warnings:
+                _nd_summary["risk_classification"] = "unknown"
             _nd_kwargs: dict = {
                 "budget": token_budget,
                 "summary": _nd_summary,
@@ -958,6 +979,8 @@ def impact_cmd(ctx, name, hops, depth, max_callers, timeout):
                 "risk_rank": risk_rank(_no_dep_canonical),
                 **resolution_block,
             }
+            if registry_warnings:
+                _nd_kwargs["risk_classification"] = "unknown"
             # W607-T -- surface substrate-CALL markers on the leaf path.
             # Empty bucket -> byte-identical envelope. Non-empty bucket ->
             # warnings_out at top-level AND summary mirror, plus
@@ -997,13 +1020,18 @@ def impact_cmd(ctx, name, hops, depth, max_callers, timeout):
                 no_dep_env = json_envelope("impact", **_nd_kwargs)
             if sarif_mode:
                 # W1165: SARIF projection for CI / GitHub Code Scanning.
-                from roam.output.sarif import impact_to_sarif, write_sarif
+                from roam.output.sarif import impact_to_sarif, with_sarif_disclosures, write_sarif
 
-                click.echo(write_sarif(impact_to_sarif(no_dep_env)))
+                report = impact_to_sarif(no_dep_env)
+                if registry_warnings:
+                    report = with_sarif_disclosures(report, [no_dep_verdict])
+                click.echo(write_sarif(report))
             elif json_mode:
                 click.echo(to_json(no_dep_env))
             else:
                 click.echo(f"VERDICT: {no_dep_verdict}")
+                for warning in registry_warnings:
+                    click.echo(f"Indirect reference scan incomplete. {warning}", err=True)
             return
 
         # W607-BB — wrap the weighted_impact rollup compute. This is the
@@ -1024,26 +1052,6 @@ def impact_cmd(ctx, name, hops, depth, max_callers, timeout):
             default=0.0,
         )
 
-        # dispatch-via-registry detection. roam's call graph
-        # only sees direct calls; consumers that route through string
-        # lookup tables (cli ``_COMMANDS``, ask recipe registry, plugin
-        # entry points) are invisible. Scan source files for string
-        # literals matching this symbol's name and qualified name to
-        # surface those callsites as ``indirect_refs``.
-        #
-        # W607-T -- the registry scan walks every source-file row + reads
-        # disk; OSError / sqlite3.OperationalError can raise here.
-        # Floor to an empty list so the envelope still emits cleanly with
-        # the marker attached.
-        indirect_refs = _run_check(
-            "indirect_refs",
-            _find_indirect_refs,
-            conn,
-            sym,
-            affected_files,
-            warnings_out=_w607t_warnings_out,
-            default=[],
-        )
         # W607-T -- the verdict synthesis is the only purely-arithmetic
         # substrate here, but a corrupted graph (len(G) == 0 while
         # dependents is non-empty) would still emit a usable verdict --
@@ -1059,7 +1067,11 @@ def impact_cmd(ctx, name, hops, depth, max_callers, timeout):
             affected_files_count=total_files,
             default=("Impact verdict unavailable", 0.0),
         )
-        if cap_applied:
+        if total_scope != "exact":
+            verdict = f"Impact total unavailable — {displayed_symbols} dependent symbols observed"
+        elif collection_failed:
+            verdict += " — dependent listings unavailable"
+        elif cap_applied:
             # W335/W342 Pattern-3a — the verdict COUNT above is the honest
             # uncapped total (agrees with preflight); the LISTED dependents are
             # capped for response size. Disclose the display cap LOUDLY so an
@@ -1075,8 +1087,9 @@ def impact_cmd(ctx, name, hops, depth, max_callers, timeout):
                 _limit_notes.append(f"max-callers={effective_max_callers}")
                 _raise_flags.append("--max-callers")
             if bfs_state["hit_depth_cap"]:
-                _limit_notes.append(f"depth={effective_depth}")
-                _raise_flags.append("--depth")
+                flag = "hops" if hops is not None else "depth"
+                _limit_notes.append(f"{flag}={effective_depth}")
+                _raise_flags.append(f"--{flag}")
             _cap_cause = f" ({', '.join(_limit_notes)})" if _limit_notes else ""
             # Name the exact flag(s) that capped the display so the next step is
             # executable (CONSTRAINT 12, LAW 2). Falls back to --max-callers.
@@ -1085,6 +1098,12 @@ def impact_cmd(ctx, name, hops, depth, max_callers, timeout):
                 f"{verdict} — listing {displayed_symbols} of {total_symbols} affected symbols"
                 f"{_cap_cause}; raise {_raise} to list more"
             )
+        if indirect_truncated:
+            verdict += f" — showing the first {indirect_limit} indirect reference candidates"
+        elif not total_symbols and indirect_refs:
+            verdict += f" — review {len(indirect_refs)} indirect reference site(s)"
+        if not total_symbols and sf_test_files:
+            verdict += f" — review {len(sf_test_files)} Salesforce convention test(s)"
         # W1242 — Pattern-2 variant-D: surface fuzzy-resolution in the verdict
         # so text-only consumers see the degradation. The exact target the
         # resolver landed on goes into the suffix so an agent can decide to
@@ -1142,19 +1161,30 @@ def impact_cmd(ctx, name, hops, depth, max_callers, timeout):
         # Verdict augmentation per LAW 6 (line works standalone): append the
         # canonical risk_level in a closed-enum parenthesis so a consumer
         # parsing only the verdict string sees the canonical bucket directly.
-        verdict = f"{verdict} (risk_level {risk_level_canonical})"
+        if total_scope != "exact" or any(
+            marker.startswith(("impact_risk_normalize_failed:", "impact_verdict_synthesis_failed:"))
+            for marker in _w607t_warnings_out + _w607bb_warnings_out
+        ):
+            _risk_classification_state = "unknown"
+        if _risk_classification_state == "classified":
+            verdict = f"{verdict} (risk_level {risk_level_canonical})"
+        else:
+            verdict += " (risk classification unknown)"
 
         # Build the full envelope so we can both auto-log and emit it.
         # Look up global PageRank for dependent symbols (used in JSON path and
         # in text-mode "Affected files" ranking).
-        global_pr: dict[int, float] = {}
-        try:
-            pr_rows = conn.execute("SELECT symbol_id, pagerank FROM graph_metrics").fetchall()
-            global_pr = {r["symbol_id"]: r["pagerank"] for r in pr_rows}
-        except Exception as _exc:  # noqa: BLE001 — defensive
-            from roam.observability import log_swallowed
-
-            log_swallowed("cmd_impact:global_pagerank", _exc)
+        global_pr = {}
+        if affected_files:
+            pr_rows = _run_check(
+                "global_pagerank",
+                batched_in,
+                conn,
+                "SELECT symbol_id, pagerank FROM graph_metrics WHERE symbol_id IN ({ph})",
+                dependents,
+                default=[],
+            )
+            global_pr = {r["symbol_id"]: r["pagerank"] for r in pr_rows if r["pagerank"] is not None}
 
         json_deps = {ek: [{"name": i[1], "kind": i[0], "file": i[2]} for i in items] for ek, items in by_kind.items()}
         # Build affected file list with importance scores.
@@ -1163,8 +1193,10 @@ def impact_cmd(ctx, name, hops, depth, max_callers, timeout):
         for dep_id in dependents:
             node = G.nodes.get(dep_id, {})
             fp = node.get("file_path", "?")
+            if fp not in affected_files:
+                continue
             pr_val = global_pr.get(dep_id, ppr.get(dep_id, 0.0))
-            if pr_val > file_importance.get(fp, 0.0):
+            if isinstance(pr_val, (int, float)) and pr_val > file_importance.get(fp, 0.0):
                 file_importance[fp] = pr_val
 
         affected_file_dicts = [
@@ -1187,7 +1219,23 @@ def impact_cmd(ctx, name, hops, depth, max_callers, timeout):
         # (Pattern-1 variant-D lineage disclosure) so a consumer comparing
         # impact↔preflight sees the same number AND knows the listed subset is
         # capped. Stamped on both summary and top-level for either reader.
+        metric = (
+            BLAST_RADIUS_AFFECTED_TOTAL
+            if total_scope == "exact"
+            else "Displayed dependents only. Full reverse reachability unavailable."
+        )
+        weight_scope = "displayed" if cap_applied or total_scope == "lower_bound" else "full"
+        if (
+            (total_symbols and not ppr)
+            or total_scope == "unknown"
+            or any(m.startswith("impact_weighted_impact_failed:") for m in _w607bb_warnings_out)
+        ):
+            weight_scope = "unavailable"
         _cap_block: dict = {
+            "total_scope": total_scope,
+            "weighted_impact_scope": weight_scope,
+            "risk_classification": _risk_classification_state,
+            "indirect_refs_truncated": indirect_truncated,
             "affected_symbols_total": total_symbols,
             "affected_files_total": total_files,
             "cap_applied": cap_applied,
@@ -1240,7 +1288,7 @@ def impact_cmd(ctx, name, hops, depth, max_callers, timeout):
             # W335/W342 Pattern-3a — name the EXACT computation behind the
             # uncapped totals so impact↔preflight are provably the same
             # metric. Both run nx.descendants over the reverse graph.
-            "affected_metric_definition": BLAST_RADIUS_AFFECTED_TOTAL,
+            "affected_metric_definition": metric,
             "weighted_impact_definition": WEIGHTED_IMPACT_DEFINITION,
             "reach_pct_definition": REACH_PCT_DEFINITION,
             # W1242 — Pattern-2 variant-D resolution disclosure. The
@@ -1257,7 +1305,7 @@ def impact_cmd(ctx, name, hops, depth, max_callers, timeout):
             "affected_symbols": total_symbols,
             "affected_files": total_files,
             **_cap_block,
-            "affected_metric_definition": BLAST_RADIUS_AFFECTED_TOTAL,
+            "affected_metric_definition": metric,
             "weighted_impact": round(weighted_impact, 6),
             "reach_pct": round(reach_pct, 1),
             # W641-followup-A — top-level mirror of summary.risk_level_canonical
@@ -1357,13 +1405,14 @@ def impact_cmd(ctx, name, hops, depth, max_callers, timeout):
             return
 
         click.echo(f"VERDICT: {verdict}\n")
-        for warning in _w607t_warnings_out:
-            if warning.startswith("impact_indirect_refs_failed:"):
-                click.echo(f"Indirect reference scan incomplete. {warning}", err=True)
+        for warning in registry_warnings:
+            click.echo(f"Indirect reference scan incomplete. {warning}", err=True)
         # W335/W342 Pattern-3a — report the HONEST uncapped totals (agree with
         # preflight) and disclose the display cap so the counts never silently
         # contradict the peer command. "100 of 1847 affected symbols (capped)".
-        if cap_applied:
+        if total_scope != "exact":
+            click.echo(f"Observed symbols: {displayed_symbols}  Observed files: {displayed_files}")
+        elif cap_applied:
             click.echo(
                 f"Affected symbols: {displayed_symbols} of {total_symbols} (capped)  "
                 f"Affected files: {displayed_files} of {total_files} (capped)"
@@ -1387,27 +1436,9 @@ def impact_cmd(ctx, name, hops, depth, max_callers, timeout):
                 click.echo(f"(+{len(dependents) - len(direct_callers)} transitive dependents)")
 
         if affected_files:
-            # 12.13 — rank files by max-dependent PageRank instead of
-            # alphabetically. The user reading "Affected files" wants
-            # to know which files matter most — alphabetical order
-            # surfaced ``benchmarks/`` and ``bench-repos/`` ahead of
-            # the actually-important ``src/roam/cli.py`` for queries
-            # against this repo. PageRank-ranked top-20 puts the
-            # impactful files first; the rest are cut by the +N more
-            # tail.
-            try:
-                from roam.graph.pagerank import compute_pagerank
-
-                _global_pr = compute_pagerank(G)
-            except ImportError:
-                _global_pr = {}
-            _file_pr: dict[str, float] = {}
-            for dep_id in dependents:
-                fp = G.nodes.get(dep_id, {}).get("file_path", "?")
-                pr_val = _global_pr.get(dep_id, 0.0)
-                if pr_val > _file_pr.get(fp, 0.0):
-                    _file_pr[fp] = pr_val
-            ranked_files = sorted(affected_files, key=lambda fp: -_file_pr.get(fp, 0.0))
+            # Reuse the same indexed importance as JSON. Break ties by
+            # path so a different hash seed cannot reshuffle the top 20.
+            ranked_files = sorted(affected_files, key=lambda fp: (-file_importance.get(fp, 0.0), fp))
             # W335/W342 — show displayed/total when the BFS cap dropped files.
             _files_hdr = f"{len(affected_files)} of {total_files} (capped)" if cap_applied else str(len(affected_files))
             click.echo(f"\nAffected files ({_files_hdr} — ranked by impact):")

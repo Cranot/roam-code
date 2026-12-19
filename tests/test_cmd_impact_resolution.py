@@ -432,3 +432,189 @@ def test_unresolved_sets_resolution_unresolved(cli_runner, resolution_project, m
     assert data["partial_success"] is True
     assert data["summary"]["resolution"] == "unresolved"
     assert "not found" in data["summary"]["verdict"].lower()
+
+
+def test_indirect_refs_filter_literals_and_count_each_prefix_once(tmp_path, monkeypatch):
+    from sqlite3 import Row, connect
+
+    from roam.commands.cmd_impact import _find_indirect_refs
+
+    monkeypatch.chdir(tmp_path)
+    checked = []
+    counted = []
+
+    class Source(str):
+        def __contains__(self, value):
+            checked.append(value)
+            return super().__contains__(value)
+
+        def count(self, sub, start, end):
+            counted.append((start, end))
+            return super().count(sub, start, end)
+
+    text = {
+        "miss.py": "'unrelated'\n",
+        "bare.py": "unquoted\n'foo+bar'\n'foobar'\n\"foo+bar\" 'foo+bar'\n",
+        "qualified.py": "\n'pkg.other'\n",
+    }
+    for path in text:
+        Path(path).touch()
+    monkeypatch.setattr(Path, "read_text", lambda self, **kwargs: Source(text[self.name]))
+    conn = connect(":memory:")
+    try:
+        conn.row_factory = Row
+        conn.execute("CREATE TABLE files (path TEXT, file_role TEXT)")
+        conn.executemany("INSERT INTO files VALUES (?, 'source')", [(p,) for p in text])
+        sym = {"name": "foo+bar", "qualified_name": "pkg.other", "file_path": "own.py"}
+        refs = _find_indirect_refs(conn, sym, set())
+        assert [(r["file"], r["line"]) for r in refs] == [
+            ("bare.py", 2),
+            ("bare.py", 4),
+            ("bare.py", 4),
+            ("qualified.py", 2),
+        ]
+        assert set(checked) == {"foo+bar", "pkg.other"}
+        assert counted[1][0] == counted[0][1] > 0
+        assert counted[2][0] == counted[1][1]
+        assert counted[3][0] == 0
+        assert _find_indirect_refs(conn, sym, set(), limit=2) == refs[:2]
+        assert _find_indirect_refs(conn, sym, {"bare.py"}) == refs[3:]
+        sym["name"] = "id"
+        assert _find_indirect_refs(conn, sym, set()) == refs[3:]
+        sym["qualified_name"] = ""
+        assert _find_indirect_refs(conn, sym, set()) == []
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("size", [50, 51])
+def test_impact_indirect_scan_uses_repo_root_and_reports_omitted_matches(cli_runner, project_factory, size):
+    project = project_factory(
+        {
+            "src/core.py": "def payment_event(): pass\ndef run(): payment_event()\n",
+            "registry.py": "EVENTS = [\n" + "    'payment_event',\n" * size + "]\n",
+        }
+    )
+    for cwd in (project / "src", project):
+        data = parse_json_output(invoke_cli(cli_runner, ["impact", "payment_event"], cwd=cwd, json_mode=True))
+        assert [(r["file"], r["line"]) for r in data["indirect_refs"]] == [("registry.py", i) for i in range(2, 52)]
+        assert "warnings_out" not in data
+        for result in (data, data["summary"]):
+            assert result["total"] == result["displayed"] == 1
+            assert result["cap_applied"] is False
+            assert result["partial_success"] is result["truncated"] is (size > 50)
+            assert result["indirect_refs_truncated"] is (size > 50)
+        if size > 50:
+            assert "50" in data["summary"]["verdict"]
+            assert data["summary"]["state"] == "indirect_ref_cap"
+
+
+def test_impact_indirect_scan_ignores_short_unqualified_and_mismatched_quotes(tmp_path, monkeypatch):
+    from sqlite3 import Row, connect
+
+    from roam.commands.cmd_impact import _find_indirect_refs
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "registry.py").write_text("""'id' 'event_name" "event_name' "event_name" 'Pkg.id'""")
+    conn = connect(":memory:")
+    try:
+        conn.row_factory = Row
+        conn.executescript(
+            "CREATE TABLE files (path TEXT, file_role TEXT); INSERT INTO files VALUES ('registry.py','source');"
+        )
+        sym = {"name": "id", "qualified_name": "id", "file_path": "own.py"}
+        assert not _find_indirect_refs(conn, sym, set())
+        sym["qualified_name"] = "Pkg.id"
+        assert [r["match"] for r in _find_indirect_refs(conn, sym, set())] == ["'Pkg.id'"]
+        sym.update(name="event_name", qualified_name="event_name")
+        assert [r["match"] for r in _find_indirect_refs(conn, sym, set())] == ['"event_name"']
+    finally:
+        conn.close()
+
+
+def test_impact_leaf_keeps_string_dispatch_candidates_without_graph_edges(cli_runner, project_factory):
+    import json
+
+    project = project_factory(
+        {
+            "handler.py": "def dispatch_invoice(): pass\n",
+            "registry.py": "COMMANDS = {\n    'invoice': ('handler', 'dispatch_invoice'),\n}\n",
+        }
+    )
+    cmd = ["impact", "handler.py:dispatch_invoice"]
+    data = parse_json_output(invoke_cli(cli_runner, cmd, cwd=project, json_mode=True))
+    assert data["affected_symbols"] == data["affected_files"] == 0
+    assert data["direct_dependents"] == {}
+    assert data["indirect_refs"] == [{"file": "registry.py", "line": 2, "match": "'dispatch_invoice'"}]
+    assert data["summary"]["state"] == "indirect_only"
+    assert "1 indirect" in data["summary"]["verdict"]
+    assert not data["partial_success"]
+    text = invoke_cli(cli_runner, cmd, cwd=project).output
+    assert "1 indirect" in text
+    sarif = invoke_cli(cli_runner, ["--sarif", *cmd], cwd=project)
+    findings = json.loads(sarif.stdout)["runs"][0]["results"]
+    assert [row["ruleId"] for row in findings] == ["impact/indirect-ref"]
+    assert findings[0]["locations"][0]["physicalLocation"]["region"]["startLine"] == 2
+
+
+def test_impact_leaf_keeps_its_salesforce_convention_tests(cli_runner, project_factory):
+    project = project_factory(
+        {
+            "BatchJob.cls": "public class BatchJob {}",
+            "BatchJobTest.cls": "@isTest private class BatchJobTest {}",
+        }
+    )
+    data = parse_json_output(invoke_cli(cli_runner, ["impact", "BatchJob"], cwd=project, json_mode=True))
+    assert data["affected_symbols"] == data["affected_files"] == 0
+    assert data["sf_convention_tests"] == ["BatchJobTest.cls"]
+    assert data["summary"]["sf_convention_tests"] == 1
+
+
+@pytest.mark.parametrize("failure", ["unreadable", "failed", "none"])
+def test_leaf_impact_discloses_incomplete_registry_scan(cli_runner, project_factory, monkeypatch, failure):
+    from roam.commands import cmd_impact
+
+    project = project_factory(
+        {
+            "core.py": "def dispatch_invoice(): pass\n",
+            "unrelated.py": "def helper(): pass\n",
+        }
+    )
+    if failure == "unreadable":
+        read = Path.read_text
+
+        def guarded(self, *args, **kwargs):
+            if self.name == "unrelated.py":
+                raise OSError("fixture unreadable")
+            return read(self, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "read_text", guarded)
+    elif failure == "failed":
+
+        def unavailable(*args, **kwargs):
+            raise RuntimeError("fixture scan failed")
+
+        monkeypatch.setattr(cmd_impact, "_find_indirect_refs", unavailable)
+
+    cmd = ["impact", "dispatch_invoice"]
+    data = parse_json_output(invoke_cli(cli_runner, cmd, cwd=project, json_mode=True))
+    text = invoke_cli(cli_runner, cmd, cwd=project)
+    summary = data["summary"]
+    assert summary["affected_symbols"] == 0
+    assert summary["partial_success"] is data["partial_success"] is (failure != "none")
+    if failure != "none":
+        import json
+
+        report = invoke_cli(cli_runner, ["--sarif", *cmd], cwd=project)
+        notes = json.loads(report.stdout)["runs"][0]["invocations"][0]["toolExecutionNotifications"]
+        assert any("indirect reference scan incomplete" in note["message"]["text"].lower() for note in notes)
+    if failure == "none":
+        assert "no dependents" in summary["verdict"]
+        assert "incomplete" not in text.stdout.lower()
+        assert "impact_indirect_refs_failed" not in text.stderr
+    else:
+        assert "indirect reference scan incomplete" in summary["verdict"].lower()
+        assert "risk_level low" not in summary["verdict"]
+        assert "indirect reference scan incomplete" in text.stdout.lower()
+        assert "impact_indirect_refs_failed" in text.stderr
+        assert data["warnings_out"] == summary["warnings_out"]

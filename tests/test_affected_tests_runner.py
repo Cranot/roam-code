@@ -229,6 +229,108 @@ def test_imported_project_root_reader_is_a_candidate(project_factory, cli_runner
     assert d["test_files"] == ["test_reader.py"]
 
 
+def test_directory_reader_reaches_cli_without_literal_filename(project_factory, cli_runner):
+    root = project_factory(
+        {
+            "lib/jobs/weekly.py": "def price(): return 10\n",
+            "lib/utils.py": "def price(): return 15\n",
+            "tests/test_contract.py": (
+                "from pathlib import Path\n"
+                "def test_sources():\n"
+                "    directory = Path(__file__).resolve().parents[1] / 'lib' / 'jobs'\n"
+                "    for item in sorted(directory.rglob('*.py')):\n"
+                "        try:\n"
+                "            assert 'return 99' not in item.read_text(encoding='utf-8')\n"
+                "        except UnicodeError:\n"
+                "            continue\n"
+            ),
+            "tests/test_other.py": (
+                "from pathlib import Path\n"
+                "def test_names():\n"
+                "    for item in Path('lib/jobs').rglob('*.py'):\n"
+                "        assert item.name\n"
+            ),
+        }
+    )
+
+    def inputs(path):
+        result = invoke_cli(cli_runner, ["--json", "affected-tests", path], cwd=root)
+        assert result.exit_code == 0, result.stdout
+        data = json.loads(result.stdout)
+        return [(r["file"], r["via"]) for r in data["tests"] if r["kind"] == "FILE_INPUT"]
+
+    assert inputs("lib/jobs/weekly.py") == [("tests/test_contract.py", "lib/jobs/weekly.py")]
+    assert inputs("lib/utils.py") == []
+
+
+@pytest.mark.parametrize(
+    ("iterator", "want"),
+    [
+        ("src.glob('*.py')", {"lib/tax.py"}),
+        ("src.glob('**/*.py')", {"lib/tax.py", "lib/jobs/pay.py"}),
+        ("sorted(src.rglob('p*.py'))", {"lib/jobs/pay.py"}),
+        ("src.rglob(pattern)", set()),
+        ("another.rglob('*.py')", set()),
+        ("src.glob('../*.py')", set()),
+    ],
+)
+def test_directory_reader_matches_path_segments_and_literals(iterator, want):
+    from roam.commands.cmd_affected_tests import _python_file_inputs
+
+    source = (
+        "from helpers import repo_root\n"
+        "def test_tree(another, pattern):\n"
+        "    src = repo_root() / 'lib'\n"
+        f"    for item in {iterator}:\n"
+        "        assert item.read_bytes()\n"
+    )
+    targets = {"lib/tax.py", "lib/jobs/pay.py", "lib/pay.txt", "lib2/pay.py", "pay.py"}
+    assert _python_file_inputs(source, "tests/test_tree.py", targets) == want
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "item = fixture\nitem.read_text()",
+        "def unrelated(item): item.read_text()",
+        "assert [item.read_text() for item in other]",
+        "assert fixture.read_text()",
+        "match fixture:\n    case item: item.read_text()",
+        "match fixture:\n    case [*item]: item.read_text()",
+        "match fixture:\n    case {**item}: item.read_text()",
+        "for item in other: item.read_text()",
+        "if cond: item = fixture\nitem.read_text()",
+    ],
+)
+def test_directory_reader_requires_the_same_receiver(body):
+    from textwrap import indent
+
+    from roam.commands.cmd_affected_tests import _python_file_inputs
+
+    source = "from pathlib import Path\nfor item in Path('lib').rglob('*.py'):\n" + indent(body, "    ")
+    assert not _python_file_inputs(source, "tests/test_tree.py", {"lib/tax.py"})
+
+
+def test_directory_reader_tracks_shadowing_and_conditional_scope(tmp_path):
+    from roam.commands.cmd_affected_tests import _python_file_inputs
+
+    def files(body):
+        source = "from pathlib import Path\n" + body
+        return _python_file_inputs(source, "tests/test_reads.py", {"lib/tax.py"})
+
+    for prefix in ("def sorted(items): return []\n", "from other import sorted\n"):
+        assert not files(prefix + "for p in sorted(Path('lib').glob('*.py')): p.read_bytes()")
+    assert not files("def test_scan(sorted):\n    for p in sorted(Path('lib').glob('*.py')): p.read_bytes()")
+    assert files(
+        "if available:\n    try:\n        for p in Path('lib').glob('*.py'): p.read_bytes()\n"
+        "    except OSError: raise\n"
+    ) == {"lib/tax.py"}
+    assert not files("src = Path('lib')\nif enabled:\n    src = fixture\n    for p in src.glob('*.py'): p.read_text()")
+    (tmp_path / "tax.py").write_text("pass")
+    expected = {"lib/tax.py"} if list(tmp_path.glob("*.PY")) else set()
+    assert files("for p in Path('lib').glob('*.PY'): p.read_text()") == expected
+
+
 def test_input_bindings_follow_local_imports_and_shadowing():
     from roam.commands.cmd_affected_tests import _python_file_inputs
 
@@ -242,6 +344,209 @@ def test_input_bindings_follow_local_imports_and_shadowing():
     )
     targets = {"expected.txt", "fixture.txt", "other.txt"}
     assert _python_file_inputs(source, "tests/test_reads.py", targets) == {"expected.txt"}
+
+
+def test_qualified_and_annotated_path_inputs(project_factory, cli_runner):
+    root = project_factory(
+        {
+            "pyproject.toml": "[tool.pytest.ini_options]\n",
+            "lib/data.py": "value = 1\n",
+            "tests/test_annotated.py": (
+                "import pathlib as paths\n"
+                "SOURCE: paths.Path = paths.Path(__file__).resolve().parents[1] / 'lib/data.py'\n"
+                "def test_contents(): assert SOURCE.read_bytes()\n"
+            ),
+            "tests/test_other.py": (
+                "import pathlib\n"
+                "def test_fixture(pathlib): pathlib.Path('lib/data.py').read_text()\n"
+                "def test_shadowed(tmp_path):\n"
+                "    source = pathlib.Path('lib/data.py')\n"
+                "    source: pathlib.Path = tmp_path\n"
+                "    source.read_bytes()\n"
+            ),
+        }
+    )
+    _assert_input_selection(root, cli_runner, "lib/data.py", "tests/test_annotated.py")
+
+
+def _assert_input_selection(root, cli_runner, target, expected):
+    result = invoke_cli(cli_runner, ["--json", "affected-tests", target], cwd=root)
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.stdout)
+    inputs = [(row["file"], row["via"]) for row in payload["tests"] if row["kind"] == "FILE_INPUT"]
+    assert inputs == [(expected, target)]
+    assert any(expected in command["command"] for command in payload["test_commands"])
+
+
+def test_tuple_readers_follow_path_bindings(project_factory, cli_runner):
+    root = project_factory(
+        {
+            "pyproject.toml": "[tool.pytest.ini_options]\n",
+            "lib/data.py": "value = 1\n",
+            "lib/other.py": "value = 2\n",
+            "tests/test_inputs.py": (
+                "from pathlib import Path\n"
+                "BASE = Path('lib')\n"
+                "INPUTS: tuple[Path, ...] = (BASE / 'data.py', BASE / 'other.py')\n"
+                "def test_scan():\n"
+                "    for p in INPUTS: assert p.read_text()\n"
+            ),
+            "tests/test_other.py": (
+                "from pathlib import Path\n"
+                "FILES = (Path('lib/data.py'),)\n"
+                "def test_names():\n"
+                "    for p in FILES: assert p.name\n"
+                "def test_reassigned(tmp_path):\n"
+                "    for p in FILES:\n"
+                "        p = tmp_path\n"
+                "        p.read_text()\n"
+                "def test_shadowed(FILES):\n"
+                "    for p in FILES: p.read_bytes()\n"
+            ),
+        }
+    )
+    for target in ("lib/data.py", "lib/other.py"):
+        _assert_input_selection(root, cli_runner, target, "tests/test_inputs.py")
+
+
+def test_process_inputs_from_path_arguments(project_factory, cli_runner):
+    root = project_factory(
+        {
+            "pyproject.toml": "[tool.pytest.ini_options]\n",
+            "tests/task.py": "value = 1\n",
+            "tests/test_script.py": (
+                "from pathlib import Path\n"
+                "import subprocess as sp\n"
+                "def test_script(): sp.run(['python', str(Path(__file__).with_name('task.py'))])\n"
+            ),
+            "tests/test_other.py": (
+                "from pathlib import Path\n"
+                "import subprocess\n"
+                "SCRIPT = Path('tests/task.py')\n"
+                "def test_fixture(str): subprocess.run(['python', str(SCRIPT)])\n"
+                "def test_cwd(): subprocess.run(['python', SCRIPT], cwd='other')\n"
+                "def test_shell(): subprocess.run(['python', SCRIPT], shell=True)\n"
+                "def test_bad_leaf(): subprocess.run(['python', Path(__file__).with_name('dir/task.py')])\n"
+            ),
+        }
+    )
+    _assert_input_selection(root, cli_runner, "tests/task.py", "tests/test_script.py")
+
+
+def test_copied_fixture_is_an_input_only_at_source(project_factory, cli_runner):
+    root = project_factory(
+        {
+            "pyproject.toml": "[tool.pytest.ini_options]\n",
+            "lib/data.py": "value = 1\n",
+            "tests/test_copy.py": (
+                "from pathlib import Path\n"
+                "import shutil as files\n"
+                "SOURCE = Path('lib/data.py')\n"
+                "def test_copy(tmp_path): files.copy2(SOURCE, tmp_path / 'fixture.py')\n"
+            ),
+            "tests/test_other.py": (
+                "from pathlib import Path\n"
+                "import shutil\n"
+                "SOURCE = Path('lib/data.py')\n"
+                "def test_dest(tmp_path): shutil.copyfile(tmp_path / 'fixture.py', SOURCE)\n"
+                "def test_local(shutil): shutil.copy(SOURCE, 'other')\n"
+                "def test_data(): shutil.copyfileobj(SOURCE, 'other')\n"
+            ),
+        }
+    )
+    _assert_input_selection(root, cli_runner, "lib/data.py", "tests/test_copy.py")
+
+
+def test_literal_module_loader_requires_a_runtime_import(project_factory, cli_runner):
+    root = project_factory(
+        {
+            "pyproject.toml": "[tool.pytest.ini_options]\n",
+            "pkg/data.py": "value = 1\n",
+            "tests/test_loader.py": (
+                "import importlib as lib\ndef test_load(): assert lib.import_module('pkg.data').value\n"
+            ),
+            "tests/test_alias.py": (
+                "from importlib import import_module as load\ndef test_load(): assert load('pkg.data').value\n"
+            ),
+            "tests/test_type_only.py": (
+                "from typing import TYPE_CHECKING\n"
+                "import importlib\n"
+                "if TYPE_CHECKING: importlib.import_module('pkg.data')\n"
+            ),
+            "tests/test_shadowed.py": (
+                "import importlib\ndef test_fake(importlib): importlib.import_module('pkg.data')\n"
+            ),
+            "tests/test_local_alias.py": (
+                "import importlib\n"
+                "def test_fake_alias():\n"
+                "    importlib = fake\n"
+                "    importlib.import_module('pkg.data')\n"
+            ),
+            "tests/test_other.py": ("import importlib\ndef test_other(): other.import_module('pkg.data')\n"),
+            "tests/test_relative.py": (
+                "import importlib\ndef test_relative(): importlib.import_module('.data', 'pkg')\n"
+            ),
+        }
+    )
+    result = invoke_cli(cli_runner, ["--json", "affected-tests", "pkg/data.py"], cwd=root)
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.stdout)
+    assert set(payload["test_files"]) == {"tests/test_loader.py", "tests/test_alias.py"}
+    assert {(row["kind"], row["via"]) for row in payload["tests"]} == {("MODULE_IMPORT", "pkg.data")}
+
+
+def test_copy_reads_previous_binding_outside_type_checking(project_factory, cli_runner):
+    root = project_factory(
+        {
+            "pyproject.toml": "[tool.pytest.ini_options]\n",
+            "lib/data.py": "value = 1\n",
+            "tests/test_copy.py": (
+                "from pathlib import Path\n"
+                "import shutil\n"
+                "def test_copy():\n"
+                "    p = Path('lib/data.py')\n"
+                "    p = shutil.copy(p, 'other.dat')\n"
+            ),
+            "tests/test_annotations.py": (
+                "from typing import TYPE_CHECKING\n"
+                "import shutil\n"
+                "if TYPE_CHECKING: shutil.copy('lib/data.py', 'other.dat')\n"
+            ),
+        }
+    )
+    _assert_input_selection(root, cli_runner, "lib/data.py", "tests/test_copy.py")
+
+
+@pytest.mark.parametrize(
+    ("body", "want"),
+    [
+        ("importlib.import_module = lambda s: s\nimportlib.import_module('pkg.data')", set()),
+        ("del importlib.import_module\nimportlib.import_module('pkg.data')", set()),
+        ("importlib.import_module('pkg.data')", {"pkg.data"}),
+        ("from importlib import import_module as m\nm(name='pkg.data')", {"pkg.data"}),
+        ("importlib.import_module(other='pkg.data')", set()),
+        ("importlib.import_module('pkg.data', name='pkg.data')", set()),
+    ],
+)
+def test_literal_loader_rebinding_and_keyword_calls(body, want):
+    import ast
+
+    from roam.commands.cmd_affected_tests import _literal_module_loads
+
+    assert _literal_module_loads(ast.parse("import importlib\n" + body)) == want
+
+
+def test_copy_reads_live_else_only():
+    from roam.commands.cmd_affected_tests import _python_file_inputs
+
+    source = (
+        "import typing, shutil\n"
+        "if typing.TYPE_CHECKING:\n"
+        "    shutil.copy('typing.dat', 'other.dat')\n"
+        "else:\n"
+        "    shutil.copy('live.dat', 'other.dat')\n"
+    )
+    assert _python_file_inputs(source, "test_copy.py", {"typing.dat", "live.dat"}) == {"live.dat"}
 
 
 def test_affected_tests_help_example_runs(mixed_tests, cli_runner):
@@ -436,6 +741,14 @@ def test_staged_tests_survive_missing_index_and_keep_helpers_separate(mixed_test
     commands = invoke_cli(cli_runner, ["affected-tests", "--staged", "--command"]).stdout
     assert "vitest" in commands and "orders.test.ts" in commands
     assert "helpers.ts" not in commands and "test_lost.py" not in commands
+
+    early = json.loads(invoke_cli(cli_runner, ["--json", "affected-tests", "--staged", "--first", "1"]).stdout)
+    assert early["summary"]["changed_test"] == early["summary"]["omitted_changed_tests"] == 1
+    assert early["summary"]["partial_success"] and "1 staged test" in early["summary"]["verdict"]
+    assert early["test_files"] == early["unknown_runner_files"] == data["test_files"][:1]
+    assert early["staged_test_reviews"] == data["staged_test_reviews"]
+    assert early["unindexed_staged_paths"] == data["unindexed_staged_paths"]
+    assert early["test_commands"] == [] and early["tests"][0]["reason"] == "staged test filename"
 
 
 def test_staged_deletion_excludes_restored_file_from_graph_candidates(mixed_tests, cli_runner):
@@ -989,6 +1302,9 @@ def test_django_feature_review_stays_out_of_selected_tests(project_factory, cli_
     expected = ["cases/tests/test_custom_fields.py", "leads/tests/test_custom_fields.py"]
     reviews = data.get("review_suggestions", [])
     assert [r["file"] for r in reviews] == expected
+    early = json.loads(scan("--json", "affected-tests", target, "--first", "1"))
+    assert early["review_suggestions"] == reviews
+    assert early["test_files"] == data["test_files"][:1]
     assert [r["caller_file"] for r in reviews] == ["cases/views.py", "leads/views/edit.py"]
     assert all(r["caller_line"] == 5 and r["target_symbol"] == target for r in reviews)
     assert all(r["target_file"] == "common/custom_fields.py" for r in reviews)
@@ -1040,3 +1356,448 @@ def test_django_feature_review_requires_django_and_bounds_review_only_results(pr
     assert "Showing 8 of 9" in scan("affected-tests", target)
     assert "test_order_rules.py" not in scan("affected-tests", target, "--command")
     assert not json.loads(scan("--json", "affected-tests", "calculate_fe")).get("review_suggestions")
+
+
+def test_first_limits_distinct_test_files_and_explains_omissions(project_factory, cli_runner):
+    root = project_factory(
+        {
+            "pytest.ini": "[pytest]\n",
+            "prices.py": "def rate(): return 2\ndef bill(): return rate()\n",
+            "tests/test_a.py": (
+                "from prices import rate\n"
+                "def test_discount(): assert rate() == 2\n"
+                "def test_markup(): assert rate() > 0\n"
+            ),
+            "tests/test_b.py": "from prices import rate\ndef test_rate(): assert rate() == 2\n",
+            "tests/test_c.py": "from prices import bill\ndef test_bill(): assert bill() == 2\n",
+        }
+    )
+
+    def scan(*args):
+        result = invoke_cli(cli_runner, [*args, "prices.py:rate"], cwd=root)
+        assert result.exit_code == 0, result.output
+        return result.stdout
+
+    full = json.loads(scan("--json", "affected-tests"))
+    assert full["test_files"] == ["tests/test_a.py", "tests/test_b.py", "tests/test_c.py"]
+    assert full["summary"]["direct"] == 3
+    assert "candidate_files" not in full["summary"]
+    data = json.loads(scan("--json", "affected-tests", "--first", "2"))
+    summary = data["summary"]
+    assert data["test_files"] == full["test_files"][:2]
+    assert [row["file"] for row in data["tests"]] == data["test_files"]
+    assert all("1 hop" in row["reason"] for row in data["tests"])
+    assert summary["test_files"] == summary["total_tests"] == summary["direct"] == 2
+    assert summary["transitive"] == 0
+    assert summary["candidate_files"] == 3 and summary["candidate_entries"] == len(full["tests"])
+    assert summary["omitted_test_files"] == 1 and summary["omitted_test_entries"] == len(full["tests"]) - 2
+    assert summary["partial_success"] is data["partial_success"] is True
+    assert "Partial" in summary["verdict"] and "2 of 3" in summary["verdict"]
+    for output in (
+        data["pytest_command"],
+        json.dumps(data["test_commands"]),
+        scan("affected-tests", "--first", "2", "--command"),
+    ):
+        assert all(path in output for path in data["test_files"])
+        assert "test_c.py" not in output
+    for output in (scan("affected-tests", "--first", "2"), scan("affected-tests", "--first", "2", "--command")):
+        assert "Partial" in output and "2 of 3" in output and "--first" in output
+    run = json.loads(scan("--sarif", "affected-tests", "--first", "2"))["runs"][0]
+    assert "2 of 3" in json.dumps(run["invocations"])
+    assert "test_c.py" not in json.dumps(run["results"])
+
+    # No file is missing, but one symbol-level reason has been folded away.
+    all_files = json.loads(scan("--json", "affected-tests", "--first", "3"))
+    assert all_files["test_files"] == full["test_files"]
+    assert all_files["summary"]["omitted_test_files"] == 0 and all_files["partial_success"]
+    assert "via" in all_files["tests"][-1]["reason"]
+
+
+def test_first_preserves_frontend_runner_and_complete_single_file(mixed_tests, cli_runner):
+    result = invoke_cli(cli_runner, ["--json", "affected-tests", "storage.ts:useStorage", "--first", "8"])
+    assert result.exit_code == 0, result.output
+    data = json.loads(result.stdout)
+    assert data["test_files"] == ["storage.test.ts"]
+    assert data["test_commands"][0]["runner"] == "vitest"
+    assert data["tests"][0]["reason"]
+    assert data["summary"]["omitted_test_files"] == 0
+    assert not data.get("partial_success")
+    assert invoke_cli(cli_runner, ["affected-tests", "storage.ts", "--first", "0"]).exit_code == 2
+
+
+def test_module_dependencies_without_symbol_edges_use_runtime_imports(project_factory, cli_runner):
+    root = project_factory(
+        {
+            "package.json": '{"scripts":{"test":"vitest"}}',
+            "src/fees.ts": "export const fees = { daily: 2 }\nexport type Fee = number\n",
+            "src/other/fees.ts": "export const fees = { daily: 2 }\n",
+            "tests/billing.test.ts": (
+                "import { fees } from '@/fees'\nit('uses the rate', () => expect(fees.daily).toBe(2))\n"
+            ),
+            "tests/side.test.js": "import '../src/fees'\nit('starts', () => {})\n",
+            "tests/deferred.test.ts": "it('loads fees', async () => { await import('../src/fees') })\n",
+            "tests/type.test.ts": "import type { Fee } from '@/fees'\nconst price: Fee = 1\n",
+            "tests/unused-type.test.ts": "import type { Fee } from '@/fees'\n",
+            "tests/query.test.ts": "type Fixture = typeof import('../src/fees')\n",
+            "tests/fixture.test.ts": "const text = \"import { fees } from '@/fees'\"\n",
+            "tests/other.test.ts": "import '../src/other/fees'\nit('other', () => {})\n",
+        }
+    )
+
+    def scan(*args):
+        result = invoke_cli(cli_runner, ["--json", "affected-tests", "src/fees.ts", *args], cwd=root)
+        assert result.exit_code == 0, result.output
+        return json.loads(result.stdout)
+
+    full = scan()
+    # A genuine type_ref stays direct. Type-only module edges do not become imports.
+    assert full["tests"][0]["kind"] == "DIRECT" and full["tests"][0]["file"] == "tests/type.test.ts"
+    assert set(full["test_files"]) == {
+        "tests/billing.test.ts",
+        "tests/side.test.js",
+        "tests/deferred.test.ts",
+        "tests/type.test.ts",
+    }
+    imports = {row["file"]: row["via"] for row in full["tests"] if row["kind"] == "MODULE_IMPORT"}
+    assert imports == {
+        path: "src/fees.ts" for path in ("tests/billing.test.ts", "tests/side.test.js", "tests/deferred.test.ts")
+    }
+    assert full["summary"]["module_import"] == len(imports)
+    early = scan("--first", "2")
+    assert early["test_files"] == full["test_files"][:2]
+    assert early["partial_success"] and early["summary"]["omitted_test_files"] == 2
+    assert any(row["reason"] == "imports src/fees.ts" for row in early["tests"])
+
+    # Do not let a stale file edge keep suggesting a test after its import changes.
+    (root / "tests/side.test.js").write_text("import '../src/other/fees'\n", encoding="utf-8")
+    (root / "tests/deferred.test.ts").unlink()
+    stale = scan()
+    assert stale["test_files"] == ["tests/type.test.ts", "tests/billing.test.ts"]
+    assert stale["partial_success"] and stale["uninspected_test_paths"] == ["tests/deferred.test.ts"]
+
+
+def test_first_points_to_local_test_wrapper_without_claiming_a_runner(mixed_tests, cli_runner):
+    package = mixed_tests / "package.json"
+    wrapper = mixed_tests / "scripts/test.mjs"
+    wrapper.parent.mkdir()
+    wrapper.write_text("throw new Error('Review only')\n", encoding="utf-8")
+    args = ["affected-tests", "storage.ts:useStorage", "--first", "1"]
+    for script, expected in (
+        ("node scripts/test.mjs", [{"manifest": "package.json", "entry": "scripts/test.mjs"}]),
+        ("node scripts/missing.mjs", []),
+        ("node scripts/test.mjs --other", []),
+        ("node ../test.mjs", []),
+    ):
+        package.write_text(json.dumps({"scripts": {"test": script}}), encoding="utf-8")
+        result = invoke_cli(cli_runner, ["--json", *args])
+        assert result.exit_code == 0
+        data = json.loads(result.stdout)
+        assert data["unknown_runner_files"] == ["storage.test.ts"]
+        assert data["test_commands"] == []
+        assert data["summary"]["partial_success"] and data["partial_success"]
+        assert "unknown runner" in data["summary"]["verdict"].lower()
+        assert data["summary"]["unknown_runner_count"] == 1
+        assert data.get("runner_reviews", []) == expected
+        message = invoke_cli(cli_runner, [*args, "--command"]).stdout
+        assert all(line.startswith("#") for line in message.splitlines() if line)
+        assert ("scripts/test.mjs" in message) == bool(expected)
+
+
+def test_custom_node_entry_takes_priority_over_a_matching_suite_config(mixed_tests, cli_runner):
+    from roam.output.test_commands import affected_test_commands
+
+    script = mixed_tests / "scripts/test.mjs"
+    script.parent.mkdir()
+    script.write_text("throw new Error('Review only')\n", encoding="utf-8")
+    (mixed_tests / "package.json").write_text(
+        json.dumps({"scripts": {"test": "node scripts/test.mjs", "test:e2e": "playwright test"}}), encoding="utf-8"
+    )
+    (mixed_tests / "vitest.config.ts").write_text(
+        "export default { test: {include: ['**/*.test.ts']} }\n", encoding="utf-8"
+    )
+    selected = invoke_cli(cli_runner, ["--json", "affected-tests", "storage.ts:useStorage", "--first", "1"])
+    assert selected.exit_code == 0
+    data = json.loads(selected.stdout)
+    assert data["test_commands"] == []
+    assert data["unknown_runner_files"] == ["storage.test.ts"]
+    assert data["summary"]["partial_success"]
+    assert data["runner_reviews"] == [{"manifest": "package.json", "entry": "scripts/test.mjs"}]
+    # The separately scoped e2e script still identifies its own runner.
+    commands, unknown = affected_test_commands(mixed_tests, ["storage.test.ts", "e2e/login.spec.ts"])
+    assert unknown == ["storage.test.ts"]
+    assert [(item["runner"], item["files"]) for item in commands] == [("playwright", ["e2e/login.spec.ts"])]
+    # A config without a custom launcher is useful runner evidence.
+    (mixed_tests / "package.json").write_text("{}", encoding="utf-8")
+    commands, unknown = affected_test_commands(mixed_tests, ["storage.test.ts"])
+    assert not unknown and commands[0]["runner"] == "vitest"
+
+
+def test_custom_node_entry_points_to_direct_local_imports_for_review(mixed_tests, cli_runner):
+    directory = mixed_tests / "scripts"
+    directory.mkdir()
+    script = directory / "test.mjs"
+    (mixed_tests / "package.json").write_text('{"scripts":{"test":"node scripts/test.mjs"}}', encoding="utf-8")
+    for name in ("gate.mjs", "options.js", "unused.js"):
+        (directory / name).write_text("throw new Error('Review only')\n", encoding="utf-8")
+    script.write_text(
+        "import { spawnSync } from 'node:child_process'\n"
+        "import { decide } from './gate.mjs'\n"
+        "import './options.js'\n"
+        "import './options.js'\n"
+        "import './missing.js'\n"
+        "const text = \"import './unused.js'\"\n",
+        encoding="utf-8",
+    )
+    args = ["affected-tests", "storage.ts:useStorage", "--first", "1"]
+
+    def report():
+        result = invoke_cli(cli_runner, ["--json", *args])
+        assert result.exit_code == 0
+        data = json.loads(result.stdout)
+        assert not data["test_commands"] and data["summary"]["partial_success"]
+        return data["runner_reviews"][0]
+
+    row = report()
+    assert row["local_imports"] == [{"line": 2, "path": "scripts/gate.mjs"}, {"line": 3, "path": "scripts/options.js"}]
+    command = invoke_cli(cli_runner, [*args, "--command"]).stdout
+    assert "scripts/gate.mjs" in command
+    assert all(line.startswith("#") for line in command.splitlines() if line)
+    script.write_text("import { invalid\n", encoding="utf-8")
+    failed = report()
+    assert failed["entry"] == "scripts/test.mjs" and failed["local_imports_status"] == "unavailable"
+    assert "local_imports" not in failed
+
+
+def test_custom_node_entry_limits_and_package_boundary(tmp_path):
+    from roam.output.test_commands import node_runner_review
+
+    package = tmp_path / "web"
+    package.mkdir()
+    entry = package / "run.mjs"
+    for path in (tmp_path / "outside.js", package / "one.js", package / "two.js"):
+        path.write_text("export default 1", encoding="utf-8")
+    entry.write_text("import '../outside.js'\nimport './one.js'\nimport './two.js'\n", encoding="utf-8")
+    args = (tmp_path, "web/package.json", "web/run.mjs")
+    limited = node_runner_review(*args, 1)
+    assert limited["local_imports"] == [{"path": "web/one.js", "line": 2}]
+    assert limited["local_imports_omitted"] == limited["local_imports_unresolved"] == 1
+    assert node_runner_review(*args, 0)["local_imports_status"] == "not_scanned"
+    entry.write_bytes(b" " * (512 * 1024 + 1))
+    assert node_runner_review(*args, 1)["local_imports_status"] == "unavailable"
+
+
+def test_pytest_commands_split_long_quoted_lists_without_changing_file_order(tmp_path):
+    import shlex
+
+    from roam.output.test_commands import test_run_fields, test_run_lines
+
+    package = "client's project"
+    (tmp_path / package).mkdir()
+    (tmp_path / package / "pytest.ini").write_text("[pytest]\n")
+    files = [f"{package}/tests/test_α β_{i:04d}_orders.py" for i in range(1200)]
+    fields = test_run_fields(tmp_path, files)
+    commands = fields["test_commands"]
+    assert fields["unknown_runner_files"] == []
+    assert len(commands) > 1
+    assert fields["pytest_command"].splitlines() == [cmd["command"] for cmd in commands]
+    assert [path for cmd in commands for path in cmd["files"]] == files
+    assert len(test_run_lines(fields)) == len(commands)
+    for cmd in commands:
+        assert cmd["runner"] == "pytest"
+        assert cmd["shell"] == "posix"
+        assert len(cmd["command"].encode("utf-8")) <= 8000
+        parts = shlex.split(cmd["command"][1:-1])
+        assert parts[:4] == ["cd", f"./{package}", "&&", "pytest"]
+        assert [f"{package}/{part}" for part in parts[4:]] == cmd["files"]
+
+
+def test_pytest_batches_preserve_real_zero_and_single_file_inputs(tmp_path):
+    from roam.output.test_commands import test_run_fields
+
+    (tmp_path / "pytest.ini").write_text("[pytest]\n")
+    assert test_run_fields(tmp_path, [])["test_commands"] == []
+    fields = test_run_fields(tmp_path, ["test_first.py", "-test_second_test.py"])
+    assert fields["pytest_command"] == "pytest test_first.py ./-test_second_test.py"
+    assert fields["test_commands"][0]["files"] == ["test_first.py", "-test_second_test.py"]
+
+
+@pytest.mark.parametrize(
+    ("manifest", "content"),
+    [
+        (
+            "pyproject.toml",
+            '[tool.pytest.ini_options]\ntestpaths=["tests"]\nnorecursedirs=["tests/fixtures", "data_*"]\n',
+        ),
+        ("pytest.ini", "[pytest]\ntestpaths = tests\nnorecursedirs = tests/fixtures data_*\n"),
+        ("setup.cfg", "[tool:pytest]\ntestpaths = tests\nnorecursedirs = tests/fixtures data_*\n"),
+    ],
+)
+def test_explicit_pytest_arguments_respect_project_discovery(tmp_path, manifest, content):
+    from roam.output.test_commands import affected_test_commands, pytest_file_eligible
+
+    cfg = tmp_path / manifest
+    cfg.write_text(content, encoding="utf-8")
+    keep = ["tests/test_direct.py", "tests/fixtures_live/test_ok.py"]
+    skip = ["tests/fixtures/deep/test_named.py", "tests/data_sample/tests/helper.py", "scripts/cold_test.py"]
+    commands, unknown = affected_test_commands(tmp_path, keep + skip)
+    assert [row["files"] for row in commands] == [keep]
+    assert unknown == skip
+    assert all(not pytest_file_eligible(tmp_path, f) for f in skip)
+    # A nested pytest project owns its own scope. Re-read settings on the next request.
+    nested = tmp_path / "tests" / "fixtures"
+    nested.mkdir(parents=True)
+    (nested / "pytest.ini").write_text("[pytest]\ntestpaths = deep\n", encoding="utf-8")
+    assert pytest_file_eligible(tmp_path, skip[0])
+    cfg.write_text(content.split("norecursedirs")[0], encoding="utf-8")
+    assert affected_test_commands(tmp_path, skip)[1] == [skip[-1]]
+
+
+def test_excluded_python_fixture_preserves_selection_without_a_command(project_factory, cli_runner):
+    fixture = "tests/fixtures/test_example.py"
+    root = project_factory(
+        {
+            "pyproject.toml": '[tool.pytest.ini_options]\ntestpaths=["tests"]\nnorecursedirs=["tests/fixtures"]\n',
+            "core.py": "def compute(): return 42\n",
+            fixture: "from core import compute\ndef test_example(): compute()\n",
+            "tests/test_direct.py": "from core import compute\ndef test_direct(): compute()\n",
+        }
+    )
+    result = invoke_cli(cli_runner, ["--json", "affected-tests", "core.py"], cwd=root)
+    assert result.exit_code == 0, result.output
+    data = json.loads(result.stdout)
+    assert fixture in data["test_files"]
+    assert fixture in data["unknown_runner_files"]
+    assert data["pytest_command"] == "pytest tests/test_direct.py"
+
+
+@pytest.mark.parametrize(
+    ("manifest", "content"),
+    [
+        ("pytest.toml", '[pytest]\ntestpaths = ["real tests"]\n'),
+        (".pytest.toml", '[pytest]\ntestpaths = ["real tests"]\n'),
+        (".pytest.ini", '[pytest]\ntestpaths = "real tests"\n'),
+    ],
+)
+def test_pytest_scope_also_selects_nested_runner(tmp_path, manifest, content):
+    from roam.output.test_commands import affected_test_commands
+
+    package = tmp_path / "pkg"
+    package.mkdir()
+    (package / manifest).write_text(content, encoding="utf-8")
+    keep = "pkg/real tests/test_live.py"
+    skip = "pkg/fixture/test_data.py"
+    for parent in (False, True):
+        if parent:
+            (tmp_path / "pytest.ini").write_text("[pytest]\ntestpaths = other\n", encoding="utf-8")
+        commands, unknown = affected_test_commands(tmp_path, [keep, skip])
+        assert unknown == [skip]
+        assert [row["command"] for row in commands] == ["(cd ./pkg && pytest 'real tests/test_live.py')"]
+
+
+def test_pytest_globs_and_nested_fixture_paths_match_real_collection(tmp_path):
+    import sys
+
+    from roam.output.test_commands import affected_test_commands, pytest_file_eligible
+
+    (tmp_path / "pyproject.toml").write_text(
+        '[tool.pytest.ini_options]\ntestpaths = ["suites/*/checks", "cross/**/checks", "plugins", "group[12]"]\n'
+        'norecursedirs = ["tests/fixtures"]\n',
+        encoding="utf-8",
+    )
+    keep = [
+        "suites/one/checks/test_first.py",
+        "cross/checks/test_root.py",
+        "cross/two/three/checks/test_deep.py",
+        "plugins/red/tests/fixtures_live/test_normal.py",
+        "group1/test_other.py",
+    ]
+    skip = [
+        "suites/one/two/checks/test_hidden.py",
+        "plugins/red/tests/fixtures/test_example.py",
+        "group3/test_extra.py",
+    ]
+    for path in keep + skip:
+        f = tmp_path / path
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text("def test_ok(): pass\n", encoding="utf-8")
+    collected = subprocess.run(
+        [sys.executable, "-B", "-m", "pytest", "--collect-only", "-q", "-p", "no:cacheprovider"],
+        cwd=tmp_path,
+        env={**os.environ, "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1", "PYTEST_ADDOPTS": ""},
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert collected.returncode == 0, collected.stdout + collected.stderr
+    node_files = {line.split("::")[0].replace("\\", "/") for line in collected.stdout.splitlines() if "::" in line}
+    assert node_files == set(keep)
+    commands, unknown = affected_test_commands(tmp_path, keep + skip)
+    assert unknown == skip
+    assert [row["files"] for row in commands] == [keep]
+    assert {p for p in keep + skip if pytest_file_eligible(tmp_path, p)} == node_files
+
+
+def test_pytest_scope_reads_explicit_config_once_per_request(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from roam.output.test_commands import affected_test_commands
+
+    config = tmp_path / "pyproject.toml"
+    config.write_text('[tool.pytest.ini_options]\ntestpaths = ["tests"]\n', encoding="utf-8")
+    reads = []
+    original = Path.read_text
+
+    def track(path, *args, **kwargs):
+        if path == config:
+            reads.append(path)
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", track)
+    files = [f"tests/test_{n}.py" for n in range(25)]
+    assert affected_test_commands(tmp_path, files)[1] == []
+    assert reads == [config]
+    config.write_text('[tool.pytest.ini_options]\ntestpaths = ["other"]\n', encoding="utf-8")
+    assert affected_test_commands(tmp_path, files)[1] == files
+    assert reads == [config, config]
+
+
+@pytest.mark.parametrize(
+    ("name", "body"),
+    [
+        ("pytest.toml", '[pytest]\ntestpaths = "tests"\n'),
+        ("pyproject.toml", '[tool.pytest]\ntestpaths = ["tests"]\n[tool.pytest.ini_options]\ntestpaths = ["tests"]\n'),
+    ],
+)
+def test_ambiguous_pytest_scope_withholds_command(tmp_path, name, body):
+    from roam.output.test_commands import affected_test_commands, pytest_file_eligible
+
+    (tmp_path / name).write_text(body, encoding="utf-8")
+    path = "tests/test_file.py"
+    assert not pytest_file_eligible(tmp_path, path)
+    assert affected_test_commands(tmp_path, [path]) == ([], [path])
+
+
+def test_pytest_reuses_directory_scope_preserving_file_targets(tmp_path, monkeypatch):
+    from roam.output import test_commands
+
+    config = tmp_path / "pytest.ini"
+    config.write_text("[pytest]\ntestpaths = tests sliced/test_*_ok.py\n", encoding="utf-8")
+    visits = []
+    original = test_commands._pytest_target_matches
+
+    def track(path, pattern):
+        if pattern == "tests":
+            visits.append(path)
+        return original(path, pattern)
+
+    monkeypatch.setattr(test_commands, "_pytest_target_matches", track)
+    files = [f"tests/test_{n}.py" for n in range(25)]
+    commands, unknown = test_commands.affected_test_commands(tmp_path, files)
+    assert commands[0]["files"] == files and not unknown
+    assert len(visits) == 1
+    for first in (True, False):
+        selected, deferred = "sliced/test_one_ok.py", "sliced/test_two.py"
+        files = [selected, deferred] if first else [deferred, selected]
+        commands, unknown = test_commands.affected_test_commands(tmp_path, files)
+        assert [row["files"] for row in commands] == [[selected]]
+        assert unknown == [deferred]

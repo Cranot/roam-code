@@ -101,19 +101,19 @@ def test_candidate_sequence_matches_frozen_enumerator(seed):
         )
         for idx in indices
     ]
-    assert engine._enumerate_candidate_pairs(funcs) == _legacy_candidates(funcs)
+    assert list(engine._enumerate_candidate_pairs(funcs)) == _legacy_candidates(funcs)
 
 
 @pytest.mark.parametrize("order", list(itertools.permutations([8, 16, 32, 64])))
 def test_bucket_insertion_order_and_two_band_candidates_are_preserved(order):
     funcs = [_function(100 - i, size) for i, size in enumerate(order)]
-    assert engine._enumerate_candidate_pairs(funcs) == _legacy_candidates(funcs)
+    assert list(engine._enumerate_candidate_pairs(funcs)) == _legacy_candidates(funcs)
 
 
 @pytest.mark.parametrize("sizes", [[], [8], [8, 8], [8, 64], [16, 32, 64]])
 def test_empty_single_and_gapped_bands(sizes):
     funcs = [_function(i, size) for i, size in enumerate(sizes)]
-    assert engine._enumerate_candidate_pairs(funcs) == _legacy_candidates(funcs)
+    assert list(engine._enumerate_candidate_pairs(funcs)) == _legacy_candidates(funcs)
 
 
 @pytest.mark.parametrize("seed", range(20))
@@ -151,11 +151,92 @@ def test_repeated_names_require_two_occurrences_and_last_matching_cluster_wins(c
     assert [row[0] for row in clone_db.execute("SELECT cluster_id FROM clone_pairs ORDER BY id")] == [20, 10, 10, None]
 
 
+def test_clone_filter_only_scores_possible_pairs_and_keeps_population(monkeypatch):
+    # The first two functions share enough nodes to land exactly on 0.7.
+    # The third has the same size, but a disjoint vocabulary, and the
+    # fourth is too short to get that close even if all its nodes match.
+    funcs = [
+        _function(20, 10, bag=Counter({1: 5, 2: 2, 3: 3})),
+        _function(8, 7, bag=Counter({1: 5, 2: 2})),
+        _function(4, 10, bag=Counter(range(10, 20))),
+        _function(30, 6, bag=Counter({1: 5, 2: 1})),
+    ]
+    baseline = engine._jaccard_bags
+    scored = []
+
+    def spy(left, right):
+        scored.append((left, right))
+        return baseline(left, right)
+
+    monkeypatch.setenv("ROAM_NO_PARALLEL", "1")
+    monkeypatch.setattr(engine, "_jaccard_bags", spy)
+    pairs, _, scores, count = engine._find_clone_pairs(funcs, 0.7)
+    assert count == len(_legacy_candidates(funcs)) == 6
+    assert len(pairs) == 2
+    assert scores == {(8, 20): 0.7, (8, 30): 0.857}
+    assert len(scored) == 2
+
+
+@pytest.mark.parametrize("threshold", [0.0, 0.5, 0.7, math.nextafter(0.7, 1.0), 0.9, 1.0])
+def test_clone_filter_matches_exact_multiset_scores_and_worker_order(monkeypatch, threshold):
+    rng = random.Random(37)
+    bags = [
+        Counter({1: 7}),
+        Counter({1: 7, 2: 3}),
+        Counter({1: 3, 2: 7}),
+        Counter({2049: 7, 2050: 3}),  # same low bits as 1, 2
+        Counter({1: 7, 2: 3}),
+        Counter({1: 6999}),
+        Counter({1: 6999, 2: 3001}),  # would round up to 0.700
+    ]
+    for _ in range(32):
+        bags.append(Counter(rng.choices([0, 1, 2, 3, 2048, 4096], k=rng.randrange(5, 34))))
+    funcs = [_function(100 - i, sum(bag.values()), bag=bag) for i, bag in enumerate(bags)]
+    by_index = {f.idx: f for f in funcs}
+    candidates = _legacy_candidates(funcs)
+    expected = []
+    for i, j in candidates:
+        a, b = by_index[i], by_index[j]
+        if min(a.node_count, b.node_count) * 2 < max(a.node_count, b.node_count):
+            continue
+        score = sum((a.hash_bag & b.hash_bag).values()) / sum((a.hash_bag | b.hash_bag).values())
+        if score >= threshold:
+            expected.append(((i, j), round(score, 3)))
+    monkeypatch.setenv("ROAM_NO_PARALLEL", "1")
+    pairs, _, scores, count = engine._find_clone_pairs(funcs, threshold)
+    assert count == len(candidates)
+    assert list(scores.items()) == expected
+    assert [(p.func_a, p.func_b, p.similarity) for p in pairs] == [
+        (by_index[i].name, by_index[j].name, s) for (i, j), s in expected
+    ]
+    pending, total = engine._screen_candidate_pairs(funcs, threshold)
+    assert total == len(candidates)
+    monkeypatch.setattr(engine, "_PAIR_WORKER_FUNCS", by_index)
+    monkeypatch.setattr(engine, "_PAIR_WORKER_MIN_SIM", threshold)
+    hits = engine._pair_worker_compare_batch(pending)
+    assert [((i, j), score) for i, j, score, *_ in hits] == expected
+
+
+def test_clone_cap_keeps_input_tie_order_and_parameter_choice(monkeypatch):
+    # Equal-sized functions at the cap must keep their input order, even
+    # when file names and symbol IDs would suggest the opposite.
+    funcs = [_function(9, 8), _function(8, 10), _function(4, 8), _function(1, 8)]
+    monkeypatch.setattr(engine, "_fetch_candidate_files", lambda *_: [])
+    monkeypatch.setattr(engine, "_parallel_extract_func_infos", lambda *_: list(funcs))
+    monkeypatch.setattr(engine, "build_clone_fix_hint", lambda *_, **__: None)
+    pairs, _ = engine.detect_clones(None, max_functions=3)
+    assert [(p.func_a, p.func_b) for p in pairs] == [("function_9", "function_4")]
+    choose = engine._slot_parameter_name
+    assert choose("identifier", ("ledger_amount_debit", "amount_ledger_credit"), 7) == "amount"
+    assert choose("identifier", ("debit", "credit"), 7) == "name_7"
+    assert choose("literal", ("debit", "credit"), 7) == "value_7"
+
+
 def test_candidate_bookkeeping_does_not_duplicate_the_quadratic_output():
     funcs = [_function(i, 32) for i in range(600)]
     tracemalloc.start()
     try:
-        pairs = engine._enumerate_candidate_pairs(funcs)
+        pairs = list(engine._enumerate_candidate_pairs(funcs))
         _, peak = tracemalloc.get_traced_memory()
     finally:
         tracemalloc.stop()

@@ -322,6 +322,7 @@ def uses(ctx, name, full, type_paths=False, consumer_paths=False):
     name 'App\\Invoice\\amount' for PHP. Select a duplicate definition by
     its exact repository path, as in
     app.py:Class.method or 'src/Invoice.php:App\\Invoice\\amount'.
+    For a Python module constant or variable, use settings.py:LIMIT.
     Static edges may miss dynamic dispatch.
 
     Add --type-paths to follow a type through aliases and interface or
@@ -463,7 +464,7 @@ def uses(ctx, name, full, type_paths=False, consumer_paths=False):
                     "SELECT s.id, s.name, s.kind, s.qualified_name, f.path, s.line_start FROM symbols s "
                     "JOIN files f ON f.id = s.file_id "
                     "WHERE s.name = ? AND f.path = ? AND f.language = 'python' AND s.parent_id IS NULL "
-                    "AND s.kind IN ('function', 'class') ORDER BY s.line_start, s.id",
+                    "AND s.kind IN ('function', 'class', 'constant', 'variable') ORDER BY s.line_start, s.id",
                     (lookup, file_hint),
                 ).fetchall()
                 return matches, True

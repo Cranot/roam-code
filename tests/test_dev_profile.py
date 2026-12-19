@@ -856,3 +856,60 @@ class TestMCPToolRegistration:
 
         assert roam_dev_profile.__doc__ is not None
         assert len(roam_dev_profile.__doc__.strip()) > 0
+
+
+def test_burst_counts_include_duplicate_starts_and_closed_boundaries():
+    from itertools import combinations_with_replacement
+
+    from roam.commands.cmd_dev_profile import detect_bursts
+
+    for size in range(1, 7):
+        for starts in combinations_with_replacement((-4, -1, 0, 1, 2, 4), size):
+            for width in (-1, 0, 1, 2, 4):
+                counts = [sum(t <= x <= t + width for x in starts) for t in starts]
+                first = {}
+                for start, n in zip(starts, counts):
+                    if n > 2:
+                        first.setdefault(start // width if width else start, {"window_start": start, "commit_count": n})
+                average = sum(counts) / size
+                raw = list(reversed(starts))
+                assert detect_bursts(raw, width) == {
+                    "max_in_window": max(counts),
+                    "avg_per_window": round(average, 2),
+                    "burst_score": round(max(counts) / average, 2) if average else 1.0,
+                    "burst_windows": list(first.values())[:10],
+                }
+                assert raw == list(reversed(starts))
+
+
+def test_burst_window_comparisons_grow_linearly_after_sorting():
+    from roam.commands.cmd_dev_profile import detect_bursts
+
+    class Stamp(int):
+        comparisons = 0
+
+        def __le__(self, value):
+            Stamp.comparisons += 1
+            return super().__le__(value)
+
+    stamps = [Stamp(n // 4) for n in range(128)]
+    assert detect_bursts(stamps, 2)["max_in_window"] == 12
+    assert Stamp.comparisons <= 3 * len(stamps)
+
+
+def test_numeric_hashes_start_new_commits_without_stealing_numstat_rows():
+    from roam.commands.cmd_dev_profile import parse_git_log
+
+    raw = (
+        "abcdef1|one@example.test|2024-01-01T01:00:00+00:00|first\n"
+        "3\t2\tfirst.txt\n"
+        "0123456|two@example.test|2024-01-02T03:00:00+00:00|second\n"
+        "17\t0\tsecond|v2|file.txt\n"
+        "9999999|three@example.test|2024-01-03T03:00:00+00:00|third\twith|separators\n"
+        "-\t-\tasset.bin\n"
+    )
+    commits = parse_git_log(raw)
+    assert [c["hash"] for c in commits] == ["abcdef1", "0123456", "9999999"]
+    assert [c["lines_added"] for c in commits] == [3, 17, 0]
+    assert [c["files"] for c in commits] == [["first.txt"], ["second|v2|file.txt"], ["asset.bin"]]
+    assert commits[2]["subject"] == "third\twith|separators"

@@ -262,7 +262,7 @@ def test_unknown_callee_requires_purity_review(project_factory, monkeypatch):
         findings = detect_loop_invariant_call(conn)
         assert len(findings) == 1
         assert "purity" in findings[0]["reason"]
-        assert findings[0]["detector_version"] == "3.0.0"
+        assert findings[0]["detector_version"] == "3.0.1"
 
 
 def test_builtin_detector_metadata_uses_the_canonical_finding_versions():

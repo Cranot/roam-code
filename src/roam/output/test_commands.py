@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import fnmatch
 import json
 import os
 import posixpath
@@ -25,7 +26,9 @@ _JS_COMMANDS = {
     "playwright": "npx playwright test",
 }
 _MANIFESTS = {
-    "python": ("pytest.ini", "pyproject.toml", "tox.ini", "setup.cfg"),
+    # Explicit pytest settings are already resolved by the scope check.
+    # This second pass handles projects that only declare a dependency.
+    "python": ("pyproject.toml",),
     "go": ("go.mod",),
     "rust": ("Cargo.toml",),
     "ruby": ("Gemfile",),
@@ -311,7 +314,8 @@ def _js_runner(evidence, file):
     }
     if explicit:
         runner = _only_runner({_script_runner(invocations) for invocations in explicit})
-    elif configured:
+    elif configured and not _node_test_script(scripts):
+        # A matching include glob cannot explain a custom launcher's checks.
         runner = _only_runner(configured)
     elif "test" in scripts or scripts.keys() == {"test:unit"}:
         default_name = "test" if "test" in scripts else "test:unit"
@@ -347,8 +351,6 @@ def _js_runner(evidence, file):
 def _python_runner(content):
     project = tomllib.loads(content)
     tools = project.get("tool", {})
-    if isinstance(tools.get("pytest"), dict):
-        return "pytest"
     poetry = tools.get("poetry", {})
     poetry_groups = [poetry.get("dependencies", {}), poetry.get("dev-dependencies", {})]
     poetry_groups.extend(group.get("dependencies", {}) for group in poetry.get("group", {}).values())
@@ -399,10 +401,6 @@ def _configured_runner(base, language):
             if not re.search(r"^\s*gemspec(?:[\s(]|$)", content, re.MULTILINE):
                 return None
             break
-        config = ConfigParser(interpolation=None)
-        config.read_string(content)
-        if name == "pytest.ini" or config.has_section("tool:pytest" if name == "setup.cfg" else "pytest"):
-            return "pytest"
 
     if language == "ruby":
         for spec in sorted(base.glob("*.gemspec")):
@@ -448,13 +446,130 @@ def _pytest_collection_matches(config, relative, source):
     return False
 
 
-def pytest_file_eligible(root: Path, path: str) -> bool:
-    """Keep automatic pytest commands off static type-check inputs with no pytest evidence.
+def _pytest_discovery_scope(base):
+    """Read the nearest explicit pytest scope, including an empty local override."""
+    for name in ("pytest.toml", ".pytest.toml", "pytest.ini", ".pytest.ini", "pyproject.toml", "tox.ini", "setup.cfg"):
+        try:
+            text = (base / name).read_text(encoding="utf-8")
+        except FileNotFoundError:
+            continue
+        native = name.endswith(".toml")
+        if native:
+            config = tomllib.loads(text)
+            if name == "pyproject.toml":
+                options = config.get("tool", {}).get("pytest", {})
+                if not options:
+                    continue
+                if "ini_options" in options:
+                    if len(options) > 1 and options["ini_options"]:
+                        raise ValueError("Mixed native and INI pytest settings")
+                    if len(options) == 1:
+                        options = options["ini_options"]
+                        native = False
+            else:
+                options = config.get("pytest", {})
+        else:
+            config = ConfigParser(interpolation=None)
+            config.read_string(text)
+            section = "tool:pytest" if name == "setup.cfg" else "pytest"
+            if not config.has_section(section):
+                if name.endswith("pytest.ini"):
+                    return (), ()
+                continue
+            options = config[section]
+
+        def patterns(key):
+            value = options.get(key, [])
+            if isinstance(value, str) and not native:
+                value = shlex.split(value)
+            if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+                raise ValueError(f"Invalid pytest {key} paths")
+            return tuple(PurePosixPath(entry.replace("\\", "/")).as_posix() for entry in value if entry)
+
+        return patterns("testpaths"), patterns("norecursedirs")
+    return None
+
+
+def _pytest_target_matches(path, pattern):
+    """Match a file or one of its parent directories against a testpaths glob.
+
+    pytest expands these with recursive glob. A single star stays inside
+    one directory, while a double star may consume zero or more segments.
+    """
+    if not any(ch in pattern for ch in "*?["):
+        return pattern == "." or path == PurePosixPath(pattern) or PurePosixPath(pattern) in path.parents
+    parts = path.parts
+    positions = {0}
+    for segment in PurePosixPath(pattern).parts:
+        if segment == "**":
+            for i, part in enumerate(parts):
+                if i in positions and not part.startswith("."):
+                    positions.add(i + 1)
+        else:
+            positions = {
+                i + 1
+                for i in positions
+                if i < len(parts)
+                and (segment.startswith(".") or not parts[i].startswith("."))
+                and fnmatch.fnmatch(parts[i], segment)
+            }
+        if not positions:
+            return False
+    return True
+
+
+def _pytest_directory_scope(root, parent, cache):
+    """Decide once per directory, deferring targets that may name individual files."""
+    for directory in (parent, *parent.parents):
+        base = root / directory
+        if base not in cache:
+            cache[base] = _pytest_discovery_scope(base)
+        scope = cache[base]
+        if scope is None:
+            continue
+        targets, ignored = scope
+        relative = parent.relative_to(directory)
+        # Unlike testpaths, pytest applies norecursedirs as fnmatch
+        # against a basename or the suffix of an absolute directory path.
+        parents = [p for p in (relative, *relative.parents) if p.name]
+        for pattern in ignored:
+            if "/" in pattern:
+                glob = pattern if os.path.isabs(pattern) else "*/" + pattern
+                if any(fnmatch.fnmatch((base / p).as_posix(), glob) for p in parents):
+                    return False
+            elif any(fnmatch.fnmatch(p.name, pattern) for p in parents):
+                return False
+        if not targets or any(_pytest_target_matches(relative, pattern) for pattern in targets):
+            return True
+        return relative, targets
+    return True
+
+
+def _pytest_in_scope(root, file, cache):
+    # Explicit file arguments bypass directory discovery. Keep excluded
+    # paths as graph evidence without sending data fixtures to pytest.
+    key = (root, file.parent)
+    if key not in cache:
+        cache[key] = _pytest_directory_scope(root, file.parent, cache)
+    decision = cache[key]
+    if isinstance(decision, bool):
+        return decision
+    relative, targets = decision
+    return any(_pytest_target_matches(relative / file.name, pattern) for pattern in targets)
+
+
+def pytest_file_eligible(root: Path, path: str, *, scope_cache=None) -> bool:
+    """Keep automatic pytest commands within project scope and off type-only inputs.
 
     An explicitly named module can contain runnable tests even if its filename
     doesn't match normal discovery. Preserve dual-use files and explicit configuration.
     """
     file = PurePosixPath(path)
+    try:
+        if not _pytest_in_scope(root, file, {} if scope_cache is None else scope_cache):
+            return False
+    except (OSError, UnicodeError, ValueError, TypeError, AttributeError, IniError):
+        return False
     if file.name.startswith("test_") or file.name.endswith("_test.py"):
         return True
     try:
@@ -571,9 +686,118 @@ def _uses_node_test(path):
         return False
 
 
-def affected_test_commands(root: Path, test_files: list[str]) -> tuple[list[dict], list[str]]:
-    """Return commands with their test files, plus paths with unknown runners."""
+def _node_test_script(scripts):
+    """Point to a local test entry for review. It may ignore file arguments."""
+    default = scripts.get("test")
+    if not default or len(default) != 1:
+        return None
+    executable, args = default[0]
+    if executable != "node" or len(args) != 1:
+        return None
+    name = args[0]
+    if not re.fullmatch(r"(?:\./)?[\w.-]+(?:/[\w.-]+)*\.[cm]?js", name) or name.startswith("-"):
+        return None
+    return name
+
+
+def _node_test_entry(root, directory, scripts):
+    name = _node_test_script(scripts)
+    if not name:
+        return None
+    path = directory / name
+    file = root / path
+    if not path.as_posix().isprintable() or ".." in path.parts or not file.is_file():
+        return None
+    package = (root / directory).resolve()
+    if not package.is_relative_to(root.resolve()) or not file.resolve().is_relative_to(package):
+        return None
+    return path.as_posix()
+
+
+def node_runner_review(root: Path, manifest: str, entry: str, limit: int) -> dict:
+    """Point to literal local ESM dependencies for review without loading the launcher."""
+    row = {"manifest": manifest, "entry": entry}
+    if not limit:
+        return {**row, "local_imports_status": "not_scanned"}
+    try:
+        package = (root / manifest).parent.resolve()
+        launcher = root / entry
+        if not package.is_relative_to(root.resolve()) or not launcher.resolve().is_relative_to(package):
+            raise ValueError("Launcher outside package")
+        with launcher.open("rb") as stream:
+            body = stream.read(512 * 1024 + 1)
+        if len(body) > 512 * 1024:
+            raise ValueError("Launcher scan limit")
+        tree = _node_tree(body.decode("utf-8-sig"))
+        seen = {}
+        unresolved = 0
+        for stmt in tree.named_children:
+            if stmt.type != "import_statement":
+                continue
+            spec = stmt.child_by_field_name("source")
+            if spec is None:
+                continue
+            literal = spec.text[1:-1].decode("utf-8")
+            if not literal.startswith(("./", "../")):
+                continue
+            path = posixpath.normpath(posixpath.join(posixpath.dirname(entry), literal))
+            if (
+                not re.fullmatch(r"[\w./ -]+\.[cm]?js", literal)
+                or ".." in PurePosixPath(path).parts
+                or not (root / path).resolve().is_relative_to(package)
+                or not (root / path).is_file()
+            ):
+                unresolved += 1
+                continue
+            seen.setdefault(path, stmt.start_point.row + 1)
+        if seen:
+            row["local_imports"] = [{"path": p, "line": line} for p, line in list(seen.items())[:limit]]
+        if unresolved:
+            row["local_imports_unresolved"] = unresolved
+        if len(seen) > limit:
+            row["local_imports_omitted"] = len(seen) - limit
+    except (OSError, ValueError, RuntimeError):
+        row["local_imports_status"] = "unavailable"
+    return row
+
+
+# A portable target for rendered shell lines, including any directory
+# change and quoting. A single argument cannot be split across invocations.
+_PYTEST_COMMAND_BYTES = 8000
+
+
+def _pytest_command_batches(directory, paths, args):
+    """Emit ordered pytest sessions without truncating the candidate list."""
+    prefix, suffix = "pytest", ""
+    if directory != PurePosixPath("."):
+        prefix, suffix = f"(cd {shlex.quote('./' + directory.as_posix())} && pytest", ")"
+    overhead = len((prefix + suffix).encode("utf-8", "surrogatepass"))
+    start = 0
+    size = overhead
+    for i, arg in enumerate(args):
+        width = 1 + len(arg.encode("utf-8", "surrogatepass"))
+        if i > start and size + width > _PYTEST_COMMAND_BYTES:
+            yield prefix + " " + " ".join(args[start:i]) + suffix, paths[start:i]
+            start = i
+            size = overhead
+        size += width
+    if start < len(args):
+        yield prefix + " " + " ".join(args[start:]) + suffix, paths[start:]
+
+
+def affected_test_commands(
+    root: Path,
+    test_files: list[str],
+    *,
+    runner_reviews: dict[str, str] | None = None,
+) -> tuple[list[dict], list[str]]:
+    """Return ordered commands with their test files, plus paths with unknown runners.
+
+    Large pytest selections span multiple sessions. Check each command's
+    exit status and results before treating the selection as complete.
+    """
     cache = {}
+    pytest_scopes = {}
     groups = {}
     unknown = []
     for path in test_files:
@@ -586,25 +810,35 @@ def affected_test_commands(root: Path, test_files: list[str]) -> tuple[list[dict
         language = detect_language(path)
         if language in JS_FAMILY_LANGUAGES:
             language = "js"
-        if language == "python" and not pytest_file_eligible(root, path):
+        if language == "python" and not pytest_file_eligible(root, path, scope_cache=pytest_scopes):
             unknown.append(path)
             continue
         for directory in file.parents:
             key = (directory, language)
             if key not in cache:
                 try:
-                    cache[key] = (
-                        _read_js_evidence(root / directory)
-                        if language == "js"
-                        else _configured_runner(root / directory, language)
-                    )
+                    base = root / directory
+                    if language == "js":
+                        cache[key] = _read_js_evidence(base)
+                    elif language == "python" and pytest_scopes.get(base) is not None:
+                        # Discovery and invocation must agree on the same
+                        # config, including a nested or hidden pytest manifest.
+                        cache[key] = "pytest"
+                    else:
+                        cache[key] = _configured_runner(base, language)
                 except (OSError, ValueError, AttributeError, IniError):
                     cache[key] = False  # Unusable local evidence precludes an ancestor fallback.
             runner = cache[key]
             if language == "js" and runner is not False:
                 try:
                     runner = _js_runner(runner, file.relative_to(directory).as_posix())
-                except (ValueError, re.error):
+                    if runner is False and runner_reviews is not None:
+                        manifest = (directory / "package.json").as_posix()
+                        if manifest not in runner_reviews:
+                            entry = _node_test_entry(root, directory, cache[key][0])
+                            if entry:
+                                runner_reviews[manifest] = entry
+                except (OSError, ValueError, re.error, RuntimeError):
                     runner = False
             if runner is False:
                 break
@@ -624,8 +858,15 @@ def affected_test_commands(root: Path, test_files: list[str]) -> tuple[list[dict
 
     commands = []
     for (directory, runner), paths in groups.items():
-        relative = [PurePosixPath(path).relative_to(directory).as_posix() for path in paths]
+        if directory == PurePosixPath("."):
+            relative = [PurePosixPath(path).as_posix() for path in paths]
+        else:
+            relative = [PurePosixPath(path).relative_to(directory).as_posix() for path in paths]
         args = [shlex.quote(f"./{path}" if path.startswith("-") else path) for path in relative]
+        if runner == "pytest":
+            for command, batch in _pytest_command_batches(directory, paths, args):
+                commands.append({"runner": runner, "command": command, "shell": "posix", "files": batch})
+            continue
         if runner == "node:test":
             command = " ".join(["node", "--test", *args])
         elif runner == "go":

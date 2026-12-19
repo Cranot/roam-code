@@ -30,40 +30,49 @@ def detect_bursts(timestamps: list[int], window_seconds: int = 3600) -> dict:
     - max_in_window: the maximum number of commits in any single window
     - avg_per_window: average commits across all windows where work occurred
     - burst_score: ratio of max_in_window to avg_per_window (1.0 = no bursts)
-    - burst_windows: list of (window_start_epoch, count) for windows > 2 commits
+    - burst_windows: first qualifying start and count per aligned bucket, capped at ten
+
+    Both endpoints are included. A zero width counts coincident timestamps.
+    Negative widths yield empty windows.
     """
     if not timestamps:
         return {"max_in_window": 0, "avg_per_window": 0.0, "burst_score": 1.0, "burst_windows": []}
 
     sorted_ts = sorted(timestamps)
 
-    # Sliding window: for each commit, count commits in [ts, ts+window]
-    window_counts = []
-    for i, ts in enumerate(sorted_ts):
-        count = sum(1 for t in sorted_ts if ts <= t <= ts + window_seconds)
-        window_counts.append(count)
-
-    max_in_window = max(window_counts) if window_counts else 0
-    avg_per_window = sum(window_counts) / len(window_counts) if window_counts else 0.0
-    burst_score = (max_in_window / avg_per_window) if avg_per_window > 0 else 1.0
-
-    # Identify burst windows (more than 2 commits in a window)
+    # Each start contributes once per commit at that timestamp. Advancing
+    # the lower bound per item would silently undercount duplicate starts.
+    left = right = total = max_in_window = 0
     burst_windows = []
-    seen_starts = set()
-    for i, ts in enumerate(sorted_ts):
-        count = sum(1 for t in sorted_ts if ts <= t <= ts + window_seconds)
-        if count > 2:
-            # Normalize to hour-aligned window start
-            hour_start = (ts // window_seconds) * window_seconds
-            if hour_start not in seen_starts:
+    previous_bucket = None
+    size = len(sorted_ts)
+    while left < size:
+        ts = sorted_ts[left]
+        stop = left + 1
+        while stop < size and sorted_ts[stop] == ts:
+            stop += 1
+        end = ts + window_seconds
+        while right < size and sorted_ts[right] <= end:
+            right += 1
+        count = max(0, right - left)
+        total += count * (stop - left)
+        max_in_window = max(max_in_window, count)
+        if count > 2 and len(burst_windows) < 10:
+            # At width zero only simultaneous commits share a window.
+            bucket = ts // window_seconds if window_seconds else ts
+            if bucket != previous_bucket:
                 burst_windows.append({"window_start": ts, "commit_count": count})
-                seen_starts.add(hour_start)
+                previous_bucket = bucket
+        left = stop
+
+    avg_per_window = total / size
+    burst_score = max_in_window / avg_per_window if avg_per_window > 0 else 1.0
 
     return {
         "max_in_window": max_in_window,
         "avg_per_window": round(avg_per_window, 2),
         "burst_score": round(burst_score, 2),
-        "burst_windows": burst_windows[:10],  # cap to avoid huge output
+        "burst_windows": burst_windows,
     }
 
 
@@ -188,16 +197,16 @@ def _try_parse_header(line: str) -> dict | None:
 
     Returns None for any non-header line (numstat rows, blank lines, etc).
     """
-    if not line or "\t" in line or "|" not in line:
-        return None
-    if line[0].isdigit() or line[0] == "-":
+    # A numeric first digit is valid in a Git object ID. Only the fields
+    # before the free-form subject must be free of numstat tabs.
+    if "|" not in line:
         return None
     parts = line.split("|", 3)
-    if len(parts) < 3:
+    if len(parts) < 3 or any("\t" in field for field in parts[:3]):
         return None
     hash_candidate = parts[0].strip()
-    # Accept git SHA: exactly 40 hex chars (full) or 7+ (abbreviated)
-    if not (7 <= len(hash_candidate) <= 41):
+    # Git can print abbreviated IDs or full IDs up to 64 hexadecimal digits.
+    if not 7 <= len(hash_candidate) <= 64:
         return None
     if not all(c in "0123456789abcdefABCDEF" for c in hash_candidate):
         return None

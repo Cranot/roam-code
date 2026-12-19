@@ -10,8 +10,8 @@ subcommands (``roam_oracle_symbol_exists``, ``roam_oracle_route_exists``,
 This module pins:
 
 * each wrapper is registered in ``_TOOL_METADATA`` under the expected name
-* each wrapper IS NOT in ``_NO_INDEX_NEEDED`` (they all require an index)
-* each wrapper's description carries the W296 ``INDEX_REQUIRED_HINT``
+* all except the file-based evidence comparison are outside ``_NO_INDEX_NEEDED``
+* each index-backed wrapper's description carries the W296 ``INDEX_REQUIRED_HINT``
   (auto-appended by ``maybe_decorate_description``)
 * each wrapper's CLI argument shape is what the underlying command
   expects (verified by mocking ``_run_roam`` and asserting the args).
@@ -102,18 +102,21 @@ class TestRegistryPresence:
 
 
 class TestColdStartGuardWiring:
-    """W296 cold-start guard must apply automatically to all 11 wrappers."""
+    """Only the packet and pinned Git comparison can run before indexing."""
 
     @pytest.mark.parametrize("tool_name", W305_TOOL_NAMES)
     def test_wrapper_requires_index(self, tool_name: str) -> None:
-        """Each W305 wrapper requires an index -- not in ``_NO_INDEX_NEEDED``."""
+        """Check the file-based exception in ``_NO_INDEX_NEEDED``."""
         from roam.mcp_extras.preflight import _NO_INDEX_NEEDED, needs_index
 
+        if tool_name == "roam_evidence_diff":
+            assert not needs_index(tool_name)
+            return
         assert tool_name not in _NO_INDEX_NEEDED, (
             f"{tool_name} must NOT be in _NO_INDEX_NEEDED -- every "
             f"command in the reports & audit cluster reads the indexed "
             f"graph (audit rollups read symbols / edges / metrics; "
-            f"compare / evidence-diff read .roam/index.db; oracle "
+            f"compare reads .roam/index.db; oracle "
             f"subcommands read symbols / clones / call edges)."
         )
         assert needs_index(tool_name) is True, (
@@ -129,6 +132,9 @@ class TestColdStartGuardWiring:
         from roam.mcp_server import _TOOL_METADATA
 
         desc = _TOOL_METADATA[tool_name].get("description", "")
+        if tool_name == "roam_evidence_diff":
+            assert INDEX_REQUIRED_HINT not in desc
+            return
         assert INDEX_REQUIRED_HINT in desc, (
             f"{tool_name} description must end with the W296 hint {INDEX_REQUIRED_HINT!r}; actual description: {desc!r}"
         )
@@ -381,3 +387,87 @@ class TestRoamOracleIsCloneOfArgShape:
             mock.return_value = {"ok": True}
             roam_oracle_is_clone_of(symbol="validate_input")
             mock.assert_called_once_with(["oracle", "is-clone-of", "validate_input"], ".")
+
+
+@pytest.mark.parametrize(
+    ("tool", "kwargs", "args"),
+    [
+        ("affected_tests", {"symbol": "cart.py", "first": 2}, ["affected-tests", "cart.py", "--first", "2"]),
+        ("algo", {"procedure_frame": "orders.prg:Post"}, ["algo", "--procedure-frame", "orders.prg:Post"]),
+        (
+            "case_table_tool",
+            {"symbol": "a.py:run", "cases": "p.json", "runner_results": ("a.jsonl", "b.jsonl"), "emit_test": True},
+            [
+                "case-table",
+                "a.py:run",
+                "--max-rows",
+                "64",
+                "--cases",
+                "p.json",
+                "--runner-results",
+                "a.jsonl",
+                "b.jsonl",
+                "--emit-test",
+            ],
+        ),
+        (
+            "case_table_tool",
+            {
+                "symbol": "a.py:run",
+                "cases": "p.json",
+                "emit_test": True,
+                "require_receipt": True,
+                "expect_capture_sha256": "a" * 64,
+            },
+            [
+                "case-table",
+                "a.py:run",
+                "--max-rows",
+                "64",
+                "--cases",
+                "p.json",
+                "--emit-test",
+                "--require-receipt",
+                "--expect-capture-sha256",
+                "a" * 64,
+            ],
+        ),
+        (
+            "case_table_tool",
+            {
+                "symbol": "a.py:run",
+                "cases": "p.json",
+                "expect_capture_sha256": "a" * 64,
+                "handover_status": "b" * 64,
+            },
+            [
+                "case-table",
+                "a.py:run",
+                "--max-rows",
+                "64",
+                "--cases",
+                "p.json",
+                "--expect-capture-sha256",
+                "a" * 64,
+                "--handover-status",
+                "b" * 64,
+            ],
+        ),
+        (
+            "case_table_tool",
+            {"symbol": "a.py:run", "cases": "p.json", "counts_only": True},
+            ["case-table", "a.py:run", "--max-rows", "64", "--cases", "p.json", "--counts-only"],
+        ),
+        (
+            "roam_evidence_diff",
+            {"claims": "c.json", "changed_context": 2, "compact_claims": True},
+            ["evidence-diff", "--claims", "c.json", "--changed-context", "2", "--compact-claims"],
+        ),
+    ],
+)
+def test_review_options_reach_cli(tool, kwargs, args):
+    from roam import mcp_server
+
+    with patch.object(mcp_server, "_run_roam", return_value={"summary": {"partial_success": True}}) as invoke:
+        getattr(mcp_server, tool)(root="example", **kwargs)
+        invoke.assert_called_once_with(args, "example")

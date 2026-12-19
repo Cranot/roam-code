@@ -1,9 +1,9 @@
 {
   "$schema": "https://schemas.modelcontextprotocol.io/server-card/v1",
   "name": "roam-code",
-  "title": "roam — instant codebase intelligence",
+  "title": "Roam — Local code intelligence for coding agents",
   "version": "14.4.0",
-  "description": "Architectural sight for AI agents before they edit. Pre-indexes symbols, call graphs, dependencies, architecture layers, and git history into a local SQLite DB. 259 MCP tools, 10 resources, 5 prompts, 28 languages. Analysis is local by default; optional MCP summarization can send bounded result context through the host model provider.",
+  "description": "Query a local index of symbols, callers, dependencies and Git history. Trace what an edit could affect, explore algorithm choices and review a patch. Available tools depend on the preset. 261 MCP tools, 10 resources, 5 prompts, 28 languages. Static analysis runs locally. The optional MCP summarization feature can send bounded result context through the host model provider.",
   "vendor": {
     "name": "Cranot",
     "url": "https://github.com/Cranot"
@@ -62,7 +62,7 @@
   },
   "capabilities": {
     "tools": {
-      "total": 259,
+      "total": 261,
       "presets": {
         "core": 17,
         "review": 74,
@@ -71,7 +71,7 @@
         "architecture": 74,
         "compliance": 14,
         "compile-curated": 9,
-        "full": 259
+        "full": 261
       },
       "tasks_api": {
         "supported": true,

@@ -32,6 +32,22 @@ from pathlib import Path
 from roam.git_utils import GIT_STATUS_PORCELAIN, git_status_paths, worktree_git_env
 from roam.observability import log_swallowed
 
+# Bump when complexity._extract_math_signals or its AST predicates change.
+# This producer is shared across languages. Neither a detector version (the
+# reader) nor a language extractor version identifies the stored bits.
+MATH_SIGNALS_VERSION = "1.0.0"
+
+
+def math_signal_issue(conn: sqlite3.Connection, notes: dict) -> str | None:
+    """Check provenance before trusting even a nonzero dependent-write count."""
+    if notes.get("math_signals_retry"):
+        return "The indexed math signals are incomplete. Run `roam index` to retry"
+    if notes.get("math_signals_version") != MATH_SIGNALS_VERSION:
+        if conn.execute("SELECT 1 FROM math_signals LIMIT 1").fetchone():
+            return "The indexed math signals have a missing or outdated producer version. Run `roam index`"
+    return None
+
+
 # Optional extras roam can take advantage of when present. Listed in
 # preference order — `enabled_extras` in the manifest preserves this order.
 _OPTIONAL_EXTRAS = (

@@ -95,8 +95,8 @@ class TestPreflightHelpers:
         membership covering the documented skip-taxonomy:
         bootstrap (init, reindex), pre-init diagnostics (doctor),
         pure metadata (catalog, expand_toolset, session_metrics),
-        and file-path-only operators (evidence_doctor, fetch_handle,
-        pr_comment_render).
+        and file-path-only operators (evidence_doctor, evidence_diff, fetch_handle,
+        pr_comment_render, states, cutover).
         """
         from roam.mcp_extras.preflight import _NO_INDEX_NEEDED
 
@@ -109,10 +109,13 @@ class TestPreflightHelpers:
             "roam_init",
             "roam_reindex",
             "roam_doctor",
+            "roam_states",
+            "roam_cutover",
             "roam_catalog",
             "roam_expand_toolset",
             "roam_session_metrics",
             "roam_evidence_doctor",
+            "roam_evidence_diff",
             "roam_fetch_handle",
             "roam_pr_comment_render",
         }
@@ -180,6 +183,28 @@ class TestPreflightHelpers:
         monkeypatch.setattr(connection, "find_project_root", raise_bug)
         with pytest.raises(RuntimeError, match="synthetic programmer bug"):
             index_is_built(".")
+
+    def test_cold_start_works_without_a_global_roam_command(self, monkeypatch):
+        import roam
+        from roam.mcp_extras.preflight import cold_start_envelope
+
+        version = "1.2.3"
+        monkeypatch.setattr(roam, "__version__", version)
+        env = cold_start_envelope("roam_search_symbol")
+        command = f'uvx --from "roam-code[mcp]=={version}" roam index'
+        assert env["uvx_command"] == command
+        assert command in env["summary"]["verdict"]
+        assert env["next_command"] == "roam init"
+
+    @pytest.mark.parametrize("version", ["dev", "1.2.3+local"])
+    def test_cold_start_from_source_avoids_an_uninstallable_pin(self, monkeypatch, version):
+        import roam
+        from roam.mcp_extras.preflight import cold_start_envelope
+
+        monkeypatch.setattr(roam, "__version__", version)
+        env = cold_start_envelope("roam_search_symbol")
+        assert "uvx_command" not in env
+        assert "python -m roam index" in env["summary"]["verdict"]
 
     def test_cold_start_envelope_shape(self):
         from roam.mcp_extras.preflight import cold_start_envelope

@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>About Roam — Why we build tools for coding agents</title>
-  <meta name="description" content="Why Roam gives coding agents reusable code analysis and checks. Explore the tools, candidate algorithmic alternatives, their limits, and the story behind Roam.">
+  <meta name="description" content="Why we build reusable local checks for coding agents. See what a refund can teach the next developer, what Roam checks and where human judgment matters.">
   <link rel="canonical" href="https://roam-code.com/about">
   <link rel="icon" type="image/svg+xml" href="/favicon.svg">
   <meta name="theme-color" content="#0049b7">
@@ -18,15 +18,15 @@
   <link rel="stylesheet" href="./landing.css">
   <meta name="robots" content="index,follow">
   <meta property="og:title" content="About Roam — Why we build tools for coding agents">
-  <meta property="og:description" content="Why Roam gives coding agents reusable code analysis and checks. Explore the tools, candidate algorithmic alternatives, their limits, and the story behind Roam.">
+  <meta property="og:description" content="Why we build reusable local checks for coding agents. See what a refund can teach the next developer, what Roam checks and where human judgment matters.">
   <meta property="og:url" content="https://roam-code.com/about">
   <meta property="og:image" content="https://roam-code.com/og-code-analysis.png">
   <meta property="og:image:width" content="1731">
   <meta property="og:image:height" content="909">
-  <meta property="og:image:alt" content="Roam — Give your agent a code map.">
+  <meta property="og:image:alt" content="Roam — What changes? What must stay true?">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:image" content="https://roam-code.com/og-code-analysis.png">
-  <meta name="twitter:image:alt" content="Roam — Give your agent a code map.">
+  <meta name="twitter:image:alt" content="Roam — What changes? What must stay true?">
 
   <script type="application/ld+json">
   {
@@ -85,51 +85,55 @@
     <article>
       <h2>What Roam is for</h2>
       <p>
+        Imagine that your team rewrites checkout. The amount on the card
+        is right. But was the customer’s store credit restored? A developer
+        who knows the refund policy would ask. How will the next developer,
+        or the next coding agent, know to ask it too?
+      </p>
+      <p>
         Roam gives coding agents <strong>reusable local code analysis and
-        checks</strong>. Its tools return code connections, findings,
-        candidate algorithmic alternatives, and check results. Agents can use
-        those results to choose what to inspect, try, or test instead of writing
-        each analysis from scratch. The local index makes code relationships available to query;
-        refresh it with <code>roam index</code> as the code changes. Agents use
-        the tools directly; people set the direction and decide what ships.
+        checks</strong>. An agent can trace the callers of a function, find
+        an alternative implementation and identify a case where the two
+        might disagree. Your test harness runs both versions. Roam can
+        compare the saved results. You decide which behavior to keep.
+        <a href="/docs/command-reference#refund-example">Reproduce the missing €10</a>.
+      </p>
+      <p>
+        You can start from either end. Follow an edit out to the screens
+        and reports it could affect, or start with a value that looks wrong
+        and trace the code that could explain it. Inspect the source at each
+        step. Refresh the local index with <code>roam index</code> as code changes.
       </p>
       <p>
         Roam can also keep <strong>a record of the checks</strong> when
         its run ledger and proof-bundle workflow are enabled. That record
-        helps you review what was checked and which gaps remain. Signed
+        helps you review what ran and what still needs attention. Signed
         records help reveal later changes to the evidence; a record does
         not prove who acted or that every relevant check ran. Roam does
         not certify compliance with any framework.
       </p>
+      <h2>Why keep a library as agents improve?</h2>
       <p>
-        Beyond code connections, your agent can ask about repeated logic
-        and potentially expensive patterns, such as repeated parsing or
-        lookups inside loops. Algorithm checks can pair a detected pattern
-        with an alternative from a built-in catalog. These <strong>findings are leads to investigate</strong>,
-        not proof of a bug or a useful optimization. Check the matched code,
-        run tests, and measure the behavior before applying a suggestion.
+        A capable agent can write a lookup table in seconds. Knowing when
+        a lookup should keep the first match, the last or every match
+        takes knowledge of the application. Roam’s algorithm catalog can
+        suggest an alternative and a case that distinguishes it from the
+        original. These <strong>findings are leads to investigate</strong>.
+        Check the rule and measure the cost on a real workload.
+        <a href="/compare#lookup-example">Try a duplicate discount code</a>.
       </p>
       <p>
-        Roam works alongside your editor, tests, security scanners, and
-        code review. Its local map helps an agent investigate beyond the
-        edited lines. Static analysis can miss connections, and a suggested
-        test list is not test coverage. See <a href="/compare">where Roam fits</a>.
-      </p>
-
-      <h2>Why now</h2>
-      <p>
-        A coding agent can produce more code than you can comfortably read
-        line by line. We built Roam to make some of the follow-up questions
-        repeatable: where is the relevant code, what calls it, where is similar
-        logic, and what did the checks actually inspect?
+        We want a lesson learned in one rewrite to make the next one easier
+        to review, even in a different language or with a different agent.
+        The question about duplicates travels well. The right discount
+        belongs to this shop. If a team changes its policy, the test should
+        change with it.
       </p>
       <p>
-        Those questions belong in the agent's workflow, alongside reading
-        source and running tests. A reusable local index lets the agent query
-        relationships without reconstructing them for each question; refresh
-        it when the code changes. Static checks add findings it can investigate
-        without another model call. That is Roam's contribution, not a promise
-        to replace authorization, backups, testing, or deployment controls.
+        Today Roam works alongside your editor, tests and review process.
+        Static analysis can miss connections. A suggested test still needs
+        to run and check the right outcome.
+        <a href="/compare">Compare it with your usual workflow</a>.
       </p>
       <p>
         The CLI and MCP server are free under Apache 2.0. Static checks

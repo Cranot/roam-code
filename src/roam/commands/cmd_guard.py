@@ -38,7 +38,7 @@ from roam.commands.context_helpers import (
 from roam.commands.context_helpers import (
     summarize_tests as _summarize_tests,
 )
-from roam.commands.resolve import ensure_index, find_symbol, symbol_not_found
+from roam.commands.resolve import ensure_index, find_symbol, symbol_ambiguity, symbol_not_found
 from roam.db.connection import batched_in, open_db
 from roam.output.formatter import (
     abbrev_kind,
@@ -502,7 +502,10 @@ def guard(ctx, name):
     ensure_index()
 
     with open_db(readonly=True) as conn:
-        sym = find_symbol(conn, name)
+        sym = find_symbol(conn, name, scoped_candidates=True)
+        if sym and "_scoped_candidates" in sym:
+            click.echo(symbol_ambiguity("guard", name, sym, json_mode=json_mode))
+            return
         if sym is None:
             click.echo(_handle_unresolved_guard(conn, name, json_mode))
             return

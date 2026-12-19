@@ -333,3 +333,394 @@ def compare_fingerprints(fp1: dict, fp2: dict) -> dict:
         "per_metric": per_metric,
         "direction_match": fp1.get("dependency_direction") == fp2.get("dependency_direction"),
     }
+
+
+# Cross-language leads are lexical, independent of the topology score above.
+# Retain a line on each side so a reviewer can disprove a plausible match.
+_COMMON_TERMS = frozenset(
+    """
+    false true null none string integer float double boolean bool array object number
+    local public private protected function static return class self this thisform
+    const async await require from import export default else endif while then case
+    switch break continue endcase enddo endfor foreach throw catch finally void
+    procedure endproc endfunc parameters lparameters define select with replace into
+    values insert update where order group count value data result empty length trim
+    alltrim round create cursor table append blank scatter gather fields type name
+    text endtext begin endtry typeof undefined endif echo print lower upper found seek skip scan locate otherwise
+""".split()
+)
+
+
+def _procedure_terms(statements):
+    import re
+
+    terms = {}
+    calls = []
+    for line, code in statements:
+        for token in re.finditer(r"\b[^\W\d_]\w{3,63}\b", code):
+            term = token[0].replace("_", "").casefold()
+            if len(term) < 4 or term in _COMMON_TERMS or term.isdecimal():
+                continue
+            terms.setdefault(term, line)
+            if re.match(r"\s*\(", code[token.end() : token.end() + 20]) or re.search(
+                r"(?i)\bdo\s+$", code[max(0, token.start() - 12) : token.start()]
+            ):
+                calls.append(term)
+    return terms, set(zip(calls, calls[1:]))
+
+
+def _source_references(comment):
+    """Retain explicit filename:line pointers separately from executable terms."""
+    import re
+
+    pattern = r"(?i)(?<![\w./\\-])([\w.-]+\.(?:prg|mpr|php|py|js|ts|jsx|tsx|vue))\s*:\s*L?([1-9]\d{0,7})\b"
+    for i, line in enumerate(comment.text.decode("utf8").split("\n"), comment.start_point.row + 1):
+        for name, number in re.findall(pattern, line):
+            yield name.casefold(), int(number), i
+
+
+def _source_routines(path, raw):
+    """Yield locations, statements and references from the supplied bytes."""
+    from roam.commands.changed_files import parse_source_with_grammar
+    from roam.index.parser import detect_language
+    from roam.languages.foxpro_lang import (
+        _RE_FUNC,
+        FoxProExtractor,
+        _checked_memo_methods,
+        _decode_source,
+        _logical_lines,
+    )
+
+    def fox_statements(lines, start):
+        # Exclude the declaration, including abbreviated forms, but keep parameters.
+        for n, text in enumerate(lines, start):
+            if n == start and (match := _RE_FUNC.match(text)):
+                text = text[match.end(2) :]
+            yield n, text
+
+    suffix = path.suffix.lower()
+    if suffix in (".scx", ".vcx"):
+        for method, code in _checked_memo_methods(raw, path):
+            yield (
+                method.qualified_name,
+                1,
+                None,
+                "method_relative",
+                fox_statements(code.splitlines(), 1),
+                [],
+                dict(memo_byte_start=method.memo_byte_start, memo_byte_end_exclusive=method.memo_byte_end_exclusive),
+            )
+        return
+    if suffix in (".prg", ".mpr"):
+        lines = _logical_lines(_decode_source(raw))
+        for symbol in FoxProExtractor().extract_symbols(None, raw, str(path)):
+            if symbol["kind"] in {"function", "method"}:
+                start = symbol["line_start"]
+                yield (
+                    symbol["qualified_name"],
+                    start,
+                    symbol["line_end"],
+                    "physical",
+                    fox_statements(lines[start - 1 : symbol["line_end"]], start),
+                    [],
+                    {},
+                )
+        return
+
+    language = detect_language(str(path))
+    if language not in {"php", "python", "javascript", "typescript", "tsx", "vue"}:
+        raise ValueError("unsupported_language")
+    if language == "vue":
+        from roam.languages.js_imports import script_regions_with_offsets
+
+        if any(region[1] == "external" for region in script_regions_with_offsets(raw, language)):
+            raise ValueError("external_script")
+    tree, body, _ = parse_source_with_grammar(raw, language)
+    if tree is None or tree.root_node.has_error:
+        raise ValueError("parse_failed")
+    kinds = {
+        "function_definition",
+        "function_declaration",
+        "method_declaration",
+        "method_definition",
+        "arrow_function",
+        "function_expression",
+        "generator_function_declaration",
+        "generator_function",
+    }
+
+    def declaration(n):
+        if n.type not in kinds:
+            return None
+        name = n.child_by_field_name("name")
+        if not name and n.parent and n.parent.type == "variable_declarator":
+            name = n.parent.child_by_field_name("name")
+        if not name and n.parent and n.parent.type == "pair":
+            name = n.parent.child_by_field_name("key")
+        return name
+
+    def statements(root, references):
+        # Exclude nested named functions from the enclosing declaration.
+        stack = [root]
+        start = root.start_byte
+        declared = root.child_by_field_name("name")
+        while stack:
+            n = stack.pop()
+            if n is not root and (
+                n == declared
+                or n.type in {"comment", "line_comment", "block_comment"}
+                or declaration(n)
+                or (n.type in {"string", "concatenated_string"} and n.parent.type == "block")
+                or (
+                    n.type == "expression_statement"
+                    and n.named_child_count
+                    and n.named_children[0].type in {"string", "concatenated_string"}
+                )
+            ):
+                if n.type in {"comment", "line_comment", "block_comment"}:
+                    references.extend(_source_references(n))
+                yield start, n.start_byte
+                start = n.end_byte
+            else:
+                stack.extend(reversed(n.named_children))
+        yield start, root.end_byte
+
+    def code_lines(root, references):
+        line = root.start_point.row + 1
+        prev = root.start_byte
+        for a, b in statements(root, references):
+            line += body.count(b"\n", prev, a)
+            for i, chunk in enumerate(body[a:b].decode("utf-8").split("\n"), line):
+                yield i, chunk
+            line += body.count(b"\n", a, b)
+            prev = b
+
+    stack = [(tree.root_node, "")]
+    while stack:
+        node, prefix = stack.pop()
+        if node.type in {"class_declaration", "class_definition", "interface_declaration"}:
+            class_name = node.child_by_field_name("name")
+            if class_name:
+                prefix = class_name.text.decode("utf8") + "."
+        name = declaration(node)
+        if name:
+            references = []
+            yield (
+                prefix + name.text.decode("utf8"),
+                node.start_point.row + 1,
+                node.end_point.row + 1,
+                "physical",
+                code_lines(node, references),
+                references,
+                {},
+            )
+        stack.extend((child, prefix) for child in reversed(node.named_children))
+
+
+def _counterpart_files(root, plan):
+    from pathlib import PurePosixPath
+
+    from roam.index.parser import _find_sct_path, _pack_scx_sct
+
+    files = []
+    skipped = []
+    seen = set()
+    sides = {"sources": [], "targets": []}
+    remaining = 32 * 1024 * 1024
+    for side, items in sides.items():
+        paths = plan.get(side)
+        ceiling = 128 if side == "sources" else 512
+        if not isinstance(paths, list) or not 1 <= len(paths) <= ceiling:
+            raise ValueError(f"Supply 1 to {ceiling} paths for {side}")
+        for key in paths:
+            if (
+                not isinstance(key, str)
+                or not key
+                or len(key) > 1024
+                or not key.isprintable()
+                or ":" in key
+                or "\\" in key
+                or PurePosixPath(key).is_absolute()
+                or any(p in {"", ".", ".."} for p in key.split("/"))
+            ):
+                raise ValueError("Use literal relative paths inside the manifest directory")
+            path = root / key
+            try:
+                resolved = path.resolve()
+                if not resolved.is_relative_to(root) or resolved in seen:
+                    raise ValueError("Supply distinct files under the manifest directory")
+                seen.add(resolved)
+                if not path.is_file():
+                    raise OSError
+                size = path.stat().st_size
+                paired = path.suffix.lower() in {".scx", ".vcx"}
+                if paired:
+                    memo = _find_sct_path(path)
+                    if memo is None or not memo.resolve().is_relative_to(root) or not memo.is_file():
+                        raise OSError
+                    size += memo.stat().st_size
+                if size > 8 * 1024 * 1024 or size > remaining:
+                    raise ValueError("Use at most 8 MiB per file including companions and 32 MiB total")
+                raw = path.read_bytes()
+                if paired:
+                    raw = _pack_scx_sct(path, raw, report=False)
+                remaining -= size
+                if len(raw) != size + (4 if paired else 0):
+                    raise OSError
+            except (OSError, RuntimeError):
+                skipped.append(dict(side=side, path=key, reason="unreadable"))
+                continue
+            rows = []
+            digest = hashlib.sha256(raw).hexdigest()
+            fox = paired or path.suffix.lower() in {".prg", ".mpr"}
+            try:
+                for name, line, end, basis, statements, references, extra in _source_routines(path, raw):
+                    terms, calls = _procedure_terms(statements)
+                    info = dict(
+                        path=key,
+                        name=name,
+                        line=line,
+                        end_line=end,
+                        line_kind=basis,
+                        term_lines="statement_start" if fox else "physical",
+                        **extra,
+                    )
+                    rows.append((info, terms, calls, references))
+            except (ValueError, RecursionError, IndexError) as exc:
+                reason = str(exc) if str(exc) in {"unsupported_language", "external_script"} else "unparsed"
+                skipped.append(dict(side=side, path=key, reason=reason))
+                continue
+            if len(items) + len(rows) > (512 if side == "sources" else 20000):
+                raise ValueError("Reduce the panel to 512 source and 20000 target procedures")
+            files.append(dict(side=side, path=key, sha256=digest, procedures=len(rows)))
+            items.extend(rows)
+    return sides["sources"], sides["targets"], files, skipped
+
+
+def procedure_counterparts(root, plan):
+    """Rank evidence by distinct shared terms weighted by inverse target frequency."""
+    if not isinstance(plan, dict) or set(plan) - {"limit"} != {"sources", "targets"}:
+        raise ValueError("Supply sources, targets and optionally limit")
+    limit = plan.get("limit", 3)
+    if type(limit) is not int or not 1 <= limit <= 10:
+        raise ValueError("Use a limit from 1 to 10")
+    sources, targets, files, skipped = _counterpart_files(root, plan)
+    postings = defaultdict(list)
+    basenames = Counter(p.rsplit("/", 1)[-1].casefold() for p in plan["sources"])
+    # Attribute a bare line citation to its unique innermost declaration.
+    ranges = defaultdict(list)
+    for index, (info, *_rest) in enumerate(sources):
+        if info["end_line"]:
+            ranges[info["path"].rsplit("/", 1)[-1].casefold()].append((info["line"], info["end_line"], index))
+    owners = {}
+    citations = defaultdict(list)
+    for i, (_, terms, _, refs) in enumerate(targets):
+        for basename, number, line in refs:
+            if basenames[basename] != 1:
+                continue
+            key = (basename, number)
+            if key not in owners:
+                spans = sorted((b - a, j) for a, b, j in ranges[basename] if a <= number <= b)
+                owners[key] = spans[0][1] if spans and (len(spans) == 1 or spans[0][0] < spans[1][0]) else None
+            if owners[key] is not None:
+                citations[owners[key], i].append((number, line))
+        for term in terms:
+            postings[term].append(i)
+    count = len(targets)
+    weights = {k: 1 + math.log((count + 1) / (len(v) + 1)) for k, v in postings.items()}
+    gaps = not count or any(item["side"] == "targets" for item in skipped)
+    procedures = []
+    omitted = 0
+    visits = 0
+    for index, (origin, terms, calls, _) in enumerate(sources):
+        matches = defaultdict(list)
+        for word in sorted(terms):
+            ids = postings.get(word, ())
+            visits += len(ids)
+            if visits > 2000000:
+                raise ValueError("Reduce the panel below two million term matches")
+            for idx in ids:
+                matches[idx].append(word)
+        ranked = []
+        pointers = {}
+        for i, shared in matches.items():
+            if len(shared) < 2:
+                continue
+            dest, other, sequence, _ = targets[i]
+            references = sorted(set(citations.get((index, i), ())))
+            pointers[i] = references
+            pairs = len(calls & sequence)
+            score = round(sum(weights[k] for k in shared) + pairs, 6)
+            # A large procedure can share many tokens with an unrelated small one.
+            weak = not references and 2 * len(shared) < max(len(terms), len(other))
+            ranked.append((not references, weak, -score, dest["path"], dest["line"], i, pairs))
+        ranked.sort()
+        state = "unknown" if gaps else "none_found"
+        if ranked:
+            state = "weak_overlap" if ranked[0][1] else "candidate"
+            if len(ranked) > 1 and ranked[0][:3] == ranked[1][:3]:
+                state = "ambiguous"
+        elif not gaps and len(terms) < 2:
+            state = "insufficient"
+        choices = []
+        for _, weak, negative, _, _, i, pairs in ranked[:limit]:
+            dest, other, _, _ = targets[i]
+            shared = sorted(matches[i], key=lambda k: (-weights[k], k))
+            evidence = [
+                dict(term=w, source_line=terms[w], target_line=other[w], target_frequency=len(postings[w]))
+                for w in shared[:6]
+            ]
+            choices.append(
+                dict(
+                    **dest,
+                    basis="source_reference" if pointers[i] else "weak_overlap" if weak else "balanced_overlap",
+                    target_terms=len(other),
+                    weight=-negative,
+                    shared_terms=len(shared),
+                    ordered_calls=pairs,
+                    evidence=evidence,
+                    references=[dict(source_line=n, target_line=at) for n, at in pointers[i][:3]],
+                    reference_count=len(pointers[i]),
+                )
+            )
+        left = len(ranked) - len(choices)
+        omitted += left
+        procedures.append(dict(**origin, state=state, source_terms=len(terms), candidates=choices, omitted=left))
+    totals = Counter(row["state"] for row in procedures)
+    unavailable = not sources or not targets
+
+    def count_label(n, noun):
+        return f"{n} {noun}" if n == 1 else f"{n} {noun}s"
+
+    summary = dict(
+        verdict=(
+            f"{count_label(totals['candidate'], 'lead')}, {count_label(totals['weak_overlap'], 'weak overlap')}, "
+            f"{totals['ambiguous']} tied, {totals['insufficient']} with too few terms, "
+            f"{totals['none_found']} without a match, {totals['unknown']} unknown across "
+            f"{count_label(len(sources), 'procedure')} and {count_label(count, 'target')}. "
+            f"{count_label(len(skipped), 'unexamined file')}, {count_label(omitted, 'omitted candidate')}."
+        ),
+        state="unavailable" if unavailable else "review",
+        source_procedures=len(sources),
+        target_procedures=count,
+        source_files=len(plan["sources"]),
+        target_files=len(plan["targets"]),
+        unexamined_files=len(skipped),
+        candidate=totals["candidate"],
+        weak_overlap=totals["weak_overlap"],
+        insufficient=totals["insufficient"],
+        none_found=totals["none_found"],
+        ambiguous=totals["ambiguous"],
+        unknown=totals["unknown"],
+        omitted_candidates=omitted,
+        partial_success=bool(unavailable or skipped or omitted or totals["ambiguous"] or totals["insufficient"]),
+    )
+    if unavailable:
+        summary["verdict"] = "Counterpart comparison unavailable. " + summary["verdict"]
+    return dict(
+        summary=summary,
+        files=files,
+        unexamined=skipped,
+        procedures=procedures,
+        definition="Review leads only. Require two distinct normalized terms. Prioritize a comment pointing into a uniquely named source file and procedure range. Verify the cited revision. Next prefer terms covering at least half of each routine. Weight each shared term by 1 + ln((targets + 1)/(frequency + 1)), plus one per shared adjacent call-name pair. Show six rarest terms. Absence of a lead cannot establish missing behavior.",
+    )

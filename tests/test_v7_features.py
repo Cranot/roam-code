@@ -807,6 +807,93 @@ class TestPerFileHealth:
 
 
 class TestCoChangeEntropy:
+    def test_entropy_and_churn_survive_reindex(self, tmp_path):
+        """One shared file, two partners, and a solo change exercise the full Git pass."""
+        import sqlite3
+        from contextlib import closing
+
+        from roam.db.connection import get_db_path
+
+        (tmp_path / ".gitignore").write_text(".roam/\n")
+        git_init(tmp_path)
+        (tmp_path / "a.py").write_text("a = 1\n")
+        (tmp_path / "b.py").write_text("b = 1\n")
+        git_commit(tmp_path, "pair a and b")
+        (tmp_path / "a.py").write_text("a = 1\nx = 2\n")
+        (tmp_path / "c.py").write_text("c = 1\n")
+        git_commit(tmp_path, "pair a and c")
+        (tmp_path / "d.py").write_text("d = 1\n")
+        git_commit(tmp_path, "solo d")
+
+        def indexed_stats(*args):
+            out, rc = index_in_process(tmp_path, *args)
+            assert rc == 0, out
+            with closing(sqlite3.connect(get_db_path(tmp_path))) as conn:
+                return {
+                    path: (count, churn, entropy)
+                    for path, count, churn, entropy in conn.execute(
+                        "SELECT f.path, fs.commit_count, fs.total_churn, fs.cochange_entropy "
+                        "FROM file_stats fs JOIN files f ON f.id = fs.file_id WHERE f.path LIKE '%.py'"
+                    )
+                }
+
+        initial = {
+            "a.py": (2, 2, 1.0),
+            "b.py": (1, 1, 0.0),
+            "c.py": (1, 1, 0.0),
+            "d.py": (1, 1, None),
+        }
+
+        assert indexed_stats() == initial
+
+        # A previous build could store pairs yet erase every entropy score,
+        # and append a duplicate row each time it replayed a cached commit.
+        with closing(sqlite3.connect(get_db_path(tmp_path))) as conn:
+            conn.execute("UPDATE file_stats SET cochange_entropy = NULL")
+            conn.execute(
+                "INSERT INTO git_file_changes (commit_id, file_id, path, lines_added, lines_removed) "
+                "SELECT commit_id, file_id, path, lines_added, lines_removed FROM git_file_changes WHERE path = 'd.py'"
+            )
+            conn.commit()
+        assert indexed_stats() == initial
+
+        # Editing a.py replaces its file row while HEAD stays put.
+        (tmp_path / "a.py").write_text("a = 1\nx = 2\ny = 3\n")
+        assert indexed_stats() == initial
+
+        # Losing one of a's partners changes the distribution even when a
+        # itself stays untouched. Keep the remaining pair and solo control.
+        (tmp_path / "b.py").unlink()
+        assert indexed_stats() == {"a.py": (2, 2, 0.0), "c.py": (1, 1, 0.0), "d.py": (1, 1, None)}
+
+        # c and d keep their records, including independent coverage data.
+        lookup = "SELECT id FROM git_file_changes WHERE path = 'd.py'"
+        with closing(sqlite3.connect(get_db_path(tmp_path))) as conn:
+            original = conn.execute(lookup).fetchall()
+            assert len(original) == 1
+            conn.execute(
+                "UPDATE file_stats SET coverage_pct = 80.0 WHERE file_id = (SELECT id FROM files WHERE path = 'd.py')"
+            )
+            conn.commit()
+
+        # Restore b before committing both files.
+        (tmp_path / "b.py").write_text("b = 1\nz = 2\n")
+        git_commit(tmp_path, "pair a and b again")
+        expected = {
+            "a.py": (3, 3, 0.848),  # -log2((2/3)^2 + (1/3)^2)
+            "b.py": (2, 2, 0.0),
+            "c.py": (1, 1, 0.0),
+            "d.py": (1, 1, None),
+        }
+        actual = indexed_stats()
+        with closing(sqlite3.connect(get_db_path(tmp_path))) as conn:
+            assert conn.execute(lookup).fetchall() == original
+            assert conn.execute(
+                "SELECT coverage_pct FROM file_stats JOIN files ON files.id = file_stats.file_id WHERE path = 'd.py'"
+            ).fetchone() == (80.0,)
+        assert actual == expected
+        assert indexed_stats("--force") == expected
+
     def test_cochange_entropy_stored(self, v7_project):
         """After indexing, file_stats should have cochange_entropy values."""
         import sqlite3
@@ -824,7 +911,7 @@ class TestCoChangeEntropy:
         ).fetchall()
         conn.close()
 
-        # Files with co-change partners should have entropy
+        assert rows, "The project has co-change partners but no stored entropy"
         for r in rows:
             entropy = r["cochange_entropy"]
             assert 0.0 <= entropy <= 1.0, f"Entropy out of range: {entropy} for {r['path']}"

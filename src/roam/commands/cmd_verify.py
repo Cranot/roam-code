@@ -23,7 +23,7 @@ import re
 import stat
 import subprocess
 from collections import Counter, defaultdict
-from difflib import SequenceMatcher
+from difflib import SequenceMatcher, get_close_matches
 from pathlib import Path
 
 import click
@@ -51,7 +51,8 @@ from roam.commands.conventions_helper import CONVENTION_NEUTRAL_FILE_ROLES, has_
 from roam.commands.resolve import ensure_index
 from roam.db.connection import batched_in, find_project_root, open_db
 from roam.db.edge_kinds import call_or_ref_in_clause
-from roam.output.errors import structured_usage_error
+from roam.exit_codes import EXIT_USAGE
+from roam.output.errors import INVALID_OPTIONS, structured_usage_error
 from roam.output.formatter import json_envelope, loc, to_json
 from roam.runs.helpers import auto_log
 
@@ -813,15 +814,31 @@ def auto_select_checks(target_paths: list[str]) -> list[str]:
     return [c for c in _ALL_CHECKS if c in selected]
 
 
+def _explicit_verify_checks(value: str) -> list[str]:
+    """A malformed request must never earn PASS from a subset or the defaults."""
+    if value.strip().lower() == "all":
+        return list(_ALL_CHECKS)
+    picked = {part.strip() for part in value.split(",")}
+    invalid = sorted(picked.difference(_ALL_CHECKS))
+    if invalid:
+        bad = ", ".join(repr(name) if name else "<empty>" for name in invalid)
+        hint = ""
+        if len(invalid) == 1 and invalid[0]:
+            matches = get_close_matches(invalid[0], _ALL_CHECKS, n=1, cutoff=0.75)
+            if matches:
+                hint = f" Did you mean {matches[0]!r}?"
+        raise structured_usage_error(
+            INVALID_OPTIONS,
+            f"Invalid --checks selection {bad}.{hint} Use 'roam verify --help' for names or pass --checks all alone.",
+        )
+    return [check for check in _ALL_CHECKS if check in picked]
+
+
 def resolve_selected_checks(checks_opt: str | None, auto: bool, cfg: dict, target_paths: list[str]) -> list[str]:
     """Precedence: explicit --checks > --auto/config.auto > config.checks >
-    default-five. `--checks all` selects every available check."""
-    if checks_opt:
-        if checks_opt.strip().lower() == "all":
-            return list(_ALL_CHECKS)
-        picked = [c.strip() for c in checks_opt.split(",") if c.strip()]
-        sel = [c for c in _ALL_CHECKS if c in picked]
-        return sel or list(_DEFAULT_CHECKS)
+    defaults. `--checks all` selects every available check."""
+    if checks_opt is not None:
+        return _explicit_verify_checks(checks_opt)
     if auto or cfg.get("auto"):
         return auto_select_checks(target_paths)
     if cfg.get("checks"):
@@ -3688,13 +3705,23 @@ def _load_affected_tests_helper():
 
 
 def _rank_affected_test_entries(entries) -> list[tuple[int, int, str]]:
+    from roam.commands.cmd_affected_tests import _wildcard_possible
+
     ranked: list[tuple[int, int, str]] = []
     for entry in entries:
         path = entry.get("file")
         if not path:
             continue
-        priority = {"DIRECT": 1, "CLI_INVOKE": 1, "COLOCATED": 2}.get(entry.get("kind"), 3)
-        ranked.append((priority, int(entry.get("hops") or 9), path.replace("\\", "/")))
+        kind = entry.get("kind")
+        priority = {"DIRECT": 1, "CLI_INVOKE": 1, "FILE_INPUT": 2, "COLOCATED": 2}.get(kind, 3)
+        # Under a file cap, preserve graph and import leads before possible
+        # launches. A named possibility is more specific than a wildcard.
+        if kind == "CLI_POSSIBLE":
+            priority = 5 if _wildcard_possible(entry) else 4
+        # Within the second tier prefer observed reader syntax to proximity.
+        # This is only a sort key. File hints have no graph distance.
+        tie_break = 0 if kind == "FILE_INPUT" else int(entry.get("hops") or 9)
+        ranked.append((priority, tie_break, path.replace("\\", "/")))
     return ranked
 
 
@@ -3731,10 +3758,14 @@ def _gather_and_rank_tests(conn, sym_ids, src_paths, changed_paths, root, *, evi
         return [], _tests_unavailable("affected-tests helper unavailable")
 
     try:
-        from roam.commands.cmd_affected_tests import _include_file_inputs
+        from roam.commands.cmd_affected_tests import _include_file_inputs, _TestSources
 
-        entries = gather_affected_tests(conn, sym_ids, src_paths, root=root)
-        unreadable = _include_file_inputs(conn, root, src_paths, entries)
+        # A stale or unreadable JS import leaves a gap for that path.
+        # Keep independent runnable tests and report the gap alongside them.
+        sources = _TestSources()
+        unreadable = []
+        entries = gather_affected_tests(conn, sym_ids, src_paths, root=root, uninspected=unreadable, sources=sources)
+        unreadable.extend(_include_file_inputs(conn, root, src_paths, entries, sources))
         ranked = _rank_affected_test_entries(entries)
     except Exception as exc:  # noqa: BLE001 — never let test-discovery break the gate
         return [], _tests_unavailable(f"affected-tests discovery failed: {exc!r}")
@@ -3831,9 +3862,8 @@ def _run_impacted_pytest(ordered: list[str], root: Path, timeout: int) -> dict:
     # Absolute paths preserve identity under the selected cwd and prevent a
     # filename beginning with '-' from being interpreted as a pytest option.
     test_paths = [str((root / target).absolute()) for target in targets]
-    cmd = [interpreter, "-B", "-m", "pytest", *test_paths, "--tb=line", "-q", "-p", "no:cacheprovider"]
     try:
-        proc, execution = run_pytest_with_report(cmd, working_directory, timeout)
+        proc, execution = run_pytest_with_report(interpreter, test_paths, working_directory, timeout)
     except OSError as exc:
         result = _tests_unavailable(f"project test interpreter could not launch ({type(exc).__name__})")
         result.update(tests_targeted=len(targets), tests_total_impacted=len(ordered), test_environment=environment)
@@ -3924,7 +3954,26 @@ def _run_impacted_pytest(ordered: list[str], root: Path, timeout: int) -> dict:
         unavailable = True
     if unavailable:
         violations.extend(_tests_unavailable("pytest did not provide consistent executed-test evidence")["violations"])
+    missing = []
+    if proc.returncode == 0 and execution["state"] == "reported":
+        missing = [path for path, passed in zip(targets, execution.pop("target_passes"), strict=True) if not passed]
+        execution["targets_without_pass"] = missing
+        if missing and not unavailable:
+            violations.append(
+                {
+                    "category": "tests",
+                    "severity": SEVERITY_FAIL,
+                    "file": missing[0],
+                    "line": None,
+                    "message": f"No passing pytest case for {len(missing)} of {len(targets)} targeted files",
+                    "fix": "Check pytest selection filters, skips and collection for each listed file",
+                    "hard_block": True,
+                }
+            )
     complete = proc.returncode == 0 and not capped and not unavailable and not violations
+    # A passing subset leaves verification incomplete. Keep genuine pytest
+    # failures visible even when the file cap also deferred work.
+    incomplete = bool(missing) or (capped and proc.returncode == 0 and not unavailable)
     score = 100 if complete else 0
     return {
         "score": score,
@@ -3933,8 +3982,8 @@ def _run_impacted_pytest(ordered: list[str], root: Path, timeout: int) -> dict:
         "tests_failed": len(failed),
         "tests_total_impacted": len(ordered),
         "capped": capped,
-        "execution_state": "complete" if complete else "failed",
-        "partial_success": capped or unavailable,
+        "execution_state": "complete" if complete else "incomplete" if incomplete else "failed",
+        "partial_success": capped or unavailable or bool(missing),
         "available": not unavailable,
         "test_environment": environment,
         "test_execution": execution,
@@ -3970,8 +4019,9 @@ def _check_tests(
     uninspected = evidence["uninspected"]
     reasons = evidence["reasons"]
     python_tests, unsupported = [], []
+    pytest_scopes = {}
     for path in ordered:
-        if path.endswith(".py") and pytest_file_eligible(root, path):
+        if path.endswith(".py") and pytest_file_eligible(root, path, scope_cache=pytest_scopes):
             python_tests.append(path)
         else:
             unsupported.append(path)
@@ -3985,11 +4035,23 @@ def _check_tests(
     else:
         result = _run_selected_tests(python_tests, unsupported, root, timeout)
 
+    from roam.commands.cmd_affected_tests import _wildcard_possible
+
     count = result.get("tests_targeted", 0)
+    targeted, deferred = python_tests[:count], python_tests[count:]
+    # Count distinct files in the full selection, including those outside
+    # the preview. A possible CLI launch may still have a named command.
+    wildcard_files = {
+        group: sum(_wildcard_possible(reasons[path]) for path in paths)
+        for group, paths in (("targeted", targeted), ("deferred", deferred), ("unsupported", unsupported))
+    }
     result["test_selection"] = {
-        "targeted": [{"file": p, **reasons[p]} for p in python_tests[:count]],
-        "deferred_count": len(python_tests) - count,
-        "deferred_sample": python_tests[count : count + 25],
+        "targeted": [{"file": p, **reasons[p]} for p in targeted],
+        "deferred_count": len(deferred),
+        "deferred_by_kind": dict(Counter(reasons[p]["kind"].lower() for p in deferred)),
+        "deferred_sample": deferred[:25],
+        "unsupported_count": len(unsupported),
+        "cli_wildcard_files": wildcard_files,
         "uninspected_count": len(uninspected),
         "uninspected": uninspected[:25],
     }
@@ -7584,10 +7646,10 @@ def _dispatch_verify_command(
 @click.option(
     "--checks",
     "checks_opt",
-    default=None,
+    multiple=True,
     help=(
-        "Comma-list to run: naming,imports,error_handling,duplicates,syntax,"
-        "restore_loss,fabricated_success,unreachable_except,unchecked_result,return_in_finally,self_comparison,redundant_boolean_return,unreachable_after_return,none_eq_comparison,command_examples,claims,tenant_scope. "
+        f"Repeat or separate names with commas. Choose from {', '.join(_ALL_CHECKS)}. "
+        "Use --checks all alone to select every check. "
         "Use --checks tests to run up to 25 impacted pytest files. No candidates leaves an explicit test request "
         "incomplete. Configure tenant_guards in .roam/verify.yaml. Defaults use the standard checks or project config."
     ),
@@ -7775,6 +7837,33 @@ def verify(
             "those paths — not both.",
         )
     json_mode, token_budget, root = _verify_runtime_context(ctx)
+    # Click otherwise keeps only the last occurrence, dropping earlier gates.
+    checks_opt = ",".join(checks_opt) if checks_opt else None
+    if checks_opt is not None:
+        try:
+            # Refuse before toggling config, indexing or discovering targets.
+            _explicit_verify_checks(checks_opt)
+        except click.UsageError as error:
+            if not json_mode:
+                raise
+            envelope = json_envelope(
+                "verify",
+                summary={
+                    "verdict": f"FAIL: {error.message}",
+                    "state": "invalid_checks",
+                    "checks_run": [],
+                    "files_checked": 0,
+                    "partial_success": True,
+                    "verification_complete": False,
+                    "incomplete_reasons": ["invalid_checks"],
+                },
+                error_code=INVALID_OPTIONS,
+                persist_response=False,
+                allow_cache=False,
+                include_index_metadata=False,
+            )
+            click.echo(to_json(envelope))
+            ctx.exit(EXIT_USAGE)
     _dispatch_verify_command(
         ctx,
         root,
@@ -7820,14 +7909,24 @@ def _print_category(label: str, result: dict, fix_suggestions: bool, *, root: Pa
     if label == "TESTS" and (selection := result.get("test_selection")):
         click.echo(
             f"  Pytest selected {len(selection['targeted'])} files, "
-            f"{selection['deferred_count']} deferred, {selection['uninspected_count']} uninspected"
+            f"{selection['deferred_count']} deferred, {selection['unsupported_count']} unsupported, "
+            f"{selection['uninspected_count']} uninspected"
         )
+        wildcard = selection["cli_wildcard_files"]
+        if any(wildcard.values()):
+            click.echo(
+                f"  Unresolved CLI launches in {sum(wildcard.values())} files "
+                f"({wildcard['targeted']} targeted, {wildcard['deferred']} deferred, "
+                f"{wildcard['unsupported']} unsupported)"
+            )
         if verbose:
             for entry in selection["targeted"]:
                 via = f" via {entry['via']}" if entry.get("via") else ""
                 click.echo(f"    {entry['file']} ({entry['kind']}{via})")
             for path in selection["deferred_sample"]:
                 click.echo(f"    {path} (deferred)")
+            for path in result.get("unsupported_test_files", ())[:25]:
+                click.echo(f"    {path} (unsupported)")
             for path in selection["uninspected"]:
                 click.echo(f"    {path} (uninspected)")
     if result.get("baseline_state") == "no_commits":

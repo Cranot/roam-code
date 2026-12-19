@@ -14,7 +14,6 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
-import os
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -386,38 +385,30 @@ class TestToolDecorator:
 
         assert callable(expand_toolset)
 
-    def test_resolve_preset_default(self):
+    def test_resolve_preset_default(self, monkeypatch):
         """Default preset should be 'core'."""
         from roam.mcp_server import _resolve_preset
 
-        with patch.dict(os.environ, {}, clear=False):
-            # Remove both env vars if present
-            env = os.environ.copy()
-            env.pop("ROAM_MCP_PRESET", None)
-            env.pop("ROAM_MCP_LITE", None)
-            with patch.dict(os.environ, env, clear=True):
-                # With neither env var, default is core
-                result = _resolve_preset()
-                assert result == "core"
+        # On Windows, restoring all of os.environ can drop empty Git
+        # configuration values from later subprocesses.
+        monkeypatch.delenv("ROAM_MCP_PRESET", raising=False)
+        monkeypatch.delenv("ROAM_MCP_LITE", raising=False)
+        assert _resolve_preset() == "core"
 
-    def test_resolve_preset_explicit(self):
+    def test_resolve_preset_explicit(self, monkeypatch):
         """Explicit ROAM_MCP_PRESET should override default."""
         from roam.mcp_server import _resolve_preset
 
-        with patch.dict(os.environ, {"ROAM_MCP_PRESET": "review"}):
-            assert _resolve_preset() == "review"
+        monkeypatch.setenv("ROAM_MCP_PRESET", "review")
+        assert _resolve_preset() == "review"
 
-    def test_resolve_preset_legacy_lite_off(self):
+    def test_resolve_preset_legacy_lite_off(self, monkeypatch):
         """ROAM_MCP_LITE=0 should map to 'full' preset."""
         from roam.mcp_server import _resolve_preset
 
-        with patch.dict(os.environ, {"ROAM_MCP_LITE": "0"}, clear=False):
-            env = os.environ.copy()
-            env.pop("ROAM_MCP_PRESET", None)
-            with patch.dict(os.environ, env, clear=True):
-                env["ROAM_MCP_LITE"] = "0"
-                with patch.dict(os.environ, env, clear=True):
-                    assert _resolve_preset() == "full"
+        monkeypatch.delenv("ROAM_MCP_PRESET", raising=False)
+        monkeypatch.setenv("ROAM_MCP_LITE", "0")
+        assert _resolve_preset() == "full"
 
 
 # ---------------------------------------------------------------------------
@@ -569,6 +560,20 @@ class TestMcpCmd:
             result = runner.invoke(mcp_cmd, ["--no-auto-index"])
             assert result.exit_code == 1
             assert "roam-code[mcp]" in result.output
+
+    @pytest.mark.parametrize("error", ["No module named 'fastmcp'", "ImportError: incompatible transport"])
+    def test_transport_recovery_for_pip_and_uvx(self, monkeypatch, error):
+        import roam
+        from roam.mcp_server import mcp_cmd
+
+        version = "1.2.3"
+        monkeypatch.setattr(roam, "__version__", version)
+        monkeypatch.setattr("roam.mcp_server.mcp", None)
+        monkeypatch.setattr("roam.mcp_server._FASTMCP_IMPORT_ERROR", error)
+        result = CliRunner().invoke(mcp_cmd, ["--no-auto-index"])
+        assert result.exit_code == 1
+        assert 'python -m pip install "roam-code[mcp]"' in result.output
+        assert f'uvx --from "roam-code[mcp]=={version}" roam mcp' in result.output
 
     def test_broken_fastmcp_reports_import_error(self):
         """Installed-but-broken FastMCP should surface the import failure."""
@@ -1398,7 +1403,7 @@ class TestCompoundOperations:
         from roam.mcp_server import review_change
 
         risk = {"summary": {"verdict": "LOW 12/100"}}
-        brk = {"summary": {"verdict": "0 breaking"}}
+        brk = {"target": "HEAD~1", "summary": {"verdict": "0 breaking"}}
         diff = {"summary": {"verdict": "2 files"}}
         with patch("roam.mcp_server._run_roam") as mock:
             mock.side_effect = [risk, brk, diff]
@@ -1410,6 +1415,12 @@ class TestCompoundOperations:
         assert "pr_risk" in result
         assert "breaking_changes" in result
         assert "pr_diff" in result
+        assert result["summary"]["comparison_basis"] == {
+            "pr_risk": "unstaged",
+            "breaking_changes": "HEAD~1",
+            "pr_diff": "unstaged",
+        }
+        assert "unstaged" in result["summary"]["verdict"]
 
     def test_review_change_with_range(self):
         from roam.mcp_server import review_change
@@ -1418,18 +1429,74 @@ class TestCompoundOperations:
         with patch("roam.mcp_server._run_roam") as mock:
             mock.return_value = data
             review_change(commit_range="main..HEAD")
+            assert mock.call_args_list[0][0][0] == ["pr-risk", "main..HEAD"]
             assert mock.call_args_list[1][0][0] == ["breaking", "main..HEAD"]
-            assert "--range" in mock.call_args_list[2][0][0]
+            assert mock.call_args_list[2][0][0] == ["pr-diff", "--range", "main..HEAD"]
+
+    def test_review_change_range_wins_over_staged_for_every_child(self):
+        from roam.mcp_server import review_change
+
+        with patch("roam.mcp_server._run_roam", return_value={"summary": {"verdict": "ok"}}) as run:
+            review_change(staged=True, commit_range="base..tip", budget=800)
+        assert [c.args[0] for c in run.call_args_list] == [
+            ["--budget", "800", "pr-risk", "base..tip"],
+            ["--budget", "800", "breaking", "base..tip"],
+            ["--budget", "800", "pr-diff", "--range", "base..tip"],
+        ]
 
     def test_review_change_staged(self):
         from roam.mcp_server import review_change
 
         data = {"summary": {"verdict": "ok"}}
-        with patch("roam.mcp_server._run_roam") as mock:
-            mock.return_value = data
-            review_change(staged=True)
-            assert "--staged" in mock.call_args_list[0][0][0]
-            assert "--staged" in mock.call_args_list[2][0][0]
+        with patch("roam.mcp_server._run_roam", return_value=data) as run:
+            result = review_change(staged=True)
+        assert [c.args[0] for c in run.call_args_list] == [["pr-risk", "--staged"], ["pr-diff", "--staged"]]
+        assert result["summary"]["partial_success"] is True
+        assert result["summary"]["failed_subcommands"] == ["breaking_changes"]
+        assert result["breaking_changes"]["summary"]["state"] == "unsupported_staged"
+
+    def test_review_change_uses_committed_range_in_clean_checkout(self, project_factory, monkeypatch):
+        from roam.mcp_server import review_change
+
+        root = project_factory(
+            {"calc.py": "def calc(x):\n    return x + 1\n"},
+            extra_commits=[({"calc.py": "def calc(x):\n    return x + 2\n"}, "change calc")],
+        )
+        monkeypatch.chdir(root)
+        result = review_change(commit_range="HEAD~1..HEAD")
+        assert result["pr_risk"]["summary"]["changed_files"] == 1
+        assert result["pr_risk"]["per_file"][0]["path"] == "calc.py"
+        assert result["summary"]["partial_success"] is False
+        assert result["summary"]["failed_subcommands"] == []
+
+        invalid = review_change(commit_range="missing-ref..HEAD")
+        assert invalid["summary"]["partial_success"] is True
+        assert invalid["summary"]["state"] == "git_error"
+        assert invalid["summary"]["failed_subcommands"] == ["pr_risk", "breaking_changes", "pr_diff"]
+
+        empty = review_change(commit_range="HEAD..HEAD")
+        assert empty["summary"]["state"] == "no_changes"
+        assert empty["summary"]["partial_success"] is True
+        assert empty["pr_risk"]["summary"]["partial_success"] is False
+
+    def test_review_change_retains_partial_child_without_changing_other_compounds(self):
+        from roam.mcp_server import _compound_envelope
+
+        child = {"summary": {"verdict": "One path skipped", "partial_success": True}}
+        report = _compound_envelope("review-change", [("pr_diff", child)])
+        assert report["summary"]["partial_success"] is True
+        assert report["summary"]["failed_subcommands"] == ["pr_diff"]
+        assert report["pr_diff"] == child
+        assert _compound_envelope("for-refactor", [("pr_diff", child)])["summary"]["partial_success"] is False
+
+    def test_review_change_preserves_partial_index_state(self):
+        from roam.mcp_server import _compound_envelope
+
+        risk = {"summary": {"state": "partial_index", "partial_success": True, "verdict": "1 of 2 files mapped"}}
+        report = _compound_envelope("review-change", [("pr_risk", risk)])
+        assert report["summary"]["state"] == "partial_index"
+        assert report["summary"]["failed_subcommands"] == ["pr_risk"]
+        assert report["pr_risk"] == risk
 
     def test_diagnose_issue(self):
         from roam.mcp_server import diagnose_issue

@@ -6,7 +6,7 @@ decorations in `src/roam/mcp_server.py` by `dev/build_readme_counts.py`. Edit
 tool docstrings in source before regenerating the inventory.
 
 <!-- BEGIN auto-count:mcp-tools-headline -->
-**259 tools · 17 in the default `core` preset · 8 selectable presets** (`core`, `review`, `refactor`, `debug`, `architecture`, `compliance`, `compile-curated`, `full`).
+**261 tools · 17 in the default `core` preset · 8 selectable presets** (`core`, `review`, `refactor`, `debug`, `architecture`, `compliance`, `compile-curated`, `full`).
 <!-- END auto-count:mcp-tools-headline -->
 
 ```bash
@@ -43,7 +43,7 @@ first-run flow and the canonical agent sequence, and the
 [README](../README.md#mcp-server) for the preset overview.
 
 <!-- BEGIN auto-count:mcp-tools-list-summary -->
-## MCP tool list (all 259)
+## MCP tool list (all 261)
 <!-- END auto-count:mcp-tools-list-summary -->
 
 <!-- BEGIN auto-count:mcp-tools-list-table -->
@@ -53,7 +53,7 @@ first-run flow and the canonical agent sequence, and the
 | `roam_adversarial` | Frame architectural issues in changed files as challenges the developer must defend: CRITICAL (new cyclic dependencies), HIGH (layer violations, high-confidence anti-patterns), WARNING (cross-cluster coupling, high fan-out), INFO (orphaned symbols). Composes cycles + clusters + layers + catalog + dead + complexity. Different from ``roam_diff`` (blast-radius facts) -- this is the architecture-review framing for code-review agents. |
 | `roam_adversarial_review` | Adversarial architecture review: challenges about cycles, anti-patterns, coupling. |
 | `roam_affected` | Monorepo impact analysis: find all affected packages/modules from changes. |
-| `roam_affected_tests` | List test candidates after editing a symbol or file. Runtime inputs may affect other tests. Run broader checks for unverified configuration paths. Use when user asks 'which tests do I run?', 'what tests cover X?', or after Edit/Write. Walks reverse-dependencies with hop distance — closer hops run first. For a full pre-commit check (blast radius + fitness + tests), use roam_prepare_change. |
+| `roam_affected_tests` | List test candidates after editing a symbol or file. Runtime inputs may affect other tests. Run broader checks for unverified configuration paths. Use first for a limited first run with a reason per file. Check omitted matches. For a full pre-commit check (blast radius + fitness + tests), use roam_prepare_change. |
 | `roam_agent_context` | Extract a single agent's partition from the full agent plan: write scope, read-only dependencies, interface contracts, coordination instructions, and key symbols. Different from ``roam_agent_plan`` (full multi-agent view) and ``roam_orchestrate`` (operational dispatch with merge order) -- this is the focused per-worker packet for one agent. |
 | `roam_agent_export` | Generate AI agent context file (CLAUDE.md/AGENTS.md/.cursorrules) from index. |
 | `roam_agent_opt` | Detect weak agent-contract shape in roam's tool descriptions and envelopes and recommend the stronger shape. |
@@ -62,7 +62,7 @@ first-run flow and the canonical agent sequence, and the
 | `roam_ai_ratio` | Inspect AI-associated source/Git patterns as an uncalibrated score, not an authorship estimate. |
 | `roam_ai_readiness` | AI readiness score (0-100): how effectively AI agents can work on this codebase. |
 | `roam_alerts` | Active health alerts: thresholds breached on tangle, complexity, churn, or coverage. |
-| `roam_algo` | Review algorithm choices. Use task='repeated-lookup' for first matches and ordered groups. |
+| `roam_algo` | Review algorithm choices. Use task='repeated-lookup' for first matches and ordered groups. Use procedure_frame='orders.prg:Post' to inspect one FoxPro procedure. |
 | `roam_annotate_symbol` | Add persistent annotation to a symbol/file for future agent sessions. |
 | `roam_api` | List the public API surface — exported public symbols with signatures and docs. |
 | `roam_api_changes` | Detect breaking and non-breaking API changes vs a git ref. |
@@ -87,7 +87,7 @@ first-run flow and the canonical agent sequence, and the
 | `roam_budget_check` | Check changes against architectural budgets (cycles, health floor, complexity). |
 | `roam_bus_factor` | Score knowledge-concentration risk per directory: Shannon entropy over unique authors, primary-author share, last activity, and a staleness factor. Flags CRITICAL / HIGH / MEDIUM / LOW per module. Different from ``roam_owner`` (per-file blame) and ``roam_congestion`` (too-many-authors merge-conflict risk) -- this measures knowledge-loss risk. |
 | `roam_capsule_export` | Sanitized structural graph export without code bodies (privacy-safe). |
-| `roam_case_table` | Run a pre-change case table with input partitions and observed test calls. |
+| `roam_case_table` | Run a pre-change case table with input partitions and observed test calls. Compare two local captures with cases=plan_path and runner_results=[reference_path, observed_path]. Use emit_test and require_receipt to generate a checker that requires an independent file digest. Set expect_capture_sha256 to check the paired capture now. Add handover_status with the approved strict checker SHA-256 to return only the rule decision without counts. |
 | `roam_catalog` | Return the full machine-readable list of every roam MCP tool currently registered, including title, description, and capability flags (core / read_only / destructive). Use this once at session start to discover what's available without enumerating tools. |
 | `roam_causal_graph` | Build per-symbol causal graphs: edges from inputs (parameters / globals / env reads) to sinks (side-effecting calls / return / raise / mutation). Six causal kinds: ``param_to_effect``, ``param_to_return``, ``global_to_effect``, ``global_to_mutation``, ``env_to_effect``, ``param_to_raise``. Heuristic line-level text scan -- false negatives expected. Different from ``roam_taint`` (cross-symbol taint propagation) -- this is intra-symbol dataflow only. |
 | `roam_cga_emit` | Emit a Code Graph Attestation — in-toto v1 statement whose predicateType is the identifier `https://roam-code.com/spec/CodeGraph/v1` (or `https://roam-code.com/spec/CodeGraph-AIBOM/v1` with --aibom). Those are in-toto TypeURIs, not fetchable pages; the predicate schema is documented at https://roam-code.com/docs/architecture. Merkle root over symbol fingerprints + edge-bundle digest. Optional cosign keyless or offline signing. |
@@ -116,6 +116,7 @@ first-run flow and the canonical agent sequence, and the
 | `roam_critique` | Post-edit patch verifier. Pass `git diff` output as diff_text. Catches clones-not-edited (sibling duplicates the agent missed) and high-blast-radius edits. Uses indexed relationships and heuristic checks; incomplete evidence is disclosed. Triggers: 'review my patch', 'is this PR safe?', after generating any non-trivial diff. |
 | `roam_cut` | Find fragile domain boundaries via minimum-cut analysis. Computes the thinnest edge cuts between architectural clusters and the highest-impact 'leak edges' whose removal would best improve domain isolation. Different from ``roam_split`` (decomposes a single file) -- this finds boundaries between clusters. |
 | `roam_cut_analysis` | Minimum cut analysis: fragile domain boundaries, highest-impact leak edges. |
+| `roam_cutover` | Review a roam-transition-v1 JSON file for a rollout with a tested return from each step. |
 | `roam_cycle_break` | Recommend the smallest extraction that breaks each import/call cycle. Returns one actionable refactor suggestion per cycle: which symbols to extract and where to move them. Use after roam_cycles to get fix advice. |
 | `roam_cycles` | Show import/call cycles (Tarjan strongly-connected components) of the symbol graph. Returns per-cycle size, member files/symbols, and an `actionable` flag (spans >=2 distinct non-test files). The focused counterpart to the cycles section of ``roam_health``; sibling of ``roam_clusters`` / ``roam_layers``. |
 | `roam_dark_matter` | File pairs that co-change without structural links (hidden coupling). |
@@ -146,7 +147,7 @@ first-run flow and the canonical agent sequence, and the
 | `roam_entry_points` | Catalog every entry point into the codebase: HTTP routes, CLI commands, scheduled jobs, event handlers, message consumers, main functions, and exports. Reports per-entry reachability coverage -- what fraction of symbols each entry transitively reaches through the call graph. |
 | `roam_envelope_diff` | Diff two roam compile envelopes: probe families, classifier, artifact distribution, confidence. Use for regression CI or to compare before/after a classifier change. Pass two prompt strings or two cache keys. |
 | `roam_eval_retrieve` | Run the retrieval eval harness over a labeled task set. Reports recall@K, mean reciprocal rank, and per-task diagnostics. Supports a weight sweep and CodeRAG-Bench / BEIR emit formats for public leaderboard submission. |
-| `roam_evidence_diff` | Diff two ``ChangeEvidence`` packets: shows hash drift, schema drift, added/removed refs, missing evidence, and changed verdicts. Useful for reviewing PR re-runs, comparing replay windows, or auditing whether a fresh evidence packet has improved or regressed against a stored baseline. Different from ``roam_compare`` (two-index structural delta) -- this is the two-packet evidence delta. |
+| `roam_evidence_diff` | Compare citations at two pinned Git commits with claims=manifest_path. Set changed_context to look for missing PHP helpers in a small diff. Alternatively, compare two evidence packets for hash drift, schema changes, added or removed references, missing evidence and changed verdicts. |
 | `roam_evidence_doctor` | Diagnose a ChangeEvidence packet's health: schema validity, closed-enum conformance, content_hash integrity, completeness banner tier (STRONG / PARTIAL / INSUFFICIENT), declared redactions, and actionable next steps for partial / missing evidence questions. Read-only. |
 | `roam_evidence_oscal` | Emit an OSCAL v1.2 document. Default kind='control-mapping' compiles the roam control map (maps roam evidence to EU AI Act, ISO/IEC 42001, NIST AI RMF, NIST AI 600-1, NIST SP 800-218A, SOC 2, internal AI-change policy). kind='assessment-results' compiles a per-run AR document from a ChangeEvidence packet (requires evidence_path); AR mandates an Assessment Plan reference — pass import_ap_ref for an external AP or omit it to inline a synthesized stub AP. Supports evidence for the listed frameworks — does not certify compliance. Two roam-specific concepts (authority_refs, redactions) surface as OSCAL ``prop`` extensions under the ``urn:roam:oscal:v1`` namespace. |
 | `roam_expand_toolset` | List available tool presets or show contents of a preset. Presets: core (minimal), review, refactor, debug, architecture, compliance, compile-curated, and full (every tool). Pass a preset name to list its tools. |
@@ -157,7 +158,7 @@ first-run flow and the canonical agent sequence, and the
 | `roam_findings_count` | Show per-detector finding counts. Useful for spotting which detectors have migrated to the central registry vs which are still only emitting to their detector-specific tables. |
 | `roam_findings_list` | List rows from the central findings registry, optionally filtered by detector or subject. Cross-detector view -- every migrated detector (clones, dead, complexity, smells, n1, missing-index, ...) emits here behind one schema. |
 | `roam_findings_show` | Show full detail for a single finding by its stable ``finding_id_str``. Returns the detector version, subject, confidence tier, claim, evidence JSON, and any suppressions. |
-| `roam_fingerprint` | Topology fingerprint for cross-repo comparison or structural drift tracking. |
+| `roam_fingerprint` | Compare graph topology or find matching procedure leads before indexing with counterparts=plan_path. |
 | `roam_fitness` | Run architectural fitness functions from ``.roam/fitness.yaml``. Rule ``type`` is a closed set: ``dependency`` (also how layering is enforced -- forbid the edge), ``metric``, ``naming``, ``trend``; any other type is reported ERROR and exits non-zero rather than being skipped (W1450). Different from ``roam_preflight`` (compound 6-signal pre-edit gate) -- this is the dedicated fitness surface with per-rule output, baseline / delta mode, and trend regression guards. |
 | `roam_flag_dead` | Detect potentially stale feature-flag code: flags referenced only once, flags always checked with the same boolean default, and flags clustered in a single file. Recognises LaunchDarkly, Unleash, Split, generic ``feature_flag(...)`` calls, and ``FEATURE_*`` env-var patterns. Different from ``roam_dead_code`` (graph-unreachable symbols) -- this targets code that is alive in the graph but gated behind flags that may never fire. |
 | `roam_fleet_plan` | Plan a multi-agent fleet for a goal — graph-aware partition (Louvain + co-change) emits .roam-fleet.json for Composio / Copilot CLI / raw. |
@@ -268,6 +269,7 @@ first-run flow and the canonical agent sequence, and the
 | `roam_spectral` | Spectral bisection: Fiedler vector partition tree and modularity gap. |
 | `roam_split` | Analyse a file's internal call / reference graph and propose natural decomposition groups via Louvain community detection. Reports per-group isolation %, internal vs cross-group edges, and ranked extraction candidates (groups with >=3 symbols and >=50% isolation). Different from ``roam_clusters`` (repo-wide module partitioning) -- this analyses ONE file's internal seams. |
 | `roam_stale_refs` | Find dangling file references — markdown links / HTML href-src / backtick paths whose target is missing. v12.48 adds anchor validation, confidence-tagged hints, --diff branch filter, --fix preview/apply, and --sort-by ranking. Set enrich_with_llm=True for LLM-sampled hints on findings the deterministic providers couldn't resolve. |
+| `roam_states` | Find a minimum set of checks distinguishing observed states in a roam-transition-v1 JSON file. |
 | `roam_stats` | Aggregate high-level statistics: language / role / kind counts plus a recent-commit activity counter over a configurable window. Different from ``roam_metrics`` (per-symbol static-metric report) and ``roam_graph_stats`` (graph-wide topology stats) -- this is the language-and-role inventory snapshot. |
 | `roam_suggest_refactoring` | Rank proactive refactoring candidates using complexity/coupling/churn/smells. |
 | `roam_suggest_reviewers` | Suggest optimal code reviewers for changed files. |

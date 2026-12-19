@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 import subprocess
 
 from tests.conftest import index_in_process, invoke_cli
@@ -94,3 +95,66 @@ def test_a_changeset_check_without_history_is_not_a_pass(tmp_path, cli_runner, m
     assert summary["history_state"] == "outside_history_window", summary
     assert summary["partial_success"] is True
     assert "complete changeset" not in summary["verdict"]
+
+
+def _pattern_history():
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    conn.executescript("""
+        CREATE TABLE files (id INTEGER PRIMARY KEY, path TEXT UNIQUE);
+        CREATE TABLE git_hyperedge_members (hyperedge_id INTEGER, file_id INTEGER);
+        CREATE INDEX by_file ON git_hyperedge_members(file_id);
+        CREATE INDEX by_edge ON git_hyperedge_members(hyperedge_id);
+    """)
+    conn.executemany("INSERT INTO files VALUES (?, ?)", ((i, f"{i:04d}.py") for i in range(1, 1501)))
+    return conn
+
+
+def test_surprise_keeps_the_first_pattern_on_a_tie_without_per_edge_queries():
+    from contextlib import closing
+
+    from roam.commands.cmd_coupling import _compute_surprise
+
+    with closing(_pattern_history()) as conn:
+        assert _compute_surprise(conn, [1]) == (0.0, None, 0.0)
+        assert _compute_surprise(conn, [1, 2]) == (0.5, None, 0.0)
+        # Repeated membership must not inflate overlap or the union. The first
+        # matching edge wins a tie even when its ID sorts last.
+        conn.executemany(
+            "INSERT INTO git_hyperedge_members VALUES (?, ?)",
+            [(999, 1), (999, 1), (999, 3), (999, 3), (999, 3)],
+        )
+        conn.executemany(
+            "INSERT INTO git_hyperedge_members VALUES (?, ?)",
+            ((edge, fid) for edge in range(1, 802) for fid in (1, 4)),
+        )
+        statements = []
+        conn.set_trace_callback(statements.append)
+        assert _compute_surprise(conn, [2, 1, 1]) == (0.667, ["0001.py", "0003.py"], 0.333)
+        assert len(statements) <= 6
+
+
+def test_surprise_merges_overlap_across_batches_before_scoring():
+    from contextlib import closing
+
+    from roam.commands.cmd_coupling import _compute_surprise
+
+    with closing(_pattern_history()) as conn:
+        conn.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 400)
+        conn.executemany(
+            "INSERT INTO git_hyperedge_members VALUES (?, ?)",
+            [(1, 1), (1, 2), (2, 1), (2, 401), (2, 801), (2, 801), (2, 1201), (2, 1201)],
+        )
+        assert _compute_surprise(conn, list(range(1, 1002))) == (
+            0.997,
+            ["0001.py", "0401.py", "0801.py", "1201.py"],
+            0.003,
+        )
+        # Legacy data may contain a pattern larger than today's writer allows.
+        conn.executemany("INSERT INTO git_hyperedge_members VALUES (3, ?)", ((i,) for i in range(1, 503)))
+        assert _compute_surprise(conn, [1, 2]) == (0.0, ["0001.py", "0002.py"], 1.0)
+        assert _compute_surprise(conn, list(range(1, 503))) == (
+            0.0,
+            [f"{i:04d}.py" for i in range(1, 503)],
+            1.0,
+        )

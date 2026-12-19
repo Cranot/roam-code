@@ -142,7 +142,7 @@ def _reference():
     return HomepageParser((SITE / "docs/command-reference.html").read_text(encoding="utf-8"))
 
 
-@pytest.mark.parametrize("command", ["roam algo", "roam complexity"])
+@pytest.mark.parametrize("command", ["roam algo", "roam complexity", "roam affected-tests", "roam evidence-diff"])
 def test_homepage_command_action_reaches_specific_guidance(command):
     home = HomepageParser((SITE / "index.html").read_text(encoding="utf-8"))
     actions = [

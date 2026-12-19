@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import shlex
 import sqlite3
 from collections import Counter
@@ -20,6 +21,7 @@ import click
 
 from roam.capability import roam_capability
 from roam.commands.case_table_analysis import (
+    MAX_CASE_BYTES,
     UNKNOWN,
     bind_call,
     combinations,
@@ -119,10 +121,18 @@ def _translation_verdict(plan):
         return "One candidate fits the supplied answers"
     if not plan["minimum"]:
         return f"{remaining} candidates still agree. Add distinguishing inputs"
-    return (
-        f"{remaining} candidates remain. Minimum batch of {plan['minimum']} checks separates "
-        f"{plan['separable_pairs']} pairs, with {plan['tied_pairs']} pairs still tied"
-    )
+    minimum = plan["minimum"]
+    pairs = plan["separable_pairs"]
+    ties = plan["tied_pairs"]
+    batch = "1 check separates" if minimum == 1 else f"{minimum} checks separate"
+    verdict = f"{remaining} candidates remain. {batch} {pairs} {'pair' if pairs == 1 else 'pairs'} at minimum"
+    if ties:
+        verdict += f", with {ties} {'pair' if ties == 1 else 'pairs'} still tied"
+    challenge = plan.get("challenge_minimum")
+    if challenge and challenge < minimum:
+        tests = "1 check challenges" if challenge == 1 else f"{challenge} checks challenge"
+        verdict += f". {tests} the current result against all distinguishable alternatives"
+    return verdict
 
 
 def _check_verdict(checks):
@@ -217,7 +227,18 @@ def _membership_summary(summary, report):
         )
 
 
-def _case_counts(ctx, command, groups, probe, checks, state, plan, followups, membership):
+def _sequence_verdict(report):
+    counts = report["counts"]
+    return (
+        f". Compared {counts['compared']} array pairs. Differences by order only {counts['order_only']}, "
+        f"multiplicity {counts['multiplicity_only']}, distinct values {counts['different_values']}. "
+        f"Array type mismatches {counts['type_mismatch']}"
+    )
+
+
+def _case_counts(
+    ctx, command, groups, probe, checks, state, plan, followups, membership, *, sequences=None, receipt_matched=False
+):
     """Build only fixed names and aggregate values. Never project a full case report."""
     from roam.db.freshness import query_index_freshness
 
@@ -253,6 +274,9 @@ def _case_counts(ctx, command, groups, probe, checks, state, plan, followups, me
         return {s: {k: report[s][k] for k in keys} for s in sides if s in report}
 
     counts = {}
+    if sequences:
+        counts["sequences"] = sequences["counts"]
+        verdict += _sequence_verdict(sequences)
     if plan:
         keys = (
             "candidates",
@@ -321,10 +345,66 @@ def _case_counts(ctx, command, groups, probe, checks, state, plan, followups, me
     if followups:
         counts["followups"] = followups["counts"]
         _include_followups(summary, followups)
+    if receipt_matched:
+        summary["capture_receipt"] = "matched"
+        summary["verdict"] += ". Capture receipt matched"
     return _emit_counts(ctx, command, summary, counts)
 
 
-def paired_report(ctx, command, cases, *, symbol=None, cap=256, counts_only=False, emit_test=False):
+def _read_case_file(filename, label):
+    path = Path(filename)
+    try:
+        if path.is_file() and path.stat().st_size <= MAX_CASE_BYTES:
+            with path.open("rb") as stream:
+                raw = stream.read(MAX_CASE_BYTES + 1)
+            if len(raw) <= MAX_CASE_BYTES:
+                return raw
+    except OSError as exc:
+        raise ValueError(f"Cannot read the local {label} file") from exc
+    raise ValueError(f"Supply a local {label} file up to 1 MiB")
+
+
+def _handover_status(ctx, decision):
+    """Emit only fixed decision fields. Do not construct a detailed report first."""
+    from roam.exit_codes import EXIT_GATE_FAILURE, EXIT_PARTIAL, EXIT_SUCCESS
+    from roam.output.formatter import aggregate_envelope
+
+    verdict, action, code = {
+        "satisfied": ("Reviewed membership rule satisfied", "record_comparison", EXIT_SUCCESS),
+        "different": ("Reviewed membership rule violated", "review_locally", EXIT_GATE_FAILURE),
+        "unknown": ("Handover unverified. Recover evidence locally", "recover_evidence", EXIT_PARTIAL),
+    }[decision]
+    if (ctx.obj or {}).get("json"):
+        summary = {
+            "mode": "handover_status",
+            "status": "incomplete" if decision == "unknown" else "compared",
+            "partial_success": decision == "unknown",
+            "decision": decision,
+            "next_action": action,
+            "verdict": verdict,
+        }
+        result = aggregate_envelope("case-table", summary, {})
+        del result["counts"]
+        click.echo(to_json(result))
+    else:
+        click.echo(f"VERDICT: {verdict}")
+    ctx.exit(code)
+
+
+def paired_report(
+    ctx,
+    command,
+    cases,
+    *,
+    symbol=None,
+    cap=256,
+    counts_only=False,
+    emit_test=False,
+    runner_results=None,
+    require_receipt=False,
+    expect_capture_sha256=None,
+    handover_status=None,
+):
     """Three views of the same observations. Never execute a target or infer an oracle."""
     from roam.catalog.tasks import REVIEW_EXAMPLES
     from roam.commands.case_table_analysis import (
@@ -332,17 +412,22 @@ def paired_report(ctx, command, cases, *, symbol=None, cap=256, counts_only=Fals
         compare_case_pairs,
         field_checks,
         followup_plan,
+        join_runner_results,
         membership_report,
         membership_test,
         read_case_pairs,
+        sequence_report,
         state_groups,
         translation_plan,
     )
     from roam.db.freshness import StaleQueryIndexError
-    from roam.graph.fingerprint import case_fingerprints
+    from roam.graph.fingerprint import case_fingerprints, case_value
 
     options = ctx.obj or {}
-    if counts_only and options.get("select"):
+    status_only = handover_status is not None
+    if (counts_only or status_only) and options.get("select"):
+        if status_only:
+            raise click.UsageError("Use --handover-status without --select to retain the complete decision.")
         raise click.UsageError("Use --counts-only without --select to retain the complete aggregate report.")
 
     def emit(summary, **fields):
@@ -358,32 +443,65 @@ def paired_report(ctx, command, cases, *, symbol=None, cap=256, counts_only=Fals
         )
         click.echo(to_json(envelope))
 
+    receipt_error = {}
     try:
         allowed = {"cases", "counts_only"}
         if counts_only and command == "fingerprint":
             allowed.add("compact")
         if command == "case-table":
-            allowed.update(("symbol", "max_rows", "emit_test"))
+            allowed.update(
+                ("symbol", "max_rows", "emit_test", "runner_results", "require_receipt", "expect_capture_sha256")
+            )
+        if status_only:
+            allowed.add("handover_status")
+            if (
+                command != "case-table"
+                or counts_only
+                or emit_test
+                or require_receipt
+                or expect_capture_sha256 is None
+                or not re.fullmatch("[0-9a-fA-F]{64}", handover_status)
+            ):
+                return _handover_status(ctx, "unknown")
+        if require_receipt and not emit_test:
+            raise ValueError("Use --require-receipt with --emit-test to generate a receipt-bound checker")
+        if expect_capture_sha256 is not None and not re.fullmatch("[0-9a-fA-F]{64}", expect_capture_sha256):
+            receipt_error["capture_receipt"] = "invalid"
+            raise ValueError("Supply the expected capture SHA-256 as 64 hex digits")
         if emit_test and (counts_only or not options.get("json") or options.get("select")):
             raise ValueError("Use --emit-test with --json and a full --cases report")
         if cases is None:
-            raise ValueError("Supply --cases with --emit-test" if emit_test else "Supply --cases with --counts-only")
+            option = "--runner-results" if runner_results else "--emit-test" if emit_test else "--counts-only"
+            if expect_capture_sha256 is not None:
+                option = "--expect-capture-sha256"
+            raise ValueError(f"Supply --cases with {option}")
         if any(
             ctx.get_parameter_source(k) == click.core.ParameterSource.COMMANDLINE for k in ctx.params.keys() - allowed
         ):
             raise ValueError("Use --cases separately from scanning, generation and topology options")
-        path = Path(cases)
-        if not path.is_file() or path.stat().st_size > 1_048_576:
-            raise ValueError("Supply a local JSON file up to 1 MiB")
-        with path.open("rb") as stream:
-            raw = stream.read(1_048_577)
-        if len(raw) > 1_048_576:
-            raise ValueError("Case file exceeds 1 MiB")
+        raw = _read_case_file(cases, "JSON")
         document = read_case_pairs(raw.decode("utf-8-sig"), counts_only=counts_only)
+        receipt = None
+        if runner_results:
+            reference, observed = runner_results
+            captures = {
+                "reference": _read_case_file(reference, "reference JSONL"),
+                "observed": _read_case_file(observed, "observed JSONL"),
+            }
+            document, receipt = join_runner_results(document, hashlib.sha256(raw).hexdigest(), captures)
+        # Direct captures retain their exact file bytes. A join has no paired file
+        # on disk, so bind the compact UTF-8 serialization before mutating the doc.
+        capture_digest = None
+        if emit_test or expect_capture_sha256 is not None:
+            payload = case_value(document).encode("utf-8") if receipt else raw
+            capture_digest = hashlib.sha256(payload).hexdigest()
+            if expect_capture_sha256 is not None and expect_capture_sha256.lower() != capture_digest:
+                receipt_error["capture_receipt"] = "mismatch"
+                raise ValueError("Capture receipt mismatch. Retrieve the current paired file from the producing job")
         review = REVIEW_EXAMPLES.get(document["task"])
         if not review:
             raise ValueError("Choose an algo task with a review example, such as accumulation, membership or groupby")
-        if counts_only:
+        if counts_only or status_only:
             from roam.commands.resolve import _existing_index_recovery_state
             from roam.db.connection import db_exists
 
@@ -396,8 +514,8 @@ def paired_report(ctx, command, cases, *, symbol=None, cap=256, counts_only=Fals
         with open_db(readonly=True) as conn, memo_lookup_scope():
             location = _bind_cases(conn, document, symbol)
         rows = document.pop("cases")
-        membership = membership_report(rows, document.get("membership"), counts_only=counts_only)
-        if emit_test:
+        membership = membership_report(rows, document.get("membership"), counts_only=counts_only or status_only)
+        if emit_test or status_only:
             test_document = document.copy()
             from roam.db.freshness import query_index_freshness
 
@@ -406,6 +524,14 @@ def paired_report(ctx, command, cases, *, symbol=None, cap=256, counts_only=Fals
             freshness = query_index_freshness()
             if freshness is None or freshness.skipped or freshness.state != "fresh":
                 raise ValueError("Refresh the index before generating a regression test")
+            # Bind the reviewed population, rule, inputs and reference without loading
+            # or executing a script from the job. The current observation can differ.
+            checker = membership_test(test_document, rows, require_receipt=status_only or require_receipt)
+            checker_sha256 = hashlib.sha256(checker.encode("utf-8")).hexdigest()
+            if status_only:
+                if checker_sha256 != handover_status.lower():
+                    return _handover_status(ctx, "unknown")
+                return _handover_status(ctx, "different" if membership["violations"] else "satisfied")
         plan = (
             translation_plan(document["alternatives"], rows, case_costs=document.pop("case_costs", None))
             if "alternatives" in document
@@ -413,18 +539,28 @@ def paired_report(ctx, command, cases, *, symbol=None, cap=256, counts_only=Fals
         )
         alternatives = document.pop("alternatives", {})
         groups, contrast = compare_case_pairs(rows, find_contrast=not counts_only)
+        sequences = sequence_report(groups, counts_only=counts_only)
         fingerprints = None if counts_only else case_fingerprints(rows)
         probe = None
         if "probe" in document:
             probe = case_probe(document["probe"], rows, proposal_cap=cap if command == "case-table" else None)
         checks = (
-            field_checks(document["checks"], rows, probe, alternatives, allow_empty="followups" in document)
+            field_checks(
+                document["checks"],
+                rows,
+                probe,
+                alternatives,
+                # Both runners can finish with no captured IDs. Keep the plan and the missing sides.
+                allow_empty="followups" in document or receipt is not None,
+            )
             if "checks" in document
             else None
         )
         followups = followup_plan(document, rows, alternatives) if "followups" in document else None
         state = state_groups(document["state_key"], rows, document.get("checks")) if "state_key" in document else None
     except (OSError, ValueError, RecursionError, click.ClickException, sqlite3.Error) as exc:
+        if status_only:
+            return _handover_status(ctx, "unknown")
         if counts_only:
             status, verdict, code = (
                 "invalid_cases",
@@ -435,12 +571,21 @@ def paired_report(ctx, command, cases, *, symbol=None, cap=256, counts_only=Fals
                 status, verdict, code = "stale_index", "Run roam index to refresh the stale index", 1
             elif isinstance(exc, (click.ClickException, sqlite3.Error)):
                 status, verdict, code = "index_unavailable", "Complete roam index before comparing cases", 1
-            _emit_counts(ctx, command, {"verdict": verdict, "status": status, "partial_success": True}, {})
+            if receipt_error:
+                verdict = f"Capture receipt {receipt_error['capture_receipt']}. Check the producing job"
+            _emit_counts(
+                ctx, command, {"verdict": verdict, "status": status, "partial_success": True, **receipt_error}, {}
+            )
             ctx.exit(code)
         if isinstance(exc, (click.ClickException, sqlite3.Error)):
             raise
         reason = str(exc) if isinstance(exc, ValueError) and not isinstance(exc, UnicodeError) else type(exc).__name__
-        summary = {"verdict": f"Cannot compare cases. {reason}", "status": "invalid_cases", "partial_success": True}
+        summary = {
+            "verdict": f"Cannot compare cases. {reason}",
+            "status": "invalid_cases",
+            "partial_success": True,
+            **receipt_error,
+        }
         if options.get("json"):
             emit(summary, rows=[])
         else:
@@ -448,7 +593,19 @@ def paired_report(ctx, command, cases, *, symbol=None, cap=256, counts_only=Fals
         ctx.exit(2)
 
     if counts_only:
-        return _case_counts(ctx, command, groups, probe, checks, state, plan, followups, membership)
+        return _case_counts(
+            ctx,
+            command,
+            groups,
+            probe,
+            checks,
+            state,
+            plan,
+            followups,
+            membership,
+            sequences=sequences,
+            receipt_matched=expect_capture_sha256 is not None,
+        )
     different = len(groups["different"])
     missing = len(groups["missing"])
     missing_counts, missing_label = _missing_evidence(groups)
@@ -480,11 +637,25 @@ def paired_report(ctx, command, cases, *, symbol=None, cap=256, counts_only=Fals
         "fingerprints": fingerprints,
         "definition": "Typed JSON on supplied inputs. Hashes bind the target and listed files. Reference and execution are caller-supplied.",
     }
+    if sequences:
+        data["sequence_report"] = sequences
+        summary["verdict"] += _sequence_verdict(sequences)
     if membership:
         _membership_summary(summary, membership)
         data["membership_report"] = membership
+    if receipt:
+        data["runner_results"] = receipt
     if emit_test:
-        data["regression_test"] = membership_test(test_document, rows)
+        data["regression_test"] = checker
+        data["handover"] = {
+            "checker_sha256": checker_sha256,
+            "receipt_required": require_receipt,
+            "capture_sha256": capture_digest,
+            "serialization": "joined_compact_utf8" if receipt else "exact_file_bytes",
+            "scope": "Paired file only. Confirm the current run independently before sharing the digest.",
+        }
+        if receipt:
+            data["joined_cases"] = {**test_document, "cases": rows}
     if plan:
         data["translation_plan"] = plan
         summary["verdict"] += ". " + _translation_verdict(plan)
@@ -537,6 +708,10 @@ def paired_report(ctx, command, cases, *, symbol=None, cap=256, counts_only=Fals
             order = {key: i for i, key in enumerate(followups["next"]["ids"])}
             display.sort(key=lambda row: order.get(row["id"], len(order)))
         data["rows"] = display[:cap]
+    if emit_test or expect_capture_sha256 is not None:
+        matched = expect_capture_sha256 is not None
+        summary["capture_receipt"] = "matched" if matched else "unverified"
+        summary["verdict"] += ". Capture receipt matched" if matched else ". Capture receipt unverified"
     if options.get("json"):
         emit(summary, **data)
         return
@@ -851,14 +1026,44 @@ def build_table(conn, sym, root, cap, pairwise, call_sites):
 @click.option(
     "--cases", metavar="FILE", help="Compare paired reference and observed JSON values for an exact path:symbol."
 )
+@click.option(
+    "--runner-results",
+    nargs=2,
+    metavar="REFERENCE.jsonl OBSERVED.jsonl",
+    help="Join separate captures to an input-only --cases plan by ID and typed inputs (1 MiB per file and joined).",
+)
 @click.option("--max-rows", type=click.IntRange(1, 256), default=64, show_default=True, help="Cap emitted rows.")
 @click.option(
     "--emit-test", is_flag=True, help="Include a standalone Python membership regression in the full JSON case report."
 )
+@click.option(
+    "--require-receipt", is_flag=True, help="Require a separate expected capture SHA-256 in the emitted test."
+)
+@click.option(
+    "--expect-capture-sha256", metavar="HEX", help="Check the paired capture against a separately retained SHA-256."
+)
+@click.option(
+    "--handover-status",
+    metavar="CHECKER_SHA256",
+    help="Return only the reviewed membership decision. Supply the strict checker digest and --expect-capture-sha256.",
+)
 @click.option("--pairwise", is_flag=True, help="Cover input-value pairs without expanding the full product.")
 @click.option("--call-sites", is_flag=True, help="Propose one property-check row per indexed helper call site.")
 @click.pass_context
-def case_table(ctx, symbol, max_rows, pairwise, call_sites, cases=None, counts_only=False, emit_test=False):
+def case_table(
+    ctx,
+    symbol,
+    max_rows,
+    pairwise,
+    call_sites,
+    cases=None,
+    counts_only=False,
+    emit_test=False,
+    runner_results=None,
+    require_receipt=False,
+    expect_capture_sha256=None,
+    handover_status=None,
+):
     """Propose a known-answer table for SYMBOL before editing code.
 
     Fill expected answers independently; static current returns are observations.
@@ -868,14 +1073,45 @@ def case_table(ctx, symbol, max_rows, pairwise, call_sites, cases=None, counts_o
     Add followups and checks to select a repeatable set of actions across
     distinct histories and identify the next missing observation.
 
+    With --runner-results each JSONL starts with side (reference or observed)
+    and plan_sha256 (exact --cases bytes). Supply id, inputs and output per
+    result, then exit_code 0 and rows (captured count) on the final line.
+    Missing IDs stay unknown. Run both programs separately before comparison.
+
     Boolean pairs reveal equal counts with different members. Declare
     membership.key and membership.population to check a business identity.
     Use --emit-test with --json to include a standalone Python regression
-    for a complete, explicitly scoped membership comparison.
+    for a complete, explicitly scoped membership comparison. With
+    --runner-results this also returns joined_cases for replay.
+
+    Add --require-receipt to require a separately supplied SHA-256 at replay.
+    --expect-capture-sha256 checks this comparison against exact --cases bytes
+    or compact sorted UTF-8 joined_cases for runner results. A match establishes
+    file identity only. Verify which run produced it independently.
+    Use --handover-status with the approved strict checker SHA-256 and the
+    current capture digest. Exit 0 means satisfied, 5 different, 6 unknown.
     """
-    if cases is not None or counts_only or emit_test:
+    if (
+        cases is not None
+        or counts_only
+        or emit_test
+        or runner_results
+        or require_receipt
+        or expect_capture_sha256 is not None
+        or handover_status is not None
+    ):
         return paired_report(
-            ctx, "case-table", cases, symbol=symbol, cap=max_rows, counts_only=counts_only, emit_test=emit_test
+            ctx,
+            "case-table",
+            cases,
+            symbol=symbol,
+            cap=max_rows,
+            counts_only=counts_only,
+            emit_test=emit_test,
+            runner_results=runner_results,
+            require_receipt=require_receipt,
+            expect_capture_sha256=expect_capture_sha256,
+            handover_status=handover_status,
         )
     ensure_index()
     with open_db(readonly=True) as conn:

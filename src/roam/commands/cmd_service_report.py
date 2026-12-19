@@ -112,7 +112,6 @@ _REPORT_TYPES: dict[str, dict] = {
             "architecture drift, and security / supply-chain posture — the "
             "engineering evidence an acquirer or investor needs before signing."
         ),
-        "engagement_price": "$3,000–$7,500",
         "lead_commands": [
             "health",
             "bus-factor",
@@ -131,13 +130,10 @@ _REPORT_TYPES: dict[str, dict] = {
         "label": "AI Adoption Readiness Audit",
         "title": "AI Adoption Readiness Audit",
         "purpose_line": (
-            "Pre-rollout readiness review: how ready is this codebase for "
-            "agent-driven and AI-assisted development? Scores structural "
-            "readiness dimensions, measures the existing AI footprint, and "
-            "reports the governance gates that should be in place before "
-            "agents touch production code."
+            "Review how easy the codebase is to navigate and test. Inspect "
+            "patterns in the available history, recorded agent activity and "
+            "the configured operating mode before planning a rollout."
         ),
-        "engagement_price": "$1,500–$4,000",
         "lead_commands": ["ai-readiness", "ai-ratio", "agent-score", "mode"],
     },
     "reachability-triage": {
@@ -149,7 +145,6 @@ _REPORT_TYPES: dict[str, dict] = {
             "Reachability analysis against the call graph separates the "
             "findings that warrant fix work this sprint from the noise."
         ),
-        "engagement_price": "$2,500–$6,000",
         "lead_commands": [
             "sbom",
             "supply-chain",
@@ -168,7 +163,6 @@ _REPORT_TYPES: dict[str, dict] = {
             "pre-merge, and does the change history verify end-to-end? Turns a "
             "postmortem into a durable prevention artifact."
         ),
-        "engagement_price": "$1,500–$4,000",
         "lead_commands": ["postmortem", "audit-trail-verify"],
     },
 }
@@ -1465,12 +1459,9 @@ def _pct(part, whole) -> str:
 # The disclaimer banner. "does not certify" is the one allowed negation
 # (the wording lint permits a forbidden stem inside a negation window).
 _DISCLAIMER_BANNER = (
-    "> **Engineering evidence, not an attestation.** This report maps to / "
-    "supports evidence for the engineering review below. It does not certify "
-    "compliance, replace a professional audit, and its findings depend on "
-    "call-graph quality and the declared entry-point inventory. Numbers are "
-    "generated from the repository at the index SHA above; review with the "
-    "relevant team before acting on them."
+    "> **Engineering evidence, not an attestation.** Roam generated this report automatically. "
+    "It does not certify compliance or establish that a person reviewed the code. "
+    "Check the revision, input coverage and limitations of each command before acting."
 )
 
 
@@ -1518,23 +1509,6 @@ def _header(
         )
         out.append("")
     out.append(type_meta["purpose_line"])
-    out.append("")
-    return out
-
-
-def _paid_framing(*, type_meta: dict, client: str | None) -> list[str]:
-    """Paid-engagement framing block (mirrors pr-replay's tier framing)."""
-    out: list[str] = []
-    out.append("## About this engagement")
-    out.append("")
-    who = client or "your team"
-    out.append(
-        f"This is a **{type_meta['label']}** deliverable prepared for {who}. "
-        f"A full paid engagement ({type_meta['engagement_price']}) includes "
-        f"founder review of the findings on a call, a written remediation plan, "
-        f"and the raw JSON envelopes for every command run. See "
-        f"<https://roam-code.com/docs/> or contact services."
-    )
     out.append("")
     return out
 
@@ -1679,24 +1653,18 @@ def _render_due_diligence(*, env: dict, meta: dict) -> str:
 
     out: list[str] = _header(**meta)
 
-    # Executive summary — synthesize a conservative verdict from health.
+    # Report the measured score without inferring an investment decision.
     score = _g(health, "health_score")
     out.append("## 1. Executive summary")
     out.append("")
     if isinstance(score, (int, float)):
-        if score >= 75:
-            band = "STRONG — investable with routine follow-up"
-        elif score >= 55:
-            band = "CAUTIONARY — investable with remediation"
-        else:
-            band = "NEEDS REMEDIATION — material engineering risk"
-        out.append(f"**Verdict: {band} (health {score}/100).**")
+        out.append(f"**Codebase health {score}/100**")
     else:
-        out.append("**Verdict: see sections below (health score unavailable).**")
+        out.append("**Codebase health score unavailable.**")
     out.append("")
     out.append(
-        "The sections below are generated directly from the repository. Each "
-        "cites the Roam command that produced it so every number is reproducible."
+        "Use the commands cited below to investigate the evidence behind the score. "
+        "Check which parts of the repository each command covered."
     )
     out.append("")
     out.append(f"- Codebase health: {_verdict(health)}")
@@ -1795,12 +1763,10 @@ def _render_due_diligence(*, env: dict, meta: dict) -> str:
         "The highest-leverage items surface from sections 2–8 above: break the "
         "actionable cycles, address single-owner concentration in the modules "
         "named by `roam bus-factor`, and reduce the duplication `roam clones` "
-        "quantifies. A paid engagement turns these into a costed, sequenced "
-        "remediation plan."
+        "quantifies. Confirm the affected modules and agree on the order of changes with their owners."
     )
     out.append("")
 
-    out.extend(_paid_framing(type_meta=meta["type_meta"], client=meta["client"]))
     out.extend(
         _footer(
             report_type="due-diligence",
@@ -1848,9 +1814,8 @@ def _render_ai_readiness(*, env: dict, meta: dict) -> str:
         out.append("**Readiness verdict: see dimensions below (score unavailable).**")
     out.append("")
     out.append(
-        "Readiness is scored across structural dimensions that predict how "
-        "safely agents can operate in this codebase, alongside the existing AI "
-        "footprint and the governance posture already in place."
+        "The score describes the structure of the indexed code. Test representative agent tasks "
+        "with your team's tools and review process before expanding access."
     )
     out.append("")
 
@@ -1873,17 +1838,16 @@ def _render_ai_readiness(*, env: dict, meta: dict) -> str:
         out.append(f"_{_verdict(readiness)}_")
         out.append("")
 
-    # AI footprint
-    out.append("## 3. Existing AI footprint (`roam ai-ratio`)")
+    # Keep the producer's interpretation and any history limitations intact.
+    out.append("## 3. AI-associated patterns (`roam ai-ratio`)")
     out.append("")
-    out.append(f"{_verdict(ratio)}")
+    out.append(_verdict(ratio))
     out.append("")
-    out.append(
-        f"- Estimated AI-generated share: **{_pct(_g(ratio, 'ai_ratio'), 1)}** "
-        f"(confidence: {_cell(_g(ratio, 'confidence'))}) across "
-        f"{_cell(_g(ratio, 'commits_analyzed'))} commits."
-    )
-    out.append("")
+    commits = _g(ratio, "commits_analyzed")
+    if type(commits) is int and commits >= 0:
+        unit = "commit" if commits == 1 else "commits"
+        out.append(f"The history sample covers {commits} {unit}. Sample strength reflects the size of that sample.")
+        out.append("")
 
     # Agent activity
     out.append("## 4. Agent activity (`roam agent-score`)")
@@ -1925,7 +1889,6 @@ def _render_ai_readiness(*, env: dict, meta: dict) -> str:
     out.append("| 3 | Expand to broader zones under senior review as the readiness score improves |")
     out.append("")
 
-    out.extend(_paid_framing(type_meta=meta["type_meta"], client=meta["client"]))
     out.extend(
         _footer(
             report_type="ai-readiness",
@@ -2009,8 +1972,7 @@ def _render_reachability_triage(*, env: dict, meta: dict) -> str:
         out.append(
             "> No scanner report is ingested for this run. Ingest one with "
             "`roam vulns --import-file <report.json>` (npm-audit, pip-audit, "
-            "trivy, or osv) then `roam vuln-map` to populate reachability — the "
-            "reachable-vs-raw reduction is the headline number for a paid engagement."
+            "trivy, or osv) then `roam vuln-map` to populate reachability."
         )
         out.append("")
 
@@ -2071,7 +2033,6 @@ def _render_reachability_triage(*, env: dict, meta: dict) -> str:
     )
     out.append("")
 
-    out.extend(_paid_framing(type_meta=meta["type_meta"], client=meta["client"]))
     out.extend(
         _footer(
             report_type="reachability-triage",
@@ -2184,7 +2145,6 @@ def _render_post_incident(*, env: dict, meta: dict, commit_range: str) -> str:
     )
     out.append("")
 
-    out.extend(_paid_framing(type_meta=meta["type_meta"], client=meta["client"]))
     out.extend(
         _footer(
             report_type="post-incident",
@@ -3060,7 +3020,7 @@ def _record_engagement(
 @click.option(
     "--client",
     default=None,
-    help="Client name to inject into the report header (paid framing).",
+    help="Include the client name in the report heading.",
 )
 @click.option(
     "--range",

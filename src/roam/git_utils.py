@@ -244,7 +244,7 @@ def git_history_shallow(root: Path) -> bool | None:
     return None
 
 
-def read_revision_blobs(root: Path, base: str, head: str, paths: list[str]):
+def read_revision_blobs(root: Path, base: str, head: str, paths: list[str], *, max_work_bytes: int = 32 * 1024 * 1024):
     """Look up literal repository paths at two pinned commits without a checkout.
 
     Preserve missing paths. Ask Git for sizes before reading unique blob bodies.
@@ -306,7 +306,7 @@ def read_revision_blobs(root: Path, base: str, head: str, paths: list[str]):
         versions.append(object_id)
     # Git sends identical content once, but extraction depends on the path.
     work_bytes = sum(sizes[oid] for _, oid in set(zip(paths * 2, versions)) if oid)
-    if work_bytes > 32 * 1024 * 1024 or any(size > 2 * 1024 * 1024 for size in sizes.values()):
+    if work_bytes > max_work_bytes or any(size > 2 * 1024 * 1024 for size in sizes.values()):
         raise ValueError("Reduce the comparison below 32 MiB total and 2 MiB per file")
 
     data = io.BytesIO(batch("--batch", sizes))

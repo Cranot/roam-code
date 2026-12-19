@@ -461,3 +461,216 @@ class TestFingerprintScale:
         assert not hasattr(cmd_fingerprint, "_MAX_GRAPH_SYMBOLS"), (
             "Old _MAX_GRAPH_SYMBOLS constant should not exist; use _WARN_THRESHOLD_SYMBOLS / _HARD_CAP_SYMBOLS instead."
         )
+
+
+def _counterpart_plan(tmp_path, sources, targets, **options):
+    plan = tmp_path / "plan.json"
+    plan.write_text(json.dumps({"sources": sources, "targets": targets, **options}), encoding="utf-8")
+    return plan
+
+
+def _match_plan(tmp_path, plan, *, code=0):
+    result = invoke_cli(CliRunner(), ["fingerprint", "--counterparts", str(plan)], cwd=tmp_path, json_mode=True)
+    assert result.exit_code == code, result.output
+    return json.loads(result.stdout)
+
+
+def test_counterparts_recover_renamed_procedure_and_keep_no_match(tmp_path):
+    (tmp_path / "orders.prg").write_text(
+        "PROCEDURE Prepare\n* cart_total ignored_col\n"
+        "REPLACE rows.order_code WITH rows.vat_amount\n"
+        "DO RefreshLedger\nDO PrintInvoice\nENDPROC\n"
+        "PROCEDURE Unused\nRETURN journal.balance && orderCode vatAmount\nENDPROC\n"
+    )
+    (tmp_path / "old.php").write_text(
+        "<?php\nfunction ignored() { /* orderCode vatAmount */ return 3; }\n"
+        "function tooWeak($orderCode) {return $orderCode;}\n"
+    )
+    (tmp_path / "new.php").write_text(
+        "<?php\nclass Totals {\n function recalc($orderCode,$vatAmount) {\n"
+        " refreshLedger(); printInvoice(); return $orderCode + $vatAmount;\n }\n}\n"
+    )
+    plan = _counterpart_plan(tmp_path, ["orders.prg"], ["old.php", "new.php"])
+    data = _match_plan(tmp_path, plan)
+    assert data["mode"] == "counterparts"
+    assert not data["summary"]["partial_success"]
+    assert data["summary"]["source_procedures"] == 2 and data["summary"]["target_procedures"] == 3
+    assert data["summary"]["none_found"] == 1
+    match, missing = data["procedures"]
+    assert missing["state"] == "none_found" and missing["candidates"] == []
+    assert len(match["candidates"]) == 1
+    found = match["candidates"][0]
+    assert found["path"] == "new.php" and found["name"].endswith("recalc")
+    assert found["line"] == 3 and found["ordered_calls"] >= 1
+    hits = {h["term"]: h for h in found["evidence"]}
+    assert hits["ordercode"]["source_line"] == hits["vatamount"]["target_line"] == 3
+    assert "ignoredcol" not in hits
+    assert not (tmp_path / ".roam/index.db").exists()
+    text = invoke_cli(CliRunner(), ["fingerprint", "--counterparts", str(plan)], cwd=tmp_path)
+    assert text.exit_code == 0 and "none_found" in text.output and "recalc" in text.output
+
+
+def test_counterparts_tie_omission_failed_target_and_memo_identity(tmp_path):
+    from tests.test_foxpro import _build_synthetic_scx_sct
+
+    table, memo = _build_synthetic_scx_sct(
+        [{"objname": "Panel", "methods": "PROCEDURE Save\nRETURN ledger.row_code + ledger.net_amount\nENDPROC\n"}]
+    )
+    (tmp_path / "form.scx").write_bytes(table)
+    (tmp_path / "form.sct").write_bytes(memo)
+    for name in ("b.ts", "a.ts"):
+        (tmp_path / name).write_text(
+            "export function process(rowCode:number,netAmount:number){return rowCode + netAmount}\n"
+        )
+    plan = _counterpart_plan(tmp_path, ["form.scx"], ["b.ts", "a.ts", "missing.ts"], limit=1)
+    data = _match_plan(tmp_path, plan)
+    (item,) = data["procedures"]
+    assert item["line_kind"] == "method_relative" and item["name"] == "form.Panel.Save"
+    assert item["memo_byte_start"] < item["memo_byte_end_exclusive"]
+    assert item["state"] == "ambiguous" and item["omitted"] == 1
+    assert item["candidates"][0]["path"] == "a.ts"
+    assert item["candidates"][0]["evidence"][0]["source_line"] == 2
+    assert data["summary"]["partial_success"] and data["unexamined"][0]["path"] == "missing.ts"
+    assert data["summary"]["omitted_candidates"] == 1
+    (tmp_path / "form.sct").unlink()
+    unavailable = _match_plan(tmp_path, plan, code=2)
+    assert unavailable["summary"]["partial_success"] and unavailable["summary"]["state"] == "unavailable"
+
+
+def test_counterparts_incomplete_search_is_unknown_and_mcp_rechecks_inputs(tmp_path, monkeypatch):
+    from roam.mcp_server import mcp_fingerprint
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "source.py").write_text("def old(invoice_net, line_key): return line_key + invoice_net\n")
+    target = tmp_path / "candidate.js"
+    target.write_text("function newer(invoiceNet, lineKey) { return invoiceNet + lineKey; }\n")
+    plan = _counterpart_plan(tmp_path, ["source.py"], ["candidate.js"])
+    first = mcp_fingerprint(counterparts=str(plan))
+    assert first["procedures"][0]["state"] == "candidate"
+    assert "1 lead," in first["summary"]["verdict"]
+    assert "1 procedure and 1 target." in first["summary"]["verdict"]
+    target.write_text("function newer() { return false; }\n")
+    second = mcp_fingerprint(counterparts=str(plan))
+    assert second["procedures"][0]["state"] == "none_found"
+    assert first["files"] != second["files"]
+    (tmp_path / "other.js").write_text("function bad(")
+    _counterpart_plan(tmp_path, ["source.py"], ["candidate.js", "other.js"])
+    result = _match_plan(tmp_path, plan)
+    assert result["procedures"][0]["state"] == "unknown"
+    assert result["summary"]["partial_success"] and result["summary"]["none_found"] == 0
+    assert not (tmp_path / ".roam/index.db").exists()
+
+
+@pytest.mark.parametrize("targets", [[], ["x.php", "x.php"], ["../x.php"], ["source.prg"]])
+def test_counterparts_require_two_explicit_disjoint_file_lists(tmp_path, targets):
+    plan = _counterpart_plan(tmp_path, ["source.prg"], targets)
+    result = _match_plan(tmp_path, plan, code=2)
+    assert result["summary"]["state"] == "unavailable" and result["summary"]["partial_success"]
+
+
+def test_counterpart_line_references_require_code_overlap_and_correct_procedure(tmp_path):
+    (tmp_path / "order.prg").write_text(
+        "PROCEDURE Total\nRETURN rows.net_amount + rows.line_tax\nENDPROC\n"
+        "PROCEDURE Other\nRETURN rows.net_amount + rows.line_tax\nENDPROC\n"
+    )
+    (tmp_path / "old.py").write_text(
+        "def converter(rows, net_amount, line_tax):\n    return rows, net_amount, line_tax\n"
+        "def charge(net_amount, line_tax):\n    # order.prg:2 and order.prg:1999\n    return net_amount + line_tax\n"
+        "def unrelated():\n    # order.prg:2 net_amount line_tax\n    return 0\n"
+        "def from_text(net_amount,line_tax):\n    return 'order.prg:2'\n"
+    )
+    plan = _counterpart_plan(tmp_path, ["order.prg"], ["old.py"])
+    first, second = _match_plan(tmp_path, plan)["procedures"]
+    assert first["candidates"][0]["name"] == "charge"
+    assert first["candidates"][0]["references"] == [{"source_line": 2, "target_line": 4}]
+    assert first["candidates"][1]["name"] == "converter"
+    assert second["candidates"][0]["name"] == "converter"
+    assert all(not c["references"] for c in second["candidates"])
+    assert all(c["name"] != "unrelated" for c in first["candidates"])
+
+
+def test_counterparts_duplicate_basename_and_generic_calls_do_not_decide(tmp_path):
+    for sub in ("a", "b"):
+        (tmp_path / sub).mkdir()
+        (tmp_path / sub / "old.prg").write_text(
+            "PROCEDURE Post\nRETURN invoices.line_total\nENDPROC\nPROCEDURE Generic\nRETURN LOWER(FOUND())\nENDPROC\n"
+        )
+    (tmp_path / "target.php").write_text(
+        "<?php\nfunction total($invoices,$lineTotal){ // old.prg:2\nreturn lower(found()); }\n"
+    )
+    plan = _counterpart_plan(tmp_path, ["a/old.prg", "b/old.prg"], ["target.php"])
+    result = _match_plan(tmp_path, plan)
+    assert result["summary"]["insufficient"] == 2
+    assert result["procedures"][0]["candidates"][0]["references"] == []
+
+
+def test_counterparts_decline_unavailable_parser_or_missing_sources_without_confident_negative(tmp_path):
+    (tmp_path / "bad.js").write_text("function bad(")
+    (tmp_path / "good.js").write_text("function good(){return true}")
+    plan = _counterpart_plan(tmp_path, ["good.js"], ["bad.js"])
+    result = _match_plan(tmp_path, plan, code=2)
+    assert result["summary"]["unknown"] == 1 and result["summary"]["none_found"] == 0
+    assert result["unexamined"] == [{"side": "targets", "path": "bad.js", "reason": "unparsed"}]
+
+
+def test_counterparts_distinguish_weak_overlap_stubs_and_copied_declaration(tmp_path):
+    (tmp_path / "source.py").write_text(
+        "def post(line_tax, net_amount): return line_tax + net_amount\n"
+        "def unrelated(net_amount): return net_amount\n"
+        "def stub(): pass\n"
+    )
+    (tmp_path / "possible.py").write_text(
+        "def unrelated(net_amount, line_tax, cancelled, pending, loaded, deleted): return pending\n"
+    )
+    plan = _counterpart_plan(tmp_path, ["source.py"], ["possible.py"])
+    data = _match_plan(tmp_path, plan)
+    first, short, empty = data["procedures"]
+    assert first["state"] == "weak_overlap"
+    assert first["source_terms"] == 2 and first["candidates"][0]["target_terms"] == 6
+    assert first["candidates"][0]["basis"] == "weak_overlap"
+    assert data["summary"]["weak_overlap"] == 1
+    assert data["summary"]["insufficient"] == 2
+    assert short["state"] == empty["state"] == "insufficient"
+    assert short["candidates"] == []
+    (tmp_path / "possible.py").write_text("def renamed(line_tax, net_amount): return line_tax + net_amount\n")
+    result = _match_plan(tmp_path, plan)["procedures"][0]
+    assert result["state"] == "candidate" and result["candidates"][0]["basis"] == "balanced_overlap"
+
+
+def test_counterparts_disclose_statement_anchors_and_unexamined_vue_scripts(tmp_path):
+    (tmp_path / "legacy.prg").write_text("PROCEDURE Total\nRETURN rows.net_amount + ;\n rows.vat_amount\nENDPROC\n")
+    (tmp_path / "fees.js").write_text(
+        "export function* fees(netAmount,vatAmount){yield netAmount + vatAmount}\n"
+        "const ops={total:(netAmount,vatAmount)=>netAmount+vatAmount};\n"
+    )
+    (tmp_path / "panel.vue").write_text(
+        '<script src="./other.js"></script>\n<script setup>function fallback(){return true}</script>\n'
+    )
+    data = _match_plan(tmp_path, _counterpart_plan(tmp_path, ["legacy.prg"], ["fees.js", "panel.vue"]))
+    row = data["procedures"][0]
+    assert [r["name"] for r in row["candidates"]] == ["fees", "total"]
+    assert row["term_lines"] == "statement_start"
+    assert row["candidates"][0]["term_lines"] == "physical"
+    hits = {r["term"]: r for r in row["candidates"][0]["evidence"]}
+    assert hits["vatamount"]["source_line"] == 2
+    assert data["unexamined"] == [{"side": "targets", "path": "panel.vue", "reason": "external_script"}]
+    assert data["summary"]["partial_success"]
+
+
+def test_counterpart_references_need_an_unambiguous_source_location(tmp_path):
+    (tmp_path / "source.py").write_text(
+        "def outer(net_amount, vat_amount):\n"
+        "    def inner(net_amount, vat_amount):\n"
+        "        return net_amount + vat_amount\n"
+        "    return net_amount - vat_amount\n"
+    )
+    (tmp_path / "new.py").write_text(
+        "def wrong(netAmount, vatAmount):\n    # elsewhere/source.py:4\n    return netAmount + vatAmount\n"
+        "def valid(netAmount, vatAmount):\n    # source.py:3\n    return netAmount + vatAmount\n"
+        'def empty():\n    """netAmount vatAmount"""\n    pass\n'
+    )
+    outer, inner = _match_plan(tmp_path, _counterpart_plan(tmp_path, ["source.py"], ["new.py"]))["procedures"]
+    assert {item["name"] for item in outer["candidates"]} == {"wrong", "valid"}
+    assert all(not c["references"] for c in outer["candidates"])
+    assert inner["candidates"][0]["name"] == "valid"
+    assert inner["candidates"][0]["references"] == [{"source_line": 3, "target_line": 5}]

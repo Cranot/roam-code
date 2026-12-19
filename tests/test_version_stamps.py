@@ -155,9 +155,10 @@ def test_detector_version_returns_override_when_present():
     """Listed detectors return their override version (currently nested-lookup)."""
     from roam.catalog.versions import detector_version
 
-    # nested-lookup was tightened in migration 51 — override registered.
-    assert detector_version("nested-lookup") != "1.0.0"
-    assert detector_version("nested-lookup") == "2.0.0"
+    # Require the key comparison within a nested loop, including combined lookups.
+    assert detector_version("nested-lookup") == "2.1.0"
+    # Python selections now include an expression digest in the evidence.
+    assert detector_version("sort-to-select") == "4.0.0"
     # Python call locations can explicitly fall back to symbol_start.
     assert detector_version("io-in-loop") == "4.0.0"
 

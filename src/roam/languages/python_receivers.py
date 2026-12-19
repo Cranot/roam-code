@@ -18,34 +18,51 @@ class PythonMethodTargets:
         self._function_imports = {}
 
     @staticmethod
-    def _direct_imports(body):
-        imports = {}
-        for statement in body.named_children:
-            if statement.type != "import_from_statement":
-                continue
-            path = statement.child_by_field_name("module_name")
-            for item in statement.children_by_field_name("name"):
-                alias = item.child_by_field_name("alias")
-                original = item.child_by_field_name("name") if alias is not None else item
-                if path and original:
-                    local = alias if alias is not None else original
-                    imports[local.text] = (path.text.decode(), original.text.decode())
-        return imports
+    def _from_names(statement):
+        path = statement.child_by_field_name("module_name")
+        for item in statement.children_by_field_name("name"):
+            alias = item.child_by_field_name("alias")
+            original = item.child_by_field_name("name") if alias is not None else item
+            if path and original:
+                local = alias if alias is not None else original
+                yield local.text, (path.text.decode(), original.text.decode())
+
+    def _direct_imports(self, body):
+        return {
+            name: target
+            for statement in body.named_children
+            if statement.type == "import_from_statement"
+            for name, target in self._from_names(statement)
+        }
 
     def function_import(self, scope, identifier):
         """None means no direct import. An empty tuple means the binding is uncertain."""
         if scope is None or scope.type != "function_definition":
             return None
-        if scope.id not in self._function_imports:
-            body = scope.child_by_field_name("body")
-            self._function_imports[scope.id] = self._direct_imports(body) if body else {}
-        imported = self._function_imports[scope.id].get(identifier.text)
-        if imported is None:
-            return None
         writes = self._bindings(scope).get(identifier.text, ())
-        if len(writes) != 1 or writes[0].end_byte > identifier.start_byte:
-            return ()
-        return imported
+        if not any(w.type == "import_from_statement" for w in writes):
+            return None
+        # A helper may be imported independently on several exit paths.
+        # Require one identity across all writes and an import reaching this use.
+        selected = None
+        available = False
+        for entry in writes:
+            if entry.type != "import_from_statement":
+                return ()
+            if entry.id not in self._function_imports:
+                self._function_imports[entry.id] = tuple(self._from_names(entry))
+            for name, target in self._function_imports[entry.id]:
+                if name == identifier.text:
+                    if selected and selected != target:
+                        return ()
+                    selected = target
+            if entry.end_byte <= identifier.start_byte:
+                block = entry.parent
+                if block.start_byte <= identifier.start_byte < block.end_byte or self._guarded_import(
+                    entry, identifier
+                ):
+                    available = True
+        return selected if available and selected else ()
 
     def competing_binding(self, identifier):
         """Check writes, including imports and loop targets, outside nested scopes."""
@@ -163,10 +180,12 @@ class PythonMethodTargets:
             self._instance_attributes[owner.id] = attributes
         return self._instance_attributes[owner.id]
 
-    def _owner(self, call, via_super):
+    def _owner(self, call, via_super, comprehension_binds, source):
         node = call.parent
         while node is not None:
-            if node.type == "class_definition" or node.type in _COMPREHENSIONS:
+            if node.type == "class_definition":
+                return None
+            if node.type in _COMPREHENSIONS and (via_super or comprehension_binds(node, call, source, "self")):
                 return None
             if node.type in _FUNCTIONS:
                 body = node.child_by_field_name("body")
@@ -188,6 +207,140 @@ class PythonMethodTargets:
                     return None
             node = node.parent
         return None
+
+    def module_function(self, identifier):
+        writes = self._bindings(self.module).get(identifier.text, ())
+        if len(writes) != 1 or self.competing_binding(identifier):
+            return False
+        node = writes[0]
+        if node.parent != self.module:
+            return False
+        if node.type == "decorated_definition":
+            node = node.child_by_field_name("definition")
+        return node is not None and node.type == "function_definition"
+
+    @staticmethod
+    def _guarded_import(statement, use):
+        """A lazy import followed by exit on every failure, before the use."""
+        block = statement.parent
+        guard = block.parent
+        if (
+            guard is None
+            or guard.type != "try_statement"
+            or guard.parent is None
+            or guard.parent.type != "block"
+            or not (guard.parent.start_byte <= use.start_byte < guard.parent.end_byte)
+            or guard.child_by_field_name("body") != block
+            or guard.end_byte > use.start_byte
+        ):
+            return False
+        handlers = [n for n in guard.named_children if n.type != "comment" and n != block]
+        if not handlers:
+            return False
+        for handler in handlers:
+            if handler.type != "except_clause":
+                return False
+            suite = next((child for child in handler.named_children if child.type == "block"), None)
+            statements = [n for n in suite.named_children if n.type != "comment"] if suite else []
+            if not statements or statements[-1].type not in ("return_statement", "raise_statement"):
+                return False
+        return True
+
+    def exported_member(self, attribute, scope=None):
+        """Carry the written owner through a direct import or a module instance assignment."""
+        root = attribute.child_by_field_name("object")
+        member = attribute.child_by_field_name("attribute")
+        bindings = self._bindings(scope or self.module)
+        writes = bindings.get(root.text, ())
+        if (root.text, member.text) in bindings:
+            return ()
+        if not writes:
+            return None
+        entry = writes[0]
+        local_instance = scope is None and entry.type == "assignment"
+        if entry.type != "import_from_statement" and not local_instance:
+            return None
+        if (scope is None and len(writes) != 1) or b"*" in bindings:
+            return ()
+        if scope is None:
+            if self.competing_binding(root):
+                return ()
+            if local_instance:
+                value = entry.child_by_field_name("right")
+                if (
+                    value is None
+                    or value.type != "call"
+                    or (entry.parent != self.module and entry.parent.parent != self.module)
+                ):
+                    return None
+                imported = ("", root.text.decode())
+            else:
+                imported = self.from_imports.get(root.text)
+        else:
+            imported = self.function_import(scope, root)
+        if not imported:
+            return ()
+        return imported[0], imported[1] + "." + member.text.decode()
+
+    def lazy_module_member(self, attribute, scope, comprehension_binds, source):
+        """Follow one direct local assignment from a literal import-and-return helper."""
+        if scope.type != "function_definition":
+            return None
+        owner = scope.parent.parent if scope.parent.type == "decorated_definition" else scope.parent
+        if owner != self.module:
+            return None
+        root = attribute.child_by_field_name("object")
+        writes = self._bindings(scope).get(root.text, ())
+        if len(writes) != 1 or writes[0].type != "assignment":
+            return None
+        assignment = writes[0]
+        call = assignment.child_by_field_name("right")
+        statement = assignment.parent if assignment.parent.type == "expression_statement" else assignment
+        if (
+            assignment.end_byte > root.start_byte
+            or statement.parent != scope.child_by_field_name("body")
+            or assignment.has_error
+            or assignment.child_by_field_name("left") is None
+            or assignment.child_by_field_name("left").type != "identifier"
+            or call is None
+            or call.type != "call"
+        ):
+            return None
+        name = call.child_by_field_name("function")
+        args = call.child_by_field_name("arguments")
+        if name is None or name.type != "identifier" or args is None or args.named_child_count:
+            return None
+        if not self.module_function(name):
+            return None
+        params = scope.child_by_field_name("parameters")
+        if params is None or any(self._parameter_name(p) == name.text for p in params.named_children):
+            return None
+        helper = self._bindings(self.module)[name.text][0]
+        # Decorators and async defs change the value produced by calling the helper.
+        if (
+            helper.type != "function_definition"
+            or helper.children[0].type == "async"
+            or helper.has_error
+            or helper.child_by_field_name("parameters") is None
+            or helper.child_by_field_name("parameters").named_child_count
+        ):
+            return None
+        body = helper.child_by_field_name("body").named_children
+        if len(body) != 2 or body[0].type != "import_statement" or body[1].type != "return_statement":
+            return None
+        returned = body[1].named_children
+        if len(returned) != 1 or returned[0].type != "identifier":
+            return None
+        # A comprehension hides the alias only when it binds the same name.
+        parent = root.parent
+        while parent is not None and parent != scope:
+            if parent.type in ("class_definition", "lambda"):
+                return ()
+            if parent.type in _COMPREHENSIONS and comprehension_binds(parent, root, source, root.text.decode()):
+                return ()
+            parent = parent.parent
+        member = attribute.child_by_field_name("attribute")
+        return self._declared_binding(helper, returned[0].text, member)
 
     def module_member(self, attribute, scope=None):
         """None leaves ordinary object dispatch alone. () blocks an ambiguous import."""
@@ -276,23 +429,72 @@ class PythonMethodTargets:
                 return base
         return None
 
-    def target(self, attribute):
+    def _constructed_owner(self, function, member):
+        """Recognize Class(...).method only for a plain, unshadowed local class."""
+        if function.type != "identifier":
+            return None
+        name = function.text
+        module = self._bindings(self.module)
+        candidates = module.get(name, ())
+        if len(candidates) != 1 or b"*" in module:
+            return None
+        owner = candidates[0]
+        if (
+            owner.type != "class_definition"
+            or owner.parent != self.module
+            or owner.end_byte > function.start_byte
+            or owner.child_by_field_name("superclasses") is not None
+        ):
+            return None
+        # Class decorators, inheritance and metaclasses were excluded above.
+        # A custom constructor or lookup can still return a different object.
+        bindings = self._bindings(owner)
+        special = (b"__new__", b"__getattribute__")
+        if any(key in bindings for key in special):
+            return None
+        writes = tuple((name, key) for key in (*special, member.text))
+        if any(key in module for key in writes):
+            return None
+        scope = function.parent
+        while scope != self.module and scope is not None:
+            if scope.type in _COMPREHENSIONS or scope.type == "class_definition":
+                return None
+            if scope.type in _FUNCTIONS:
+                params = scope.child_by_field_name("parameters")
+                # Also exclude splat and destructured parameters conservatively.
+                if params is not None and name in params.text:
+                    return None
+                local = self._bindings(scope)
+                if name in local or any(key in local for key in writes):
+                    return None
+            scope = scope.parent
+        return owner
+
+    def target(self, attribute, comprehension_binds, source):
         receiver = attribute.child_by_field_name("object")
         member = attribute.child_by_field_name("attribute")
         if receiver is None or member is None:
             return None
-        via_super = receiver.type == "call"
-        if via_super:
+        owner = None
+        via_super = False
+        if receiver.type == "call":
             function = receiver.child_by_field_name("function")
             args = receiver.child_by_field_name("arguments")
-            if function is None or function.text != b"super" or args is None or args.named_child_count:
+            if function is None or args is None:
                 return None
-            names = self._bindings(self.module)
-            if b"super" in names or b"*" in names:
-                return None
+            if function.text == b"super":
+                via_super = True
+                names = self._bindings(self.module)
+                if args.named_child_count or b"super" in names or b"*" in names:
+                    return None
+            else:
+                owner = self._constructed_owner(function, member)
+                if owner is None:
+                    return None
         elif receiver.type != "identifier" or receiver.text != b"self":
             return None
-        owner = self._owner(attribute, via_super)
+        if owner is None:
+            owner = self._owner(attribute, via_super, comprehension_binds, source)
         if owner is None:
             return None
         key = (owner.id, member.text, via_super)

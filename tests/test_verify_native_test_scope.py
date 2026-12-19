@@ -139,6 +139,50 @@ def test_explicit_tests_check_cannot_pass_without_candidates(project_factory, mo
     assert not data["summary"]["verification_complete"]
 
 
+def test_verify_promotes_a_real_directory_reader_over_possible_launches(project_factory, monkeypatch):
+    from roam.commands import cmd_affected_tests
+    from roam.commands.cmd_verify import _MAX_TEST_FILES
+
+    reader = "tests/test_z_contract.py"
+    decoys = [f"tests/test_a_{idx:02d}.py" for idx in range(_MAX_TEST_FILES)]
+    root = project_factory(
+        {
+            "lib/jobs/tax.py": "def rate(): return 10\n",
+            reader: (
+                "from pathlib import Path\n"
+                "def test_sources():\n"
+                "    for file in Path('lib').rglob('*.py'):\n"
+                "        assert 'return 99' not in file.read_text()\n"
+            ),
+            **{p: "def test_other(): assert True\n" for p in decoys},
+        }
+    )
+    monkeypatch.chdir(root)
+    (root / "lib/jobs/tax.py").write_text("def rate(): return 99\n")
+
+    def possible_launches(*args, **kwargs):
+        return [
+            dict(file=p, symbol=None, symbol_kind=None, kind="CLI_POSSIBLE", hops=None, via="run")
+            for p in [*decoys, reader]
+        ]
+
+    monkeypatch.setattr(cmd_affected_tests, "_gather_affected_tests", possible_launches)
+    code, data = verify("lib/jobs/tax.py")
+    assert code == 5
+    category = data["categories"]["tests"]
+    assert category["capped"] and not data["summary"]["verification_complete"]
+    assert category["test_execution"]["failures"] == 1
+    assert category["test_execution"]["passed"] == _MAX_TEST_FILES - 1
+    assert category["execution_state"] == "failed"
+    assert category["test_selection"]["targeted"][0] == {
+        "file": reader,
+        "kind": "FILE_INPUT",
+        "via": "lib/jobs/tax.py",
+    }
+    assert category["test_selection"]["deferred_count"] == 1
+    assert category["tests_total_impacted"] == len(decoys) + 1
+
+
 def test_changed_definition_reaches_pytest_before_file_cap(project_factory, monkeypatch):
     from roam.commands.cmd_verify import _MAX_TEST_FILES
 
@@ -195,7 +239,9 @@ def test_explicit_lines_prioritize_direct_tests_without_displacing_a_changed_tes
         {"file": "test_b.py", "kind": "DIRECT", "via": "values.py:beta"},
     ]
     assert category["test_selection"]["deferred_sample"] == ["test_a.py"]
-    assert not data["summary"]["verification_complete"]
+    assert category["execution_state"] == "incomplete"
+    assert category["tests_failed"] == 0
+    assert category["score"] == 0 and not data["summary"]["verification_complete"]
 
 
 def test_pure_deletion_does_not_promote_the_surviving_neighbor():
@@ -216,3 +262,73 @@ def test_quoted_path_cannot_lend_its_change_to_previous_file():
         "diff --git a/drop.py b/drop.py\n--- a/drop.py\n+++ /dev/null\n@@ -2 +0,0 @@\n-a\n"
     )
     assert _collect_changed_line_ranges(diff) == {"a.py": {1}, "café.py": {4}}
+
+
+def test_uninspected_js_import_cannot_discard_usable_python_tests(project_factory, monkeypatch):
+    from roam.languages import js_imports
+
+    root = project_factory(
+        {
+            "src/fees.ts": "export const fees = { daily: 2 }\n",
+            "tests/side.test.js": "import '../src/fees'\nit('starts', () => {})\n",
+            "tests/test_fee.py": "def test_fee(): assert 1 + 1 == 2\n",
+        }
+    )
+    monkeypatch.chdir(root)
+    code, data = verify("src/fees.ts", "tests/test_fee.py")
+    assert code == 5
+    assert data["categories"]["tests"]["unsupported_test_files"] == ["tests/side.test.js"]
+
+    def missing_parser(*args, **kwargs):
+        raise js_imports.JsImportSyntaxUnavailable("syntax unavailable")
+
+    monkeypatch.setattr(js_imports, "js_module_specifiers", missing_parser)
+    code, data = verify("src/fees.ts", "tests/test_fee.py")
+    assert code == 5 and not data["summary"]["verification_complete"]
+    category = data["categories"]["tests"]
+    assert category["test_execution"]["passed"] == 1
+    assert category["test_selection"]["uninspected"] == ["tests/side.test.js"]
+    assert category["execution_state"] == "incomplete"
+    assert category["score"] == 0
+
+
+def test_capped_launch_counts_cover_deferred_and_unsupported_files(project_factory, monkeypatch):
+    from roam.commands import cmd_affected_tests, cmd_verify
+
+    named = "tests/test_named.py"
+    wildcard = [f"tests/test_any_{i:02}.py" for i in range(28)]
+    root = project_factory(
+        {
+            "core.py": "def api(): return 1\n",
+            **{path: "def test_api(): assert True\n" for path in [named, *wildcard]},
+            "tests/side.test.js": "it('runs', () => {})\n",
+        }
+    )
+    monkeypatch.chdir(root)
+
+    def launchers(*args, **kwargs):
+        return [
+            {"file": path, "kind": "CLI_POSSIBLE", "via": "api" if path == named else "_COMMANDS[*]"}
+            for path in [named, *wildcard, "tests/side.test.js"]
+        ]
+
+    monkeypatch.setattr(cmd_verify, "_MAX_TEST_FILES", 2)
+    monkeypatch.setattr(cmd_affected_tests, "_gather_affected_tests", launchers)
+    code, data = verify("core.py")
+    assert code == 5
+    category = data["categories"]["tests"]
+    selection = category["test_selection"]
+    assert selection["targeted"][0]["file"] == named
+    assert category["test_execution"]["passed"] == 2
+    assert len(selection["deferred_sample"]) == 25
+    assert selection["deferred_by_kind"] == {"cli_possible": 27}
+    assert selection["cli_wildcard_files"] == {"targeted": 1, "deferred": 27, "unsupported": 1}
+    assert selection["unsupported_count"] == 1
+    assert category["tests_total_impacted"] == (
+        category["tests_targeted"] + selection["deferred_count"] + selection["unsupported_count"]
+    )
+    text = CliRunner().invoke(cli, ["verify", "--checks", "tests", "--verbose", "core.py"])
+    assert text.exit_code == 5, text.output
+    assert "27 deferred, 1 unsupported" in text.stdout
+    assert "Unresolved CLI launches" in text.stdout
+    assert "tests/side.test.js (unsupported)" in text.stdout

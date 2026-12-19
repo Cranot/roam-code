@@ -179,6 +179,138 @@ jobs:
 
 
 class TestGitHubActions:
+    def test_scoped_steps_and_dependencies_preserve_lines(self):
+        src = """\
+name: "Check #1" # ignore
+'on': push
+jobs: # scoped
+    "build": # declaration
+        runs-on: ubuntu-latest
+        steps:
+          - uses: actions/checkout@v4 # pinned
+          - name: Node
+            uses: 'actions/setup-node@v4' # release
+            with:
+              uses: owner/unrelated@v1
+              needs: fake-input
+          - run: |
+              uses: owner/text@v1
+              needs: shell
+# Section heading
+    publish:
+        needs: # dependency
+          - 'build' # local
+        with:
+          options:
+            - unused
+        uses: ./.github/workflows/release.yml
+permissions:
+  actions: read
+"""
+        syms, refs = _extract(src, ".github/workflows/ci.yml")
+        assert [(s["name"], s["line_start"], s["line_end"]) for s in syms if s["kind"] == "function"] == [
+            ("build", 4, 15),
+            ("publish", 17, 23),
+        ]
+        assert [s["name"] for s in syms if s["kind"] == "module"] == ["Check #1"]
+        assert [s["signature"] for s in syms if s["kind"] == "class"] == [
+            "uses: actions/checkout@v4",
+            "uses: actions/setup-node@v4",
+            "uses: ./.github/workflows/release.yml",
+        ]
+        assert [(r["source_name"], r["target_name"], r["line"]) for r in refs] == [
+            ("build", "actions/checkout@v4", 7),
+            ("build", "actions/setup-node@v4", 9),
+            ("publish", "build", 19),
+            ("publish", "./.github/workflows/release.yml", 23),
+        ]
+
+    def test_workflow_beyond_preamble_and_indentless_sequences(self):
+        src = (
+            "\ufeffon: [push]\n"
+            + "# docs\n" * 130
+            + """\
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: "org/action@v1#tag" # revision
+    - run: echo ok
+  build:
+    needs: "fetch" # inline
+    runs-on: ubuntu-latest
+    steps:
+    -
+      uses: actions/checkout@v4
+  test:
+    needs: ['fetch', "build"] # two jobs
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo test
+"""
+        )
+        syms, refs = _extract(src, ".github/workflows/ci.yml")
+        assert [s["name"] for s in syms if s["kind"] == "function"] == ["fetch", "build", "test"]
+        assert [(r["source_name"], r["target_name"]) for r in refs] == [
+            ("fetch", "org/action@v1#tag"),
+            ("build", "fetch"),
+            ("build", "actions/checkout@v4"),
+            ("test", "fetch"),
+            ("test", "build"),
+        ]
+
+    def test_workflow_index_preserves_all_consuming_jobs(self, project_factory, cli_runner):
+        from tests.conftest import invoke_cli, parse_json_output
+
+        path = ".github/workflows/ci.yml"
+        project = project_factory({path: GITHUB_ACTIONS})
+        result = invoke_cli(cli_runner, ["uses", "build"], cwd=project, json_mode=True)
+        data = parse_json_output(result, "uses")
+        assert sorted(row["name"] for row in data["consumers"]["call"]) == ["call-reusable", "test"]
+        assert data["summary"]["total_consumers"] == 2
+
+    def test_needs_bind_only_unique_jobs_in_the_callers_workflow(self, project_factory):
+        from roam.db.connection import open_db
+
+        a = """\
+name: Publish
+on: push
+jobs:
+  setup:
+    runs-on: linux
+    steps:
+      - uses: actions/build@v2
+  build:
+    runs-on: linux
+    steps:
+      - run: echo ok
+  deploy:
+    needs: [build, absent, Build]
+    runs-on: linux
+    steps:
+      - run: echo ok
+"""
+        b = """\
+name: Check
+on: push
+jobs:
+  absent:
+    runs-on: linux
+  build:
+    runs-on: linux
+"""
+        path = ".github/workflows/a.yml"
+        project = project_factory({path: a, ".github/workflows/b.yml": b})
+        # Keep the actual unresolved declarations for callers inspecting raw YAML.
+        assert _ref_targets(_extract(a, path)[1]) == ["actions/build@v2", "build", "absent", "Build"]
+        with open_db(readonly=True, project_root=project) as conn:
+            rows = conn.execute(
+                "SELECT src.name, dst.name, dst.kind, f.path FROM edges e "
+                "JOIN symbols src ON src.id = e.source_id JOIN symbols dst ON dst.id = e.target_id "
+                "JOIN files f ON f.id = dst.file_id WHERE e.kind = 'call'"
+            ).fetchall()
+        assert list(map(tuple, rows)) == [("deploy", "build", "function", path)]
+
     def test_workflow_name(self):
         syms, _ = _extract(GITHUB_ACTIONS, ".github/workflows/ci.yml")
         k = _kinds(syms)
@@ -229,6 +361,28 @@ app:
 
 
 class TestGenericYaml:
+    def test_scalar_values_do_not_hide_root_keys_or_promote_nested_stages(self):
+        source = """\
+name: Roam analysis
+description: 'Read #1'
+"inputs":
+  stages:
+    - pipeline
+runtime: {version: 1}
+# ignored
+'key:with:colon': true
+"""
+        syms, refs = _extract(source, "action.yml")
+        assert [(s["name"], s["line_start"]) for s in syms] == [
+            ("name", 1),
+            ("description", 2),
+            ("inputs", 3),
+            ("runtime", 6),
+            ("key:with:colon", 8),
+        ]
+        assert all(s["kind"] == "variable" for s in syms)
+        assert not refs
+
     def test_top_level_keys(self):
         syms, _ = _extract(GENERIC_YAML, "config.yml")
         names = _names(syms)

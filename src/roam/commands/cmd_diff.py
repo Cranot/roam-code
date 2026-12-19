@@ -12,9 +12,11 @@ from __future__ import annotations
 import click
 
 from roam.capability import roam_capability
-from roam.commands.changed_files import get_changed_files_status, resolve_changed_to_db
+from roam.commands.changed_files import get_changed_files_status
+from roam.commands.changed_files import resolve_exact_changed_files as resolve_changed_to_db
+from roam.commands.graph_helpers import affected_symbols
 from roam.commands.resolve import ensure_index
-from roam.db.connection import find_project_root, open_db
+from roam.db.connection import batched_in, find_project_root, open_db
 from roam.output.formatter import ENVELOPE_SCHEMA_VERSION, format_table, json_envelope, to_json
 from roam.output.metric_definitions import COGNITIVE_COMPLEXITY_DEFINITION
 from roam.output.risk import normalize_risk_level, risk_rank
@@ -91,14 +93,36 @@ def _diff_risk_level(
 # ---------------------------------------------------------------------------
 
 
-def _collect_affected_tests(conn, sym_by_file):
+def _top_affected_by_pagerank(conn, symbol_ids):
+    """Merge each SQL batch's top three, breaking ties by symbol ID."""
+    rows = batched_in(
+        conn,
+        "SELECT s.id, s.name, gm.pagerank, f.path "
+        "FROM graph_metrics gm JOIN symbols s ON s.id = gm.symbol_id "
+        "JOIN files f ON s.file_id = f.id "
+        "WHERE gm.symbol_id IN ({ph}) AND gm.pagerank IS NOT NULL "
+        "ORDER BY gm.pagerank DESC, gm.symbol_id LIMIT 3",
+        list(symbol_ids),
+    )
+    return sorted(rows, key=lambda row: (-row["pagerank"], row["id"]))[:3]
+
+
+def _collect_affected_tests(conn, sym_by_file, *, staged=False, commit_range=None):
     """Gather affected tests for all symbols across changed files.
 
     Returns (test_entries, run_fields) where test_entries is the list from
     ``_gather_affected_tests`` and run_fields holds the commands for the
     repository's own test runners (``test_run_fields``).
     """
-    from roam.commands.cmd_affected_tests import _gather_affected_tests
+    from pathlib import PurePosixPath
+
+    from roam.commands.cmd_affected_tests import (
+        _TEST_FILENAME,
+        _available_test_file,
+        _gather_affected_tests,
+        _include_file_inputs,
+        _TestSources,
+    )
     from roam.output.test_commands import test_run_fields
 
     all_sym_ids = set()
@@ -107,12 +131,44 @@ def _collect_affected_tests(conn, sym_by_file):
         all_file_paths.add(path)
         all_sym_ids.update(s["id"] for s in syms)
 
-    if not all_sym_ids:
-        return [], test_run_fields(find_project_root(), [])
+    root = find_project_root()
+    if not all_file_paths:
+        return [], test_run_fields(root, [])
 
-    results = _gather_affected_tests(conn, all_sym_ids, all_file_paths)
+    # Keep every changed module in graph and import analysis, even an
+    # empty test module. Only sources and support files seed colocation.
+    tests = {path for path in all_file_paths if _TEST_FILENAME.fullmatch(PurePosixPath(path).name)}
+    options = {"colocated_paths": all_file_paths - tests} if tests else {}
+    sources = _TestSources()
+    unreadable = []
+    results = _gather_affected_tests(
+        conn, all_sym_ids, all_file_paths, uninspected=unreadable, sources=sources, **options
+    )
+    # A test can consume a source file without importing it. Use the same
+    # precedence as affected-tests before adding explicit changed tests.
+    unreadable.extend(_include_file_inputs(conn, root, all_file_paths, results, sources))
+    available = {path for path in tests if _available_test_file(root, path)}
+    if available and (staged or commit_range is not None):
+        # A cached deletion (or a historical deletion) can still have a
+        # readable working copy. Match get_changed_files_status precedence.
+        from roam.commands.changed_files import decode_git_path, run_git_comparison
+
+        args = ["git", "diff", "--no-renames", "--diff-filter=D", "--name-only", "-z"]
+        args.extend(["--end-of-options", commit_range, "--"] if commit_range is not None else ["--cached"])
+        result, error = run_git_comparison(root, args, None)
+        if error or (result.stdout and not result.stdout.endswith(b"\0")):
+            raise RuntimeError("Unable to determine deleted test files")
+        available.difference_update(decode_git_path(p) for p in result.stdout.split(b"\0") if p)
+
+    results[:0] = [
+        dict(file=path, symbol=None, kind="CHANGED_TEST", hops=0, via="changed test filename")
+        for path in sorted(available)
+    ]
     seen_order = list(dict.fromkeys(r["file"] for r in results))
-    return results, test_run_fields(find_project_root(), seen_order)
+    run_fields = test_run_fields(root, seen_order)
+    if unreadable:
+        run_fields.update(partial_success=True, uninspected_test_paths=sorted(set(unreadable)))
+    return results, run_fields
 
 
 # ---------------------------------------------------------------------------
@@ -127,31 +183,51 @@ def _collect_coupling_warnings(conn, file_map, min_cochanges=3):
     """
     change_fids = set(file_map.values())
 
-    # Build lookup tables
+    # Load external partners in batches. A pair spanning two batches can
+    # appear twice, but both endpoints are changed so it is always skipped.
+    partners = {}
+    participants = set(change_fids)
+    for a, b, count in batched_in(
+        conn,
+        "SELECT file_id_a, file_id_b, cochange_count FROM git_cochange "
+        "WHERE (file_id_a IN ({ph}) OR file_id_b IN ({ph})) AND cochange_count >= ?",
+        list(change_fids),
+        post=[min_cochanges],
+    ):
+        fid, other = (a, b) if a in change_fids else (b, a)
+        if other not in change_fids:
+            partners.setdefault(fid, []).append((other, count))
+            participants.add(other)
+
     id_to_path = {}
     file_commits = {}
-    for f in conn.execute("SELECT id, path FROM files").fetchall():
-        id_to_path[f["id"]] = f["path"]
-    for fs in conn.execute("SELECT file_id, commit_count FROM file_stats").fetchall():
-        file_commits[fs["file_id"]] = fs["commit_count"] or 1
+    for fid, path, count in batched_in(
+        conn,
+        "SELECT f.id, f.path, fs.commit_count FROM files f LEFT JOIN file_stats fs ON fs.file_id = f.id "
+        "WHERE f.id IN ({ph})",
+        list(participants),
+    ):
+        id_to_path[fid] = path
+        file_commits[fid] = count or 1
 
     warnings = {}  # keyed by path, keep highest cochange
-
+    seen = set()
     for path, fid in file_map.items():
-        rows = conn.execute(
-            """SELECT file_id_a, file_id_b, cochange_count
-               FROM git_cochange
-               WHERE (file_id_a = ? OR file_id_b = ?)
-               AND cochange_count >= ?""",
-            (fid, fid, min_cochanges),
-        ).fetchall()
-
-        for r in rows:
-            partner_fid = r["file_id_b"] if r["file_id_a"] == fid else r["file_id_a"]
-            if partner_fid in change_fids:
-                continue  # already in the diff, no warning needed
-
-            cochanges = r["cochange_count"]
+        pairs = partners.get(fid, ())
+        # SQLite may choose a different index for IN than for equality.
+        # Only multiple new partners can change the stable warning order.
+        if len(change_fids) > 1 and sum(other not in seen for other, _ in pairs) > 1:
+            pairs = [
+                (b if a == fid else a, count)
+                for a, b, count in conn.execute(
+                    "SELECT file_id_a, file_id_b, cochange_count FROM git_cochange "
+                    "WHERE (file_id_a = ? OR file_id_b = ?) AND cochange_count >= ?",
+                    (fid, fid, min_cochanges),
+                )
+                if a not in change_fids or b not in change_fids
+            ]
+        for partner_fid, cochanges in pairs:
+            seen.add(partner_fid)
             avg = (file_commits.get(fid, 1) + file_commits.get(partner_fid, 1)) / 2
             strength = cochanges / avg if avg > 0 else 0
 
@@ -750,6 +826,7 @@ def diff_cmd(ctx, commit_range, staged, full, tests, coupling, fitness, since_ta
             or {}
         )
 
+        unmapped = [path for path in changed if path not in file_map]
         if not file_map:
             # Pattern 1 fix: --json mode must never emit empty stdout.
             # The working tree has changes but they don't intersect the
@@ -768,6 +845,8 @@ def diff_cmd(ctx, commit_range, staged, full, tests, coupling, fitness, since_ta
             _stale_summary: dict = {
                 "verdict": (f"changed files not in index (risk_level {_stale_canonical})"),
                 "state": "index_stale",
+                "changed_files_total": len(changed),
+                "unmapped_files_count": len(unmapped),
                 "partial_success": True,
                 "changed_files": 0,
                 "affected_symbols": 0,
@@ -813,12 +892,11 @@ def diff_cmd(ctx, commit_range, staged, full, tests, coupling, fitness, since_ta
             click.echo("Try running `roam index` first.")
             return
 
-        # Get symbols in changed files
-        sym_by_file = {}
-        for path, fid in file_map.items():
-            syms = conn.execute("SELECT id, name, kind FROM symbols WHERE file_id = ?", (fid,)).fetchall()
-            sym_by_file[path] = syms
-
+        # Keep files with no symbols and the user's file order, including ties.
+        symbols_by_id = {fid: [] for fid in file_map.values()}
+        for row in batched_in(conn, "SELECT file_id, id FROM symbols WHERE file_id IN ({ph})", list(symbols_by_id)):
+            symbols_by_id[row["file_id"]].append(row)
+        sym_by_file = {path: symbols_by_id[fid] for path, fid in file_map.items()}
         total_syms = sum(len(s) for s in sym_by_file.values())
 
         # Build graph and compute impact
@@ -837,7 +915,6 @@ def diff_cmd(ctx, commit_range, staged, full, tests, coupling, fitness, since_ta
             # than crashing. The W607-Z marker on
             # ``_w607z_warnings_out`` already discloses the failure.
             G = nx.DiGraph()
-        RG = G.reverse()
 
         # Per-file impact analysis
         file_impacts = []
@@ -845,18 +922,12 @@ def diff_cmd(ctx, commit_range, staged, full, tests, coupling, fitness, since_ta
         all_affected_syms = set()
 
         for path, syms in sym_by_file.items():
-            file_dependents = set()
-            file_affected_files = set()
-            for s in syms:
-                sid = s["id"]
-                if sid in RG:
-                    deps = nx.descendants(RG, sid)
-                    file_dependents.update(deps)
-                    for d in deps:
-                        node = G.nodes.get(d, {})
-                        fp = node.get("file_path")
-                        if fp and fp != path:
-                            file_affected_files.add(fp)
+            # Keep each file as a distinct source. A changed file may itself
+            # be affected by another file, but never counts against itself.
+            file_dependents = affected_symbols(G, (s["id"] for s in syms))
+            file_affected_files = {
+                fp for sid in file_dependents if (fp := G.nodes[sid].get("file_path")) and fp != path
+            }
 
             all_affected_syms.update(file_dependents)
             all_affected_files.update(file_affected_files)
@@ -886,9 +957,13 @@ def diff_cmd(ctx, commit_range, staged, full, tests, coupling, fitness, since_ta
                 _collect_affected_tests,
                 conn,
                 sym_by_file,
+                staged=staged,
+                commit_range=commit_range,
                 default=([], run_fields),
             )
             test_results, run_fields = _at if _at is not None else ([], run_fields)
+            if gaps := run_fields.get("uninspected_test_paths"):
+                _w607z_warnings_out.append(f"diff_test_input_scan_incomplete:{len(gaps)}")
 
         # Coupling warnings
         coupling_warnings = []
@@ -932,6 +1007,11 @@ def diff_cmd(ctx, commit_range, staged, full, tests, coupling, fitness, since_ta
             f"{len(all_affected_syms)} symbols affected, "
             f"{len(all_affected_files)} files in blast radius"
         )
+
+        if unmapped:
+            _diff_base_verdict = (
+                f"Partial diff ({len(unmapped)} of {len(changed)} files outside index): {_diff_base_verdict}"
+            )
 
         # W641-followup-E — canonical W631 risk-LEVEL projection. cmd_diff
         # has no native severity vocabulary; the canonical bucket is
@@ -1128,6 +1208,8 @@ def diff_cmd(ctx, commit_range, staged, full, tests, coupling, fitness, since_ta
             summary["affected_tests"] = len(test_results)
             envelope_data["affected_tests"] = {
                 "total": len(test_results),
+                "changed_test": kind_counts.get("changed_test", 0),
+                "file_input": kind_counts.get("file_input", 0),
                 "direct": kind_counts["direct"],
                 "transitive": kind_counts["transitive"],
                 "colocated": kind_counts["colocated"],
@@ -1175,6 +1257,15 @@ def diff_cmd(ctx, commit_range, staged, full, tests, coupling, fitness, since_ta
                 "rules": fitness_rule_results,
                 "violations": fitness_violations[:100],
             }
+
+        if unmapped:
+            summary.update(
+                state="partial_index",
+                changed_files_total=len(changed),
+                unmapped_files_count=len(unmapped),
+                partial_success=True,
+            )
+            envelope_data.update(unmapped_files=unmapped, partial_success=True)
 
         # W607-Z / W607-BP -- top-level mirror of summary.warnings_out so
         # consumers that read the top-level envelope directly (without
@@ -1275,13 +1366,7 @@ def diff_cmd(ctx, commit_range, staged, full, tests, coupling, fitness, since_ta
         # W641-followup-E — surface the canonical risk-LEVEL bucket on the
         # text-mode VERDICT line so reviewers reading the terminal output
         # see the same closed-enum token as the JSON envelope.
-        _diff_verdict_text = (
-            f"{len(file_map)} files changed, "
-            f"{len(all_affected_syms)} symbols affected, "
-            f"{len(all_affected_files)} files in blast radius "
-            f"(risk_level {risk_level_canonical})"
-        )
-        click.echo(f"VERDICT: {_diff_verdict_text}")
+        click.echo(f"VERDICT: {_diff_verdict}")
         click.echo()
         click.echo(f"=== Blast Radius ({label} changes) ===\n")
         click.echo(f"Changed files: {len(file_map)}  Symbols defined: {total_syms}")
@@ -1293,19 +1378,7 @@ def diff_cmd(ctx, commit_range, staged, full, tests, coupling, fitness, since_ta
         # when no PageRank data is available.
         if all_affected_syms:
             try:
-                from roam.db.connection import batched_in
-
-                aff_ids = list(all_affected_syms)[:512]  # cap for DB
-                rows = batched_in(
-                    conn,
-                    "SELECT s.id, s.name, sm.pagerank, f.path "
-                    "FROM symbols s JOIN symbol_metrics sm ON sm.symbol_id = s.id "
-                    "JOIN files f ON s.file_id = f.id "
-                    "WHERE s.id IN ({ph}) AND sm.pagerank IS NOT NULL "
-                    "ORDER BY sm.pagerank DESC LIMIT 3",
-                    aff_ids,
-                )
-                top_pr = list(rows)[:3]
+                top_pr = _top_affected_by_pagerank(conn, all_affected_syms)
                 if top_pr:
                     click.echo("Top affected by PageRank:")
                     for r in top_pr:
@@ -1353,16 +1426,25 @@ def diff_cmd(ctx, commit_range, staged, full, tests, coupling, fitness, since_ta
 
         if tests:
             click.echo()
+            gaps = run_fields.get("uninspected_test_paths")
+            if gaps:
+                click.echo(f"Input scan incomplete for {len(gaps)} test file(s). Run broader checks.")
             if not test_results:
                 click.echo("=== Affected Tests ===\n")
-                click.echo("No affected tests found.")
+                click.echo("No candidates in inspected files." if gaps else "No affected tests found.")
             else:
-                direct = sum(1 for t in test_results if t["kind"] == "DIRECT")
-                transitive = sum(1 for t in test_results if t["kind"] == "TRANSITIVE")
-                colocated = sum(1 for t in test_results if t["kind"] == "COLOCATED")
-                possible = sum(1 for t in test_results if t["kind"] == "CLI_POSSIBLE")
-                other = len(test_results) - direct - transitive - colocated - possible
-                other_str = f", {other} cli/import" if other else ""
+                direct = kind_counts["direct"]
+                transitive = kind_counts["transitive"]
+                colocated = kind_counts["colocated"]
+                possible = kind_counts["cli_possible"]
+                changed_count = kind_counts.get("changed_test", 0)
+                other = kind_counts["cli_invoke"] + kind_counts["module_import"]
+                other_str = f", {changed_count} changed test" if changed_count else ""
+                if changed_count > 1:
+                    other_str += "s"
+                if readers := kind_counts.get("file_input"):
+                    other_str += f", {readers} file input{'s' if readers != 1 else ''}"
+                other_str += f", {other} cli/import" if other else ""
                 other_str += f", {possible} possible" if possible else ""
                 click.echo(
                     f"=== Affected Tests ({len(test_results)}: "
@@ -1378,7 +1460,11 @@ def diff_cmd(ctx, commit_range, staged, full, tests, coupling, fitness, since_ta
                     else:
                         test_label = t["file"]
 
-                    if t["kind"] == "DIRECT":
+                    if t["kind"] == "CHANGED_TEST":
+                        detail = "(changed test file)"
+                    elif t["kind"] == "FILE_INPUT":
+                        detail = f"(may use {t['via']} as input)"
+                    elif t["kind"] == "DIRECT":
                         detail = f"({t['hops']} hop)"
                     elif t["kind"] == "TRANSITIVE":
                         via_str = f" via {t['via']}" if t["via"] else ""

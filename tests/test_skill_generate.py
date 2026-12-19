@@ -21,7 +21,13 @@ def test_target_claude_emits_skill_md_with_frontmatter() -> None:
     assert "---" in result.output
     assert "name: roam" in result.output
     assert "description:" in result.output
-    assert "# Roam — Codebase Comprehension Skill" in result.output
+    for text in (
+        "# Roam — Investigate Code, Compare Approaches and Check Changes",
+        "Before indexing, try `roam --json --budget 0 algo --list-tasks --task nested-lookup`",
+        "roam --json case-table path.py:function --cases ../cases.json",
+        "your harness captured",
+    ):
+        assert text in result.output
     assert "Repository:" in result.output
 
 
@@ -31,6 +37,8 @@ def test_target_cursor_emits_mdc_rule() -> None:
     assert result.exit_code == 0
     assert "globs: ['**/*']" in result.output
     assert "alwaysApply: false" in result.output
+    assert "roam algo --task nested-lookup" in result.output
+    assert "Run tests" in result.output
 
 
 def test_target_continue_emits_valid_json() -> None:

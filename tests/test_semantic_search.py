@@ -303,6 +303,59 @@ class TestSearch:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("backend", ["tfidf", "onnx"])
+def test_stored_search_scores_during_scan_and_preserves_cutoff_order(monkeypatch, backend):
+    """No full vector buffer. A late decode failure must still be visible at a small limit."""
+    import sqlite3
+    from contextlib import closing
+    from types import SimpleNamespace
+
+    from roam.db.schema import SCHEMA_SQL
+    from roam.search import index_embeddings as emb
+
+    if backend == "onnx":
+        monkeypatch.setattr(emb, "_load_semantic_settings", lambda **kw: {})
+        monkeypatch.setattr(emb, "_onnx_ready", lambda **kw: (True, None, {}))
+        model = SimpleNamespace(embed_texts=lambda texts: [[1.0, 0.0]])
+        monkeypatch.setattr(emb, "_get_onnx_embedder", lambda **kw: model)
+        search, measure = emb._search_onnx_stored, "_cosine_dense"
+    else:
+        search, measure = emb._search_tfidf_stored, "cosine_similarity"
+
+    events = []
+    original = getattr(emb, measure)
+
+    def scoring(a, b):
+        events.append("score")
+        return original(a, b)
+
+    def track_row(cursor, row):
+        if len(row) == 2 and cursor.description[1][0] in ("terms", "vector"):
+            events.append("read")
+        return sqlite3.Row(cursor, row)
+
+    monkeypatch.setattr(emb, measure, scoring)
+    with closing(sqlite3.connect(":memory:")) as conn:
+        conn.row_factory = track_row
+        conn.executescript(SCHEMA_SQL)
+        conn.execute("INSERT INTO files(id, path) VALUES (1, 'app.py')")
+        # Rows 2 and 3 tie. Row 1 rounds to the same score but must rank below both.
+        for sid, second in enumerate((0.001, 0.0, 0.0, None), 1):
+            conn.execute("INSERT INTO symbols(id, file_id, name, kind) VALUES (?,1,'match','function')", (sid,))
+            sparse = json.dumps({"invoice": 1.0, "other": second}) if second is not None else "{"
+            dense = json.dumps([1.0, second]) if second is not None else "{"
+            conn.execute("INSERT INTO symbol_tfidf(symbol_id, terms) VALUES (?,?)", (sid, sparse))
+            conn.execute("INSERT INTO symbol_embeddings(symbol_id, vector, dims) VALUES (?,?,2)", (sid, dense))
+        for k in (1, 2, 0, -1, 50):
+            warnings = []
+            events.clear()
+            hits = search(conn, "invoice", top_k=k, warnings_out=warnings)
+            assert [r["symbol_id"] for r in hits] == [2, 3, 1][:k]
+            assert all(r["score"] == 1.0 for r in hits)
+            assert len(warnings) == 1 and warnings[0].startswith(f"semantic_vector_decode_failed:{backend}:4:")
+            assert events == ["read", "score", "read", "score", "read", "score", "read"]
+
+
 class TestStoredVectors:
     def test_build_and_store(self, semantic_project):
         """build_and_store_tfidf populates symbol_tfidf table."""

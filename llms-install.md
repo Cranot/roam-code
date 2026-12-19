@@ -1,14 +1,16 @@
 # Installing roam-code
 
-roam-code is a local CLI for pre-change checks and tamper-evident,
-content-hashed evidence packets. Configure the agent workflow to invoke these
-checks and record evidence; installation alone does not gate every edit.
+Roam gives coding agents a local index and reusable checks. Trace callers,
+explore algorithm choices, review a patch or compare saved results from
+two implementations. Use the CLI or connect selected tools through MCP.
+Configure the checks and evidence records you want your agent to use.
+Installation alone does not run them.
 Local analysis, no API keys, and no automatic source-code or telemetry upload.
 A cold parser cache retrieves one checksum-verified grammar bundle; prewarm it
 before air-gap use. Explicit network features are inventoried in
 `docs/network-boundary.md`.
 <!-- BEGIN auto-count:llms-install-headline -->
-288 commands, 259 MCP tools, 28 languages, local analysis, zero API keys.
+290 commands, 261 MCP tools, 28 languages, local analysis, zero API keys.
 <!-- END auto-count:llms-install-headline -->
 
 ## Cross-references
@@ -289,5 +291,5 @@ and `roam surface --json` for the machine-readable inventory.
   <https://github.com/Cranot/roam-code/discussions/37#discussioncomment-16967163>
 
 <!-- BEGIN auto-count:llms-install-footer -->
-Run `roam --help-all` for all 288 commands (+ alias pairs).
+Run `roam --help-all` for all 290 commands (+ alias pairs).
 <!-- END auto-count:llms-install-footer -->

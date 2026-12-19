@@ -7,6 +7,7 @@ cmd_coverage_gaps, cmd_entry_points, cmd_context, and cmd_safe_zones.
 from __future__ import annotations
 
 from collections import defaultdict, deque
+from collections.abc import Iterable
 
 
 def build_forward_adj(conn):
@@ -47,6 +48,29 @@ def bfs_reachable(adj, start_ids, max_depth=None):
                 queue.append((neighbor, depth + 1))
 
     return visited
+
+
+def affected_symbols(graph, symbol_ids: Iterable[int]) -> set[int]:
+    """Union of ancestors of each changed symbol, including calls between them.
+
+    A symbol cannot count itself via a cycle. Remember one reachable
+    changed symbol per node, then use None once it can reach two or more.
+    Each node needs at most two passes, even with many shared callers.
+    """
+    origins: dict[int, int | None] = {sid: sid for sid in symbol_ids if sid in graph}
+    pending = list(origins)
+    while pending:
+        node = pending.pop()
+        origin = origins[node]
+        for caller in graph.predecessors(node):
+            if caller not in origins:
+                origins[caller] = origin
+            elif origins[caller] is None or origins[caller] == origin:
+                continue
+            else:
+                origins[caller] = None
+            pending.append(caller)
+    return {node for node, origin in origins.items() if node != origin}
 
 
 def bfs_nx(graph, start_ids, max_depth, direction="forward"):

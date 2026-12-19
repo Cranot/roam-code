@@ -3,22 +3,22 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>Roam — Give your agent a code map.</title>
-  <meta name="description" content="Give coding agents free local static checks. Trace callers, compare code patterns with catalog alternatives and check a rewrite against saved results.">
-  <meta property="og:title" content="Roam — Give your agent a code map.">
-  <meta property="og:description" content="Give coding agents free local static checks. Trace callers, compare code patterns with catalog alternatives and check a rewrite against saved results.">
+  <title>Roam — Local code intelligence for coding agents</title>
+  <meta name="description" content="Free local tools for coding agents. Trace dependencies, explore algorithm choices and compare saved test results. Static checks use no model calls.">
+  <meta property="og:title" content="Roam — Local code intelligence for coding agents">
+  <meta property="og:description" content="Free local tools for coding agents. Trace dependencies, explore algorithm choices and compare saved test results. Static checks use no model calls.">
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="Roam">
   <meta property="og:url" content="https://roam-code.com/">
   <meta property="og:image" content="https://roam-code.com/og-code-analysis.png">
   <meta property="og:image:width" content="1731">
   <meta property="og:image:height" content="909">
-  <meta property="og:image:alt" content="Roam — Give your agent a code map.">
+  <meta property="og:image:alt" content="Roam — What changes? What must stay true?">
   <meta name="twitter:card" content="summary_large_image">
-  <meta name="twitter:title" content="Roam — Give your agent a code map.">
-  <meta name="twitter:description" content="Give coding agents free local static checks. Trace callers, compare code patterns with catalog alternatives and check a rewrite against saved results.">
+  <meta name="twitter:title" content="Roam — Local code intelligence for coding agents">
+  <meta name="twitter:description" content="Free local tools for coding agents. Trace dependencies, explore algorithm choices and compare saved test results. Static checks use no model calls.">
   <meta name="twitter:image" content="https://roam-code.com/og-code-analysis.png">
-  <meta name="twitter:image:alt" content="Roam — Give your agent a code map.">
+  <meta name="twitter:image:alt" content="Roam — What changes? What must stay true?">
   <link rel="canonical" href="https://roam-code.com/">
   <link rel="icon" type="image/svg+xml" href="/favicon.svg">
   <meta name="theme-color" content="#0049b7">
@@ -48,7 +48,7 @@
     "applicationCategory": "DeveloperApplication",
     "applicationSubCategory": "CodeAnalysisApplication",
     "operatingSystem": "Linux, macOS, Windows",
-    "description": "Free local code analysis and static checks for coding agents. Roam indexes connections between files and functions. Agents can inspect callers, compare code patterns with alternatives from Roam's algorithm catalog and review changes through the CLI or MCP. The CLI can also compare saved results from your tests. Refresh the index after edits. Static checks make no model calls. Agent model usage is separate.",
+    "description": "Free local code intelligence for coding agents. Roam indexes connections between files and functions. Query callers, compare code patterns with alternatives from a curated algorithm catalog and review a patch. The CLI can compare saved results from your tests field by field. Refresh the index after edits. Static checks make no model calls. Agent model usage is separate.",
     "url": "https://roam-code.com/",
     "downloadUrl": "https://pypi.org/project/roam-code/",
     "installUrl": "https://pypi.org/project/roam-code/",
@@ -62,7 +62,7 @@
     "author": {"@type": "Organization", "name": "Cranot", "url": "https://github.com/Cranot"},
     "publisher": {"@type": "Organization", "name": "Cranot", "url": "https://github.com/Cranot"},
     "sameAs": ["https://github.com/Cranot/roam-code", "https://pypi.org/project/roam-code/"],
-    "featureList": "Code navigation and relationships for agents; candidate algorithmic improvements with suggested alternatives; complexity, duplicate-code, architecture, and change-impact checks; free local static analysis with no model calls; structured results through CLI and MCP; optional records of checks; 28 languages; MCP server (17 core / 259 full preset tools); no account or API key for local analysis; no automatic repository upload or telemetry"
+    "featureList": "Code navigation and relationships for agents; candidate algorithmic improvements with suggested alternatives; complexity, duplicate-code, architecture, and change-impact checks; free local static analysis with no model calls; structured results through CLI and MCP; optional records of checks; 28 languages; MCP server (17 core / 261 full preset tools); no account or API key for local analysis; no automatic repository upload or telemetry"
   }
   </script>
   <script type="application/ld+json">
@@ -113,25 +113,19 @@
   <main tabindex="-1" id="main">
     <header class="home-hero home-wrap">
       <div class="home-intro">
-        <p class="home-eyebrow"><span class="signal" aria-hidden="true"></span> Local analysis · CLI + MCP</p>
-        <h1>Give your agent<br><em>a code map.</em></h1>
-        <p class="home-lede">Roam indexes connections between files and functions. Coding agents query the index for callers a change could affect, compare loop patterns with alternatives from a curated catalog and check rewrites against your saved results.</p>
+        <p class="home-eyebrow"><span class="signal" aria-hidden="true"></span> Tools for coding agents<span class="home-interface"> · CLI + MCP</span></p>
+        <h1>What changes?<br><em>What must stay true?</em></h1>
+        <p class="home-lede">Roam gives your agent a library of local checks. Its code index helps trace what a change could affect, and its algorithm catalog suggests alternatives worth testing. After your tests run both versions, Roam can compare the saved results field by field.</p>
         <div class="home-actions">
           <a class="home-button" href="#install">Set up your agent <span aria-hidden="true">↓</span></a>
-          <a class="home-text-link" href="#home-example-heading">Trace a checkout change <span aria-hidden="true">↓</span></a>
+          <a class="home-text-link" href="#compare-behavior">Find the missing €10 <span aria-hidden="true">↓</span></a>
         </div>
         <p class="home-small">Free static checks run locally without model calls. Your agent’s model usage is separate.</p>
         <div class="query-run">
-          <p><code>roam impact calculate_total</code></p>
-          <div class="query-result">
-            <p>Three direct callers in a four-function fixture</p>
-            <ul aria-label="Indexed callers">
-              <li><code>place_order</code></li>
-              <li><code>preview_order</code></li>
-              <li><code>apply_discount</code></li>
-            </ul>
-            <a href="/data/examples/checkout-impact-2026-09-13.json">View the captured JSON <span aria-hidden="true">↗</span></a>
-          </div>
+          <p>Checkout examples · Trace, compare, test</p>
+          <a href="#home-example-heading"><span>What calls the price calculator?</span><code>roam impact calculate_total</code></a>
+          <a href="#compiler"><span>10% or 25% off?</span><code>roam algo --task nested-lookup</code></a>
+          <a href="#compare-behavior"><span>Did the refund restore store credit?</span><code>roam case-table</code></a>
         </div>
       </div>
       <figure class="atlas-widget home-hero-atlas" data-atlas data-compact aria-labelledby="hero-atlas-title">
@@ -162,7 +156,7 @@
       <div class="home-example-intro">
         <p class="home-eyebrow">01 / Trace a change</p>
         <h2 id="home-example-heading">One rounding rule.<br>Three places to check.</h2>
-        <p>You’re changing how checkout rounds a price. Ask your agent to find the callers of <code>calculate_total</code>. Roam returns the names and source locations in the diagram.</p>
+        <p>You’re changing how checkout rounds a price in a four-function fixture. Ask your agent to find the callers of <code>calculate_total</code>. Roam returns the names and source locations in the diagram.</p>
         <div class="review-path">
           <h3>What would you check first?</h3>
           <p>Pick a caller to turn that result into a test idea.</p>
@@ -185,7 +179,7 @@
             <li><code>preview_order()</code><span>preview.py</span></li>
             <li><code>apply_discount()</code><span>discounts.py</span></li>
           </ul>
-          <p class="home-map-takeaway">Your agent can check the callers, not just the edited file.</p>
+          <p class="home-map-takeaway">Each caller gives your agent a different reason to test rounding.</p>
         </div>
         <div class="home-map-command"><span aria-hidden="true">$</span> <code>roam impact calculate_total</code></div>
         <details class="home-output" open>
@@ -222,8 +216,8 @@
         <p class="home-eyebrow">02 / Compare behavior</p>
         <h2 id="replay-title">Same total.<br>Different refund.</h2>
         <p>You’re replacing checkout. Both versions charge €90 for a €100 basket after a €10 store credit. Does the new version remember how the customer paid?</p>
-        <p>Your test harness runs both versions. Roam compares the saved results. Check which fields changed and which accounts received a refund.</p>
-        <p><a class="home-text-link" href="/docs/command-reference#compare-behavior">Run the cart example locally <span aria-hidden="true">↗</span></a></p>
+        <p>Your test harness runs both versions. Give <code>roam case-table</code> the saved results for the same inputs. Roam shows which fields differ. Your refund policy tells you which result is right.</p>
+        <p><a class="home-text-link" href="/docs/command-reference#refund-example">Run the €10 refund example <span aria-hidden="true">↗</span></a></p>
         <a class="home-text-link" href="/docs/agent-contract#compare-cases">Read the agent guide to <code>--cases</code> <span aria-hidden="true">↗</span></a>
       </div>
       <figure class="replay-sheet">
@@ -256,10 +250,10 @@
     <section class="home-section home-wrap" id="how-it-works" aria-labelledby="questions-heading">
       <span id="senses" class="home-anchor" aria-hidden="true"></span>
       <span id="what-roam-catches" class="home-anchor" aria-hidden="true"></span>
-      <p class="home-eyebrow">03 / More questions for your agent</p>
+      <p class="home-eyebrow">03 / Explore the codebase</p>
       <div class="home-section-heading">
         <h2 id="questions-heading">What should your<br>agent check next?</h2>
-        <p>Run these commands in an indexed project. Each guide shows how to read the result and where to look next.</p>
+        <p>Start with the decision in front of you. Use the local index to explore the project, investigate a slow path or review a patch. Keep the examples and source locations another reviewer will need.</p>
       </div>
       <div class="home-question-list">
         <article class="home-question">
@@ -281,6 +275,21 @@
           <span class="home-number" aria-hidden="true">04</span>
           <div><h3>Did I miss a similar fix?</h3><p>Review your patch for related code outside the diff. Ask your agent to open each match and explain whether the same fix belongs there.</p></div>
           <a href="/docs/command-reference#critique"><code>roam critique</code><span>Look beyond the patch <span aria-hidden="true">↗</span></span></a>
+        </article>
+        <article class="home-question">
+          <span class="home-number" aria-hidden="true">05</span>
+          <div><h3>Which test would notice this change?</h3><p>Ask for three test files to try first. Read the assertions. A test that checks only the total can miss a payment going to the wrong account.</p></div>
+          <a href="/docs/command-reference#trace-a-change"><code>roam affected-tests</code><span>Find a test to run <span aria-hidden="true">↗</span></span></a>
+        </article>
+        <article class="home-question">
+          <span class="home-number" aria-hidden="true">06</span>
+          <div><h3>Can I still rely on last week’s review?</h3><p>A function can stay the same while a helper changes. Compare the source locations from the review across two commits and revisit the affected cases.</p></div>
+          <a href="/docs/command-reference#review-claims"><code>roam evidence-diff</code><span>Recheck a past decision <span aria-hidden="true">↗</span></span></a>
+        </article>
+        <article class="home-question">
+          <span class="home-number" aria-hidden="true">07</span>
+          <div><h3>Can we still roll back halfway through?</h3><p>The new version writes a different cache. Can the old version read it? Give Roam the steps you tested and look for a way back from each one.</p></div>
+          <a href="/docs/command-reference#rollout"><code>roam cutover</code><span>Check a rollback <span aria-hidden="true">↗</span></span></a>
         </article>
       </div>
       <p class="home-section-note">Static analysis can miss connections. Check the source and run your tests. Refresh the index with <code>roam index</code> after code changes. <a href="/docs/demos">Explore more examples <span aria-hidden="true">↗</span></a></p>
@@ -310,7 +319,7 @@
           <p class="home-eyebrow">Roam Math · Algorithm choices</p>
           <h2 id="agent-heading">Would you give<br>10% off or 25%?</h2>
           <p>Imagine the same discount code appears twice. Checkout takes the first match. A shorter rewrite keeps the last. Both pass a test with a single rate.</p>
-          <p>Roam points your agent to a repeated search and a lookup table worth trying. Check the rule for duplicates, then measure the cost on real orders. If the rewrite changes the discount or offers no useful gain, keep the existing code.</p>
+          <p>Roam matches code patterns such as repeated searches to alternatives in its algorithm catalog. Here the alternative is a lookup table. Check the rule for duplicates, then measure the cost on real orders. If the rewrite changes the discount or offers no useful gain, keep the existing code.</p>
           <a class="home-text-link lookup-action" href="/compare#lookup-example">Change the rates and see what happens <span aria-hidden="true">↗</span></a>
         </div>
         <div class="home-agent-note">
@@ -331,7 +340,7 @@
         <p class="home-eyebrow">Local analysis</p>
         <h2 id="local-heading">Static checks.<br>No model calls.</h2>
         <p class="home-lede">Build the index in your repository. Refresh it with <code>roam index</code> when the code changes.</p>
-        <p>Ask a follow-up question with the same index, even if you switch agents. The cost of the agent’s work depends on the task. <a href="/measurements">Read the measurements and their limits</a>.</p>
+        <p>Your team can rerun the same checks from the terminal, through a connected agent or in CI. The cost of the agent’s work depends on the task. <a href="/measurements">Read the measurements and their limits</a>.</p>
       </div>
       <div class="home-local-points">
         <article><h3>Free tools. Local compute.</h3><p>The CLI and MCP server are free under Apache 2.0. Run static checks with your own CPU and memory. You don’t need an account or API key. Your agent’s model usage is separate and may include reading the results.</p></article>
@@ -395,7 +404,7 @@ roam init</code></pre><p>Replace the path with your project. This builds the ind
         <div><h2>Explore</h2><a href="/docs/">Documentation</a><a href="/setup">Agent setup</a><a href="/compare">Compare</a><a href="/pricing">Pricing</a><a href="https://github.com/Cranot/roam-code">GitHub</a><a href="https://pypi.org/project/roam-code/">PyPI</a></div>
         <div><h2>About Roam</h2><a href="/about">Our story</a><a href="/changelog">What’s new</a><a href="/status">Status</a><a href="/press">Press</a><a href="mailto:hello@roam-code.com">Say hello</a></div>
         <div><h2>Trust &amp; care</h2><a href="/security">Security</a><a href="/trust">Trust</a><a href="/accessibility">Accessibility</a><a href="/privacy">Privacy</a><a href="/terms">Terms</a><a href="/refund">Refunds</a><a href="/no-cookies">No cookies</a><a href="mailto:security@roam-code.com">Report a security issue</a></div>
-        <div class="home-footer-about"><p>Built in Athens. Made in the EU.</p><p>No cookies. No analytics scripts. No ad tracking.</p><p>288 commands · 259 MCP tools (17 in the default core preset) · 28 languages</p><a href="https://github.com/Cranot/roam-code/tree/main/templates/distribution/landing-page">This page is open source <span aria-hidden="true">↗</span></a></div>
+        <div class="home-footer-about"><p>Built in Athens. Made in the EU.</p><p>No cookies. No analytics scripts. No ad tracking.</p><p>290 commands · 261 MCP tools (17 in the default core preset) · 28 languages</p><a href="https://github.com/Cranot/roam-code/tree/main/templates/distribution/landing-page">This page is open source <span aria-hidden="true">↗</span></a></div>
       </div>
     </div>
   </footer>

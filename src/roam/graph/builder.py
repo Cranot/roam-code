@@ -167,25 +167,34 @@ def build_symbol_graph(conn: sqlite3.Connection) -> nx.DiGraph:
         return cached
     G = nx.DiGraph()
 
-    # Load nodes (ORDER BY id for deterministic graph construction)
+    # Stream each query in its original order, including repeated edges
+    # (the last row for a pair wins). SQLite returns new Python objects
+    # for equal values. Share immutable attributes only within this build.
+    paths = {}
+    kinds = {}
     rows = conn.execute(
         "SELECT s.id, s.name, s.kind, s.qualified_name, f.path AS file_path "
         "FROM symbols s JOIN files f ON s.file_id = f.id "
         "ORDER BY s.id"
-    ).fetchall()
-    G.add_nodes_from(
-        (row[0], {"name": row[1], "kind": row[2], "qualified_name": row[3], "file_path": row[4]}) for row in rows
     )
+    for sid, name, kind, qualified_name, path in rows:
+        G.add_node(
+            sid,
+            name=name,
+            kind=kinds.setdefault(kind, kind),
+            qualified_name=name if qualified_name == name else qualified_name,
+            file_path=paths.setdefault(path, path),
+        )
 
-    # Load edges — pre-build node set for O(1) membership checks
-    # ORDER BY for deterministic edge insertion order
-    node_set = set(G)
-    rows = conn.execute("SELECT source_id, target_id, kind FROM edges ORDER BY source_id, target_id").fetchall()
-    G.add_edges_from(
-        (source_id, target_id, {"kind": kind})
-        for source_id, target_id, kind in rows
-        if source_id in node_set and target_id in node_set
-    )
+    # Reuse the node IDs as adjacency keys and keep dangling endpoints
+    # from causing NetworkX to insert nodes with no symbol attributes.
+    node_ids = {sid: sid for sid in G}
+    rows = conn.execute("SELECT source_id, target_id, kind FROM edges ORDER BY source_id, target_id")
+    for source_id, target_id, kind in rows:
+        src = node_ids.get(source_id)
+        dst = node_ids.get(target_id)
+        if src is not None and dst is not None:
+            G.add_edge(src, dst, kind=kinds.setdefault(kind, kind))
 
     _cache_set(db_path, "symbol", stamp, G)
     return G
@@ -207,14 +216,14 @@ def build_file_graph(conn: sqlite3.Connection) -> nx.DiGraph:
         return cached
     G = nx.DiGraph()
 
-    rows = conn.execute("SELECT id, path, language FROM files ORDER BY id").fetchall()
+    rows = conn.execute("SELECT id, path, language FROM files ORDER BY id")
     for fid, path, language in rows:
         G.add_node(fid, path=path, language=language)
 
     rows = conn.execute(
         "SELECT source_file_id, target_file_id, kind, symbol_count "
         "FROM file_edges ORDER BY source_file_id, target_file_id"
-    ).fetchall()
+    )
     for src, tgt, kind, sym_count in rows:
         if src in G and tgt in G:
             G.add_edge(src, tgt, kind=kind, symbol_count=sym_count)

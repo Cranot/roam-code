@@ -65,3 +65,39 @@ class TestGuardResolution:
         monkeypatch.chdir(indexed_project)
         result = invoke_cli(cli_runner, ["guard", "definitely_no_such_symbol_zzz"])
         assert result.exit_code != 0 or "not found" in result.output.lower()
+
+
+@pytest.mark.parametrize("command", ["guard", "plan-refactor", "test-map", "context", "symbol", "impact"])
+def test_scoped_duplicate_requires_a_qualified_target(cli_runner, project_factory, command):
+    """A path narrows the lookup, but two classes can still own the same method."""
+    path = "src/with space/handlers.py"
+    project = project_factory(
+        {
+            path: "class Alpha:\n    def send(self): pass\nclass Beta:\n    def send(self): pass\n",
+            "other/handlers.py": "def send(): pass\n",
+        }
+    )
+    target = f"{path}:send"
+    result = invoke_cli(cli_runner, [command, target], cwd=project, json_mode=True)
+    assert result.exit_code == 0, result.output
+    data = json.loads(result.stdout)
+    summary = data["summary"]
+    assert summary["resolution"] == data["resolution"] == "unresolved"
+    assert summary["partial_success"] is data["partial_success"] is True
+    assert summary["state"] == "ambiguous"
+    assert summary["candidate_count"] == 2 and summary["candidates_truncated"] is False
+    assert "Ambiguous" in summary["verdict"]
+    assert not ({"risk_score", "plan", "test_files", "direct_dependents"} & data.keys())
+    assert data["candidates"] == [
+        {"symbol": f"{path}:Alpha.send", "line": 2},
+        {"symbol": f"{path}:Beta.send", "line": 4},
+    ]
+    text = invoke_cli(cli_runner, [command, target], cwd=project)
+    assert text.exit_code == 0 and "Ambiguous" in text.output
+    for candidate in data["candidates"]:
+        assert candidate["symbol"] in text.output
+        retry = invoke_cli(cli_runner, [command, candidate["symbol"]], cwd=project, json_mode=True)
+        assert retry.exit_code == 0, retry.output
+        resolved = json.loads(retry.stdout)
+        assert resolved["summary"]["resolution"] == "symbol"
+        assert resolved["summary"]["partial_success"] is False

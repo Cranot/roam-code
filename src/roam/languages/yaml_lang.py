@@ -16,10 +16,10 @@ GitLab CI
 GitHub Actions
   - Workflow name (``name:`` top-level key)             → kind "module"
   - Job names (keys under ``jobs:``)                    → kind "function"
-  - Reusable workflow calls (``uses: org/repo/.github/workflows/…``) → kind "class"
+  - Action steps and reusable workflow calls (``uses: org/repo/.github/workflows/…``) → kind "class"
 
 Generic YAML
-  - Top-level string/number scalar keys                 → kind "variable"
+  - Top-level mapping keys                 → kind "variable"
 
 References extracted
 --------------------
@@ -27,6 +27,7 @@ References extracted
 * ``!reference [job, section]``                    → kind "call"
 * ``needs: [job1, job2]``                          → kind "call"  (GitLab)
 * ``needs: job`` (scalar)                          → kind "call"  (GitLab)
+* GitHub Actions job dependencies and step calls via ``needs:`` and ``uses:``
 * ``uses: org/repo/.github/workflows/wf.yml@ref``  → kind "call"  (GitHub Actions)
 """
 
@@ -105,39 +106,130 @@ _RE_NEEDS_SCALAR = re.compile(r"^\s+needs\s*:\s*([A-Za-z0-9_/:-]+)\s*$")
 _RE_NEEDS_LIST = re.compile(r"^\s+needs\s*:\s*\[([^\]]+)\]")
 _RE_NEEDS_ITEM = re.compile(r"^\s+-\s+(?:job\s*:\s*)?([A-Za-z0-9_/:-]+)\s*$")
 
-# uses: org/repo/.github/workflows/wf.yml@ref  (GitHub Actions)
-_RE_USES = re.compile(r"^\s+uses\s*:\s*(.+?)\s*$")
+# CI settings often carry an inline annotation after a pinned action. Keep
+# literal '#' inside a quoted scalar and '#' without a separating space.
+_RE_MAPPING = re.compile(r"""^("[^"]+"|'[^']+'|[\w./-][^#]*?):(?:\s+(.*)|$)""")
+_RE_JOB_ID = re.compile(r"[\w-]+")
+_RE_QUOTED = re.compile(r"""^('(?:''|[^'])*'|"(?:\\.|[^"\\])*")\s*(?:#.*)?$""")
 
-# GitHub Actions: jobs: block starts
-_RE_JOBS_KEY = re.compile(r"^jobs\s*:\s*$")
-# Under jobs: a job name is indented exactly 2 spaces
-_RE_JOB_NAME = re.compile(r"^  ([A-Za-z0-9_-]+)\s*:")
 
-# GitHub Actions workflow-level name
-_RE_WF_NAME = re.compile(r"^name\s*:\s*(.+?)\s*$")
+def _mapping(text: str) -> tuple[str, str]:
+    """Read one block-style key and the raw value, without decoding YAML tags."""
+    m = _RE_MAPPING.match(text)
+    if not m or text.startswith("- "):
+        return "", ""
+    return m[1].strip().strip("'\""), (m[2] or "").strip()
 
-# "on:" key (GitHub Actions trigger)
-_RE_ON_KEY = re.compile(r"^on\s*:")
+
+def _scalar(text: str) -> str:
+    if not text or text.startswith("#"):
+        return ""
+    if text.startswith(("'", '"')):
+        match = _RE_QUOTED.fullmatch(text)
+        if not match:
+            return ""
+        raw = match[1]
+        return raw[1:-1].replace("''", "'") if raw.startswith("'") else raw[1:-1]
+    return re.split(r"\s+#", text, maxsplit=1)[0].rstrip()
 
 
 def _detect_yaml_flavor(lines: list[str]) -> str:
-    """Return 'gitlab', 'github', or 'generic'."""
-    has_stages = False
-    has_on = False
-    has_jobs = False
-    for line in lines[:120]:  # scan only the first ~120 lines for speed
-        stripped = line.strip()
-        if stripped.startswith("stages:"):
-            has_stages = True
-        if _RE_ON_KEY.match(line):
-            has_on = True
-        if _RE_JOBS_KEY.match(line):
-            has_jobs = True
-    if has_on and has_jobs:
-        return "github"
-    if has_stages:
-        return "gitlab"
-    return "generic"
+    """Only direct top-level keys identify a CI file."""
+    keys = set()
+    for line in lines:
+        if not line or line[0].isspace() or line.startswith("#"):
+            continue
+        key, value = _mapping(line)
+        if key in ("on", "stages") or (key == "jobs" and not _scalar(value)):
+            keys.add(key)
+            if "on" in keys and "jobs" in keys:
+                return "github"
+    return "gitlab" if "stages" in keys else "generic"
+
+
+def _github_jobs(lines: list[str]):
+    """Group each job with its indented lines. Comments never close a job."""
+    in_jobs = False
+    job = ""
+    start = 0
+    job_indent = None
+    body = []
+    for line, raw in enumerate(lines, 1):
+        text = raw.lstrip()
+        if not text or text.startswith("#"):
+            continue
+        indent = len(raw) - len(text)
+        if not indent:
+            if job:
+                yield job, start, body
+                job = ""
+            in_jobs = _mapping(text)[0] == "jobs"
+            job_indent = None
+        elif in_jobs:
+            if job_indent is None:
+                job_indent = indent
+            if indent == job_indent:
+                if job:
+                    yield job, start, body
+                name, _ = _mapping(text)
+                job = name if _RE_JOB_ID.fullmatch(name) else ""
+                start, body = line, []
+            elif job and indent > job_indent:
+                body.append((line, indent, text))
+    if job:
+        yield job, start, body
+
+
+def _github_calls(body: list[tuple[int, int, str]]):
+    """Recognize only job.needs, job.uses and job.steps[].uses.
+
+    A deeper field in a step input, matrix or embedded command is data.
+    YAML permits the dashes of a block sequence to align with the field.
+    """
+    if not body:
+        return
+    field_indent = body[0][1]
+    field = ""
+    item_indent = step_indent = None
+    for line, indent, text in body:
+        item = text == "-" or text.startswith("- ")
+        if indent == field_indent and not item:
+            field, raw = _mapping(text)
+            item_indent = step_indent = None
+            value = _scalar(raw)
+            if field == "uses" and value:
+                yield "uses", value, line
+            elif field == "needs" and value:
+                values = value[1:-1].split(",") if value.startswith("[") and value.endswith("]") else [value]
+                for part in values:
+                    target = _scalar(part.strip())
+                    if _RE_JOB_ID.fullmatch(target):
+                        yield "needs", target, line
+            continue
+        if field not in ("steps", "needs"):
+            continue
+        if item:
+            if item_indent is None:
+                item_indent = indent
+            if indent != item_indent:
+                continue
+            rest = text[1:].lstrip()
+            step_indent = indent + len(text) - len(rest) if rest and not rest.startswith("#") else None
+            text = rest
+            if field == "needs":
+                target = _scalar(text)
+                if _RE_JOB_ID.fullmatch(target):
+                    yield "needs", target, line
+                continue
+        elif field != "steps" or item_indent is None or indent <= item_indent:
+            continue
+        elif step_indent is None:
+            step_indent = indent
+        elif indent != step_indent:
+            continue
+        key, raw = _mapping(text)
+        if key == "uses" and (target := _scalar(raw)):
+            yield "uses", target, line
 
 
 def _line_number(lines: list[str], idx: int) -> int:
@@ -147,6 +239,8 @@ def _line_number(lines: list[str], idx: int) -> int:
 
 class YamlExtractor(LanguageExtractor):
     """Regex-only extractor for CI/infrastructure YAML files."""
+
+    VERSION = "1.1.0"
 
     @property
     def language_name(self) -> str:
@@ -165,7 +259,7 @@ class YamlExtractor(LanguageExtractor):
         # U+FFFD. Earlier `try/except Exception: return []` here was a W907
         # false-hedge; surface real (non-decode) errors instead of silently
         # dropping the whole file.
-        text = source.decode("utf-8", errors="replace")
+        text = source.decode("utf-8-sig", errors="replace")
         lines = text.splitlines()
         flavor = _detect_yaml_flavor(lines)
 
@@ -177,7 +271,7 @@ class YamlExtractor(LanguageExtractor):
 
     def extract_references(self, tree, source: bytes, file_path: str) -> list[dict]:
         # See extract_symbols for rationale (W907 false-hedge cleanup).
-        text = source.decode("utf-8", errors="replace")
+        text = source.decode("utf-8-sig", errors="replace")
         lines = text.splitlines()
         flavor = _detect_yaml_flavor(lines)
 
@@ -426,148 +520,51 @@ class YamlExtractor(LanguageExtractor):
     # ------------------------------------------------------------------
 
     def _github_symbols(self, lines: list[str], file_path: str) -> list[dict]:
-        symbols: list[dict] = []
-        in_jobs = False
-
-        for idx, line in enumerate(lines):
-            ln = _line_number(lines, idx)
-
-            # Workflow name
-            m = _RE_WF_NAME.match(line)
-            if m:
-                name = m.group(1).strip().strip("'\"")
-                if name:
+        symbols = []
+        for ln, line in enumerate(lines, 1):
+            if line and not line[0].isspace():
+                key, raw = _mapping(line)
+                if key == "name" and (name := _scalar(raw)):
                     self._preserve_ci_declaration_symbol(
-                        symbols,
-                        name=name,
-                        kind="module",
-                        line=ln,
-                        signature=f"workflow: {name}",
+                        symbols, name=name, kind="module", line=ln, signature=f"workflow: {name}"
                     )
 
-            # jobs: block
-            if _RE_JOBS_KEY.match(line):
-                in_jobs = True
-                continue
-
-            if in_jobs:
-                # Job name: indented 2 spaces, ends with ":"
-                m = _RE_JOB_NAME.match(line)
-                if m:
-                    job = m.group(1)
-                    self._preserve_ci_declaration_symbol(
-                        symbols,
-                        name=job,
-                        kind="function",
-                        line=ln,
-                        signature=f"job: {job}",
-                    )
+        for job, ln, body in _github_jobs(lines):
+            # The resolver requires the source job to contain each reference
+            # line. A one-line declaration collapses all needs onto the module.
+            symbols.append(
+                self._make_symbol(
+                    name=job,
+                    qualified_name=f"jobs.{job}",
+                    kind="function",
+                    line_start=ln,
+                    line_end=body[-1][0] if body else ln,
+                    signature=f"job: {job}",
+                    visibility="public",
+                    is_exported=True,
+                )
+            )
+            for field, target, line in _github_calls(body):
+                if field != "uses":
                     continue
-                # uses: reusable workflow call
-                m = _RE_USES.match(line)
-                if m:
-                    target = m.group(1).strip().strip("'\"")
-                    # Extract action name (last path component before @)
-                    action_name = target.split("@")[0].split("/")[-1]
-                    action_name = os.path.splitext(action_name)[0]
-                    if action_name:
-                        self._preserve_ci_declaration_symbol(
-                            symbols,
-                            name=action_name,
-                            kind="class",
-                            line=ln,
-                            signature=f"uses: {target}",
-                            is_exported=False,
-                        )
-                # Back to top level when we hit a key at col 0
-                if line and not line[0].isspace():
-                    in_jobs = False
-
+                action_name = os.path.splitext(target.split("@")[0].split("/")[-1])[0]
+                if action_name:
+                    self._preserve_ci_declaration_symbol(
+                        symbols,
+                        name=action_name,
+                        kind="class",
+                        line=line,
+                        signature=f"uses: {target}",
+                        is_exported=False,
+                    )
         return symbols
 
     def _github_refs(self, lines: list[str], file_path: str) -> list[dict]:
-        refs: list[dict] = []
-        in_jobs = False
-        current_job: str | None = None
-        in_needs_list = False
-
-        for idx, line in enumerate(lines):
-            ln = _line_number(lines, idx)
-
-            if _RE_JOBS_KEY.match(line):
-                in_jobs = True
-                continue
-
-            if in_jobs:
-                # Job name
-                m = _RE_JOB_NAME.match(line)
-                if m:
-                    current_job = m.group(1)
-                    in_needs_list = False
-                    continue
-
-                # uses: reusable workflow
-                m = _RE_USES.match(line)
-                if m:
-                    target = m.group(1).strip().strip("'\"")
-                    refs.append(
-                        self._make_reference(
-                            target_name=target,
-                            kind="call",
-                            line=ln,
-                            source_name=current_job,
-                        )
-                    )
-                    continue
-
-                # needs: (GitHub Actions job dependency)
-                m = _RE_NEEDS_SCALAR.match(line)
-                if m:
-                    refs.append(
-                        self._make_reference(
-                            target_name=m.group(1),
-                            kind="call",
-                            line=ln,
-                            source_name=current_job,
-                        )
-                    )
-                    continue
-
-                m = _RE_NEEDS_LIST.match(line)
-                if m:
-                    for item in m.group(1).split(","):
-                        t = item.strip().strip("'\"")
-                        if t:
-                            refs.append(
-                                self._make_reference(
-                                    target_name=t,
-                                    kind="call",
-                                    line=ln,
-                                    source_name=current_job,
-                                )
-                            )
-                    continue
-
-                if re.match(r"^\s+needs\s*:\s*$", line):
-                    in_needs_list = True
-                elif in_needs_list:
-                    m = _RE_NEEDS_ITEM.match(line)
-                    if m:
-                        refs.append(
-                            self._make_reference(
-                                target_name=m.group(1),
-                                kind="call",
-                                line=ln,
-                                source_name=current_job,
-                            )
-                        )
-                    if line and line[0] != " ":
-                        in_needs_list = False
-
-                if line and not line[0].isspace():
-                    in_jobs = False
-
-        return refs
+        return [
+            self._make_reference(target_name=target, kind="call", line=line, source_name=job)
+            for job, _, body in _github_jobs(lines)
+            for _, target, line in _github_calls(body)
+        ]
 
     # ------------------------------------------------------------------
     # Generic YAML (fallback)
@@ -576,11 +573,8 @@ class YamlExtractor(LanguageExtractor):
     def _generic_symbols(self, lines: list[str], file_path: str) -> list[dict]:
         symbols: list[dict] = []
         for idx, line in enumerate(lines):
-            m = _RE_TOP_KEY.match(line)
-            if not m:
-                continue
-            key = m.group(1).strip()
-            if not key or key.startswith("#"):
+            key, _ = _mapping(line)
+            if not key:
                 continue
             symbols.append(
                 self._make_symbol(

@@ -3,10 +3,10 @@
   "url": "https://roam-code.com/og-code-analysis.png",
   "width": 1731,
   "height": 909,
-  "sha256": "51fb8ad04ca527e91142971e2bb5e50ce0d03eb8aaba95cbb5e61fec01b5f7bd",
-  "headline": "Give your agent a code map.",
-  "alt": "Roam — Give your agent a code map.",
-  "supporting_text": "Local code analysis and static checks for coding agents.",
+  "sha256": "5e0788d9075ac55c0dcd799b21fbe85dc71209c5d2c1bfd1e00da82696a3a083",
+  "headline": "What changes? What must stay true?",
+  "alt": "Roam — What changes? What must stay true?",
+  "supporting_text": "Local code intelligence for coding agents.",
   "footer_text": ["Free CLI + MCP tools", "roam-code.com"],
-  "review_note": "Image text and layout visually inspected. Hash binds that bitmap; it does not automate wording review."
+  "review_note": "Reviewed the rendered social card and headline together. The digest identifies the inspected image."
 }

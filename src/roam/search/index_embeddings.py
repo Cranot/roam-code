@@ -10,11 +10,11 @@ import sqlite3
 from collections import Counter
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
-from typing import Any, Callable, TypeAlias
+from typing import Any, TypeAlias
 
 from roam.observability import log_swallowed
 from roam.search.framework_packs import packs_for_languages, search_pack_symbols
-from roam.search.tfidf import _RE_CAMEL_SPLIT, _RE_UPPER_SPLIT, cosine_similarity, tokenize
+from roam.search.tfidf import _RE_CAMEL_SPLIT, _RE_UPPER_SPLIT, _rank_vectors, cosine_similarity, tokenize
 
 # W901: ``_camel_split`` is imported by ``roam.retrieve.seeds`` (single
 # source of truth across the search/retrieve boundary). The leading
@@ -937,8 +937,11 @@ def load_onnx_vectors(conn: sqlite3.Connection, *, warnings_out: WarningsOut = N
     so operators see the substrate-corruption signal that would
     otherwise be invisible.
     """
-    rows = conn.execute("SELECT symbol_id, vector FROM symbol_embeddings WHERE provider='onnx'").fetchall()
-    result: dict[int, list[float]] = {}
+    return dict(_iter_onnx_vectors(conn, warnings_out=warnings_out))
+
+
+def _iter_onnx_vectors(conn: sqlite3.Connection, *, warnings_out: WarningsOut) -> Iterator[tuple[int, list[float]]]:
+    rows = conn.execute("SELECT symbol_id, vector FROM symbol_embeddings WHERE provider='onnx'")
     for row in rows:
         try:
             vec = json.loads(row["vector"])
@@ -947,8 +950,7 @@ def load_onnx_vectors(conn: sqlite3.Connection, *, warnings_out: WarningsOut = N
                 warnings_out.append(f"semantic_vector_decode_failed:onnx:{row['symbol_id']}:{type(exc).__name__}:{exc}")
             continue
         if isinstance(vec, list) and vec:
-            result[int(row["symbol_id"])] = [float(v) for v in vec]
-    return result
+            yield int(row["symbol_id"]), [float(v) for v in vec]
 
 
 def _cosine_dense(vec_a: list[float], vec_b: list[float]) -> float:
@@ -966,71 +968,6 @@ def _cosine_dense(vec_a: list[float], vec_b: list[float]) -> float:
     return dot / (norm_a * norm_b)
 
 
-def _score_vector_corpus(
-    query_vec: Any,
-    vectors: dict[int, Any],
-    similarity_fn: Callable[[Any, Any], float],
-) -> list[tuple[float, int]]:
-    """Score every stored vector against a query vector, keeping positive hits.
-
-    Extracted from the clone cluster across ONNX, TF-IDF stored, and
-    TF-IDF corpus search. Callers prepare the query vector and decide
-    which similarity function to use; this helper owns the invariant
-    "score every vector, filter > 0, preserve (score, symbol_id) pairs".
-    """
-    scores: list[tuple[float, int]] = []
-    for sid, vec in vectors.items():
-        sim = similarity_fn(query_vec, vec)
-        if sim > 0:
-            scores.append((sim, sid))
-    return scores
-
-
-def _symbol_results_preserving_score_order(
-    conn: sqlite3.Connection,
-    scores: list[tuple[float, int]],
-    top_k: int,
-) -> list[dict]:
-    """Attach symbol metadata without letting DB row order change ranking."""
-    if not scores:
-        return []
-
-    scores.sort(key=lambda x: -x[0])
-    top = scores[:top_k]
-    sym_ids = [sid for _, sid in top]
-    if not sym_ids:
-        return []
-
-    from roam.db.connection import batched_in
-
-    rows = batched_in(
-        conn,
-        "SELECT s.id, s.name, f.path as file_path, s.kind, s.line_start, s.line_end "
-        "FROM symbols s JOIN files f ON s.file_id = f.id "
-        "WHERE s.id IN ({ph})",
-        sym_ids,
-    )
-    meta: dict[int, Any] = {row["id"]: row for row in rows}
-
-    results = []
-    for score, sid in top:
-        row = meta.get(sid)
-        if row is None:
-            continue
-        results.append(
-            {
-                "score": round(score, 4),
-                "symbol_id": sid,
-                "name": row["name"],
-                "file_path": row["file_path"],
-                "kind": row["kind"],
-                "line_start": row["line_start"],
-                "line_end": row["line_end"],
-            }
-        )
-    return results
-
-
 def _search_onnx_stored(
     conn,
     query: str,
@@ -1041,7 +978,7 @@ def _search_onnx_stored(
 ) -> list[dict]:
     """Search using precomputed ONNX vectors + query embedding.
 
-    Threads ``warnings_out`` into ``load_onnx_vectors`` so per-row
+    Threads ``warnings_out`` into ``_iter_onnx_vectors`` so per-row
     JSON-decode failures surface. The ONNX-not-ready / empty-vector
     branches stay SILENT (legitimate degraded-but-correct fallback
     per the fallback-contracts arc).
@@ -1060,12 +997,8 @@ def _search_onnx_stored(
         return []
     query_vec = query_vecs[0]
 
-    vectors = load_onnx_vectors(conn, warnings_out=warnings_out)
-    if not vectors:
-        return []
-
-    scores = _score_vector_corpus(query_vec, vectors, _cosine_dense)
-    return _symbol_results_preserving_score_order(conn, scores, top_k)
+    vectors = _iter_onnx_vectors(conn, warnings_out=warnings_out)
+    return _rank_vectors(conn, vectors, query_vec, _cosine_dense, top_k)
 
 
 def _merge_semantic_results(*branches: list[dict], top_k: int) -> list[dict]:
@@ -1100,21 +1033,24 @@ def load_tfidf_vectors(conn: sqlite3.Connection, *, warnings_out: WarningsOut = 
     ``semantic_vector_decode_failed:tfidf:<symbol_id>:<exc_class>:<detail>``
     so the substrate-corruption signal surfaces.
     """
-    ensure_tfidf_table(conn)
-    rows = conn.execute("SELECT symbol_id, terms FROM symbol_tfidf").fetchall()
+    return dict(_iter_tfidf_vectors(conn, warnings_out=warnings_out))
 
-    result: dict[int, dict[str, float]] = {}
+
+def _iter_tfidf_vectors(
+    conn: sqlite3.Connection, *, warnings_out: WarningsOut
+) -> Iterator[tuple[int, dict[str, float]]]:
+    ensure_tfidf_table(conn)
+    rows = conn.execute("SELECT symbol_id, terms FROM symbol_tfidf")
     for row in rows:
         try:
             vec = json.loads(row["terms"])
-            result[row["symbol_id"]] = vec
+            yield row["symbol_id"], vec
         except (json.JSONDecodeError, TypeError) as exc:
             if warnings_out is not None:
                 warnings_out.append(
                     f"semantic_vector_decode_failed:tfidf:{row['symbol_id']}:{type(exc).__name__}:{exc}"
                 )
             continue
-    return result
 
 
 def _search_tfidf_stored(
@@ -1126,7 +1062,7 @@ def _search_tfidf_stored(
 ) -> list[dict]:
     """Search using pre-computed TF-IDF vectors (legacy fallback).
 
-    Threads ``warnings_out`` into ``load_tfidf_vectors`` so per-row
+    Threads ``warnings_out`` into ``_iter_tfidf_vectors`` so per-row
     JSON-decode failures surface. Empty-corpus / empty-tokens stays
     SILENT (legitimate cold-start / filter, not substrate failure).
     """
@@ -1136,9 +1072,5 @@ def _search_tfidf_stored(
 
     query_vec: Counter[str] = Counter(query_tokens)
 
-    vectors = load_tfidf_vectors(conn, warnings_out=warnings_out)
-    if not vectors:
-        return []
-
-    scores = _score_vector_corpus(query_vec, vectors, cosine_similarity)
-    return _symbol_results_preserving_score_order(conn, scores, top_k)
+    vectors = _iter_tfidf_vectors(conn, warnings_out=warnings_out)
+    return _rank_vectors(conn, vectors, query_vec, cosine_similarity, top_k)

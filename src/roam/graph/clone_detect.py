@@ -29,7 +29,9 @@ import os
 import pickle
 import sqlite3
 from collections import Counter, defaultdict
+from collections.abc import Iterator
 from dataclasses import dataclass, field
+from operator import attrgetter
 from pathlib import Path
 
 log = logging.getLogger(__name__)
@@ -370,7 +372,7 @@ def _slot_parameter_name(kind: str, values: tuple[str, ...], position: int) -> s
         token_sets = [_name_tokens(value) - _STOP_WORDS for value in values]
         common = set.intersection(*token_sets) if token_sets and all(token_sets) else set()
         if common:
-            return sorted(common)[0]
+            return min(common)
         return f"name_{position}"
     return f"value_{position}"
 
@@ -837,8 +839,8 @@ def _pair_worker_compare_batch(idx_pairs: list[tuple[int, int]]) -> list[tuple]:
     return out
 
 
-def _enumerate_candidate_pairs(funcs: list[_FuncInfo]) -> list[tuple[int, int]]:
-    """Build candidates in first-seen order without retaining a second pair set.
+def _enumerate_candidate_pairs(funcs: list[_FuncInfo]) -> Iterator[tuple[int, int]]:
+    """Yield candidates in first-seen order without retaining pairs.
 
     The extractor assigns unique indices. Every pair belongs to the first
     bucket expansion containing both of its size bands; ownership therefore
@@ -852,7 +854,6 @@ def _enumerate_candidate_pairs(funcs: list[_FuncInfo]) -> list[tuple[int, int]]:
         for a_band in bands:
             for b_band in bands:
                 owners.setdefault((a_band, b_band), bucket_key)
-    pairs: list[tuple[int, int]] = []
     for bucket_key in by_bucket:
         bands = [band for band in (bucket_key, bucket_key - 1, bucket_key + 1) if band in by_bucket]
         candidates = [(function, band) for band in bands for function in by_bucket[band]]
@@ -873,22 +874,64 @@ def _enumerate_candidate_pairs(funcs: list[_FuncInfo]) -> list[tuple[int, int]]:
                 # still eligible.
                 if a.file_path == b.file_path and a.line_start <= b.line_end and b.line_start <= a.line_end:
                     continue
-                pairs.append((a.idx, b.idx) if a.idx < b.idx else (b.idx, a.idx))
-    return pairs
+                yield (a.idx, b.idx) if a.idx < b.idx else (b.idx, a.idx)
+
+
+def _screen_candidate_pairs(funcs: list[_FuncInfo], min_similarity: float) -> tuple[list[tuple[int, int]], int]:
+    """Keep only possible hits in discovery order, counting the original population.
+
+    Each non-skipped AST node contributes exactly one occurrence to the bag.
+    Every occupied bin absent from the other function proves at least one
+    unmatched occurrence. Collisions can hide mismatches, so the resulting
+    bound may keep extra work but cannot discard a hit. Always score survivors
+    against the original bags, including when both masks are identical.
+    """
+    # 2,048 bits per function. This width trades bit operations against
+    # bucket collisions. Changing it only affects pruning, never the score.
+    profiles = {}
+    for f in funcs:
+        mask = 0
+        if min_similarity > 0:
+            for subtree in f.hash_bag:
+                mask |= 1 << (subtree & 2047)
+        profiles[f.idx] = (f.node_count, mask)
+
+    pending = []
+    count = 0
+    size_floor = max(0.5, min_similarity)
+    for count, pair in enumerate(_enumerate_candidate_pairs(funcs), 1):
+        a, b = pair
+        na, ma = profiles[a]
+        nb, mb = profiles[b]
+        # Even complete containment cannot beat smaller / larger. Keep the
+        # original 0.5 size gate for callers that request a lower threshold.
+        small, large = (na, nb) if na <= nb else (nb, na)
+        if small / large < size_floor:
+            continue
+        if min_similarity > 0:
+            different = ma ^ mb
+            common = min(na - (different & ma).bit_count(), nb - (different & mb).bit_count())
+            # Jaccard increases with intersection size. Divide before testing
+            # just like the exact scorer, keeping equality before rounding.
+            if common / (na + nb - common) < min_similarity:
+                continue
+        pending.append(pair)
+    return pending, count
 
 
 def _find_clone_pairs(
     funcs: list[_FuncInfo], min_similarity: float
-) -> tuple[list[ClonePair], _UnionFind, dict[tuple[int, int], float]]:
+) -> tuple[list[ClonePair], _UnionFind, dict[tuple[int, int], float], int]:
     """Discover clone pairs by comparing functions inside the same bucket
-    and across adjacent buckets. Returns (pairs, union_find, pair_scores).
+    and across adjacent buckets. Return hits, union-find, scores and the
+    number of candidates before the size and similarity checks.
 
     When ``ROAM_NO_PARALLEL`` is unset and the candidate pair count is large,
     the pairwise Jaccard comparison is parallelized via ProcessPool. The
     Union-Find merge and pair-list assembly remain serial in the main
     process so output ordering is deterministic.
     """
-    candidate_pairs = _enumerate_candidate_pairs(funcs)
+    candidate_pairs, candidate_count = _screen_candidate_pairs(funcs, min_similarity)
     pairs: list[ClonePair] = []
     uf = _UnionFind()
     pair_scores: dict[tuple[int, int], float] = {}
@@ -958,7 +1001,7 @@ def _find_clone_pairs(
                 pairs.append(pair)
                 pair_scores[(ia, ib)] = sim
                 uf.union(ia, ib)
-            return pairs, uf, pair_scores, len(candidate_pairs)
+            return pairs, uf, pair_scores, candidate_count
         except Exception as exc:  # noqa: BLE001 — any pool failure falls through to serial
             # Parallel clone-pair detection is an optimization over the
             # always-correct serial path; never let a pool failure crash
@@ -983,7 +1026,7 @@ def _find_clone_pairs(
             pairs.append(pair)
             pair_scores[(ia, ib)] = pair.similarity
             uf.union(ia, ib)
-    return pairs, uf, pair_scores, len(candidate_pairs)
+    return pairs, uf, pair_scores, candidate_count
 
 
 def detect_clones(
@@ -1031,7 +1074,7 @@ def detect_clones(
         )
 
     if len(funcs) > max_functions:
-        funcs.sort(key=lambda f: -f.node_count)
+        funcs.sort(key=attrgetter("node_count"), reverse=True)
         funcs = funcs[:max_functions]
         for i, f in enumerate(funcs):
             f.idx = i

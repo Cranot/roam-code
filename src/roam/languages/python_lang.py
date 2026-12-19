@@ -65,7 +65,7 @@ def nested_function_definitions(body, *, include_classes=False):
 class PythonExtractor(LanguageExtractor):
     """Full Python symbol and reference extractor."""
 
-    VERSION = "3.7.0"
+    VERSION = "3.10.0"
 
     @property
     def language_name(self) -> str:
@@ -704,30 +704,32 @@ class PythonExtractor(LanguageExtractor):
         return not name.startswith("_")
 
     def _walk_refs(self, node, source, file_path, refs, scope_name):
-        for child in node.children:
-            if child.type == "import_statement":
+        for child in node.named_children:
+            kind = child.type
+            if kind == "import_statement":
                 self._extract_import(child, source, refs, scope_name)
-            elif child.type == "import_from_statement":
+            elif kind == "import_from_statement":
                 self._extract_from_import(child, source, refs, scope_name)
-            elif child.type == "call":
+            elif kind == "call":
                 self._extract_call(child, source, refs, scope_name)
-            elif child.type == "decorated_definition":
+            elif kind == "decorated_definition":
                 self._extract_decorator_refs(child, source, refs, scope_name)
                 self._walk_refs(child, source, file_path, refs, scope_name)
-            elif child.type == "identifier" and node.type in (
+            elif kind == "identifier" and node.type in (
                 "return_statement",
+                "yield",
                 "parenthesized_expression",
                 "conditional_expression",
             ):
                 self._emit_bare_identifier_ref(child, source, refs, scope_name, local_only=True)
-            elif child.type in ("assignment", "expression_statement"):
+            elif kind in ("assignment", "expression_statement"):
                 # Walk type annotations on assignments: x: Path = ..., self.x: int = ...
                 self._extract_assignment_type_refs(child, source, refs, scope_name)
                 # Type aliases:
                 #   X: TypeAlias = list[Item]
                 #   type X = list[Item]
                 self._extract_type_alias_refs(child, source, refs, scope_name)
-                if child.type == "assignment":
+                if kind == "assignment":
                     left = child.child_by_field_name("left")
                     right = child.child_by_field_name("right")
                     if left is not None and self.node_text(left, source) == "__all__" and right is not None:
@@ -738,7 +740,7 @@ class PythonExtractor(LanguageExtractor):
                         # unrelated global symbol with the alias's name.
                         self._emit_bare_identifier_ref(right, source, refs, scope_name)
                 self._walk_refs(child, source, file_path, refs, scope_name)
-            elif child.type == "augmented_assignment":
+            elif kind == "augmented_assignment":
                 # __all__ += [...] at module or class level
                 aug_left = child.child_by_field_name("left")
                 aug_right = child.child_by_field_name("right")
@@ -746,29 +748,30 @@ class PythonExtractor(LanguageExtractor):
                     self._extract_dunder_all_refs(aug_right, source, refs, scope_name)
                 # The RHS can itself call a function, e.g. parts += convert(items).
                 self._walk_refs(child, source, file_path, refs, scope_name)
-            elif child.type == "type_alias_statement":
+            elif kind == "type_alias_statement":
                 # PEP 695 type aliases: `type Alias = Expr`
                 self._extract_type_alias_refs(child, source, refs, scope_name)
                 self._walk_refs(child, source, file_path, refs, scope_name)
-            elif child.type == "with_statement":
+            elif kind == "with_statement":
                 # Extract calls from with-statement context managers:
                 # `with open_db() as conn:` → call to open_db
                 self._walk_refs(child, source, file_path, refs, scope_name)
-            elif child.type == "raise_statement":
+            elif kind == "raise_statement":
                 # `raise ValueError(...)` → call edge to ValueError
                 self._extract_raise_refs(child, source, refs, scope_name)
-            elif child.type == "except_clause":
+            elif kind == "except_clause":
                 # `except ValueError as e:` → type_ref to ValueError
                 self._extract_except_refs(child, source, refs, scope_name)
                 self._walk_refs(child, source, file_path, refs, scope_name)
-            elif child.type == "class_pattern":
+            elif kind == "class_pattern":
                 # `case MyType(x=1):` in a match statement — MyType is a type
                 # reference, not a call. The dotted_name holds the class name.
                 self._extract_class_pattern_refs(child, source, refs, scope_name)
             elif (
-                child.type in ("identifier", "attribute")
+                kind in ("identifier", "attribute")
                 and node.type in ("argument_list", "list", "tuple", "set")
                 and not self._is_class_base_list(node)
+                and not self._is_except_type_tuple(node)
             ):
                 # Higher-order-dispatch blind spot: a bare identifier handed
                 # to a call as a positional argument (`safe("disk", probe)`)
@@ -788,38 +791,39 @@ class PythonExtractor(LanguageExtractor):
                 # `router.register(r'users', viewsets.UserViewSet)` where
                 # the view class is referenced via dotted path rather than
                 # a bare name.
-                if child.type == "identifier":
+                if kind == "identifier":
                     self._emit_bare_identifier_ref(child, source, refs, scope_name)
                 else:
                     self._emit_bare_attribute_ref(child, source, refs, scope_name)
-            elif child.type == "keyword_argument":
+            elif kind == "keyword_argument":
                 # `safe(name="disk", fn=probe_disk)` — same higher-order
                 # reference as a positional argument, just named.
                 self._extract_keyword_argument_ref(child, source, refs, scope_name)
-            elif child.type == "pair" and node.type == "dictionary":
+            elif kind == "pair" and node.type == "dictionary":
                 # `{"disk": probe_disk}` — a dict-literal registry entry.
                 # The concrete defect this closes: `handlers = {"a":
                 # probe_disk}` left every `probe_*` handler unreferenced.
                 self._extract_pair_value_ref(child, source, refs, scope_name)
-            else:
+            elif child.child_count:
+                # No references can occur below a leaf.
                 # Recurse, updating scope for classes/functions
                 new_scope = scope_name
-                if child.type in ("function_definition", "class_definition"):
+                if kind in ("function_definition", "class_definition"):
                     n = child.child_by_field_name("name")
                     if n:
                         fname = self.node_text(n, source)
                         new_scope = f"{scope_name}.{fname}" if scope_name else fname
                     # Extract type annotation refs from function parameters and return
-                    if child.type == "function_definition":
+                    if kind == "function_definition":
                         self._extract_type_refs(child, source, refs, new_scope)
                     # PEP 695 type parameter bounds: def f[T: MyBound](...) / class C[T: B]:
                     self._extract_type_parameter_refs(child, source, refs, new_scope)
                     # Generic base type args: class C(Generic[MyItem]) — walk subscript args
-                    if child.type == "class_definition":
+                    if kind == "class_definition":
                         self._extract_class_base_type_args(child, source, refs, new_scope)
                         if self._enclosing_function(child) is None:
                             self._extract_class_base_identifier_type_refs(child, source, refs, new_scope)
-                if child.type == "function_definition" and self._enclosing_function(child) is not None:
+                if kind == "function_definition" and self._enclosing_function(child) is not None:
                     body = child.child_by_field_name("body")
                     # Defaults run while the enclosing function defines this local.
                     params = child.child_by_field_name("parameters")
@@ -893,8 +897,12 @@ class PythonExtractor(LanguageExtractor):
             if child.type == "call":
                 self._extract_call(child, source, refs, scope_name)
             elif child.type == "identifier":
-                # `raise SomeError` (no parens) — treat as call
+                # An exception class can be raised without parentheses. A
+                # caught value or parameter in `raise err` or `from err`
+                # does not instantiate a matching project symbol.
                 name = self.node_text(child, source)
+                if self._is_locally_bound(child, source, name):
+                    continue
                 refs.append(
                     self._make_reference(
                         target_name=name,
@@ -1291,33 +1299,59 @@ class PythonExtractor(LanguageExtractor):
     def _bind_identifier(self, node, source, ref, *, local_only=False, receiver=False):
         """Keep local identity first and never resolve an alias by its spelling alone."""
         name = ref["target_name"]
-        if not local_only:
-            scope = next(self._containing_value_scopes(node), None)
+        parent = node.parent
+        while local_only and parent is not None and parent.type == "parenthesized_expression":
+            parent = parent.parent
+        returned = local_only and parent is not None and parent.type in ("return_statement", "yield")
+        # Import resolution, nested definition lookup and shadowing need
+        # the same lexical ancestors. Reuse them only for this occurrence.
+        scopes = tuple(self._containing_value_scopes(node, include_bindings=True))
+        if not local_only or returned:
+            scope = next((s for s in scopes if s.type in ("function_definition", "lambda")), None)
             imported = self._method_targets.function_import(scope, node)
             if imported is not None:
-                if not imported or self._is_locally_bound(node, source, name, stop_at=scope):
+                if not imported or self._is_locally_bound(node, source, name, scopes=scopes, stop_at=scope):
                     return False
                 ref["python_import_module"], ref["target_name"] = imported
                 return True
-        target_line = self._local_function_line(node, source, name)
+        target_line = self._local_function_line(node, source, name, scopes)
         if target_line is not None:
             ref["local_target_line"] = target_line
             return True
         if local_only:
-            return False
+            # Returning a function passes its identity to the caller. A
+            # plain data return must not search the repository by spelling.
+            if not returned or self._is_locally_bound(node, source, name, scopes=scopes):
+                return False
+            if self._method_targets.module_function(node):
+                ref["python_import_module"] = ""
+                return True
+            imported = self._method_targets.from_imports.get(node.text)
+            if not imported or self._method_targets.competing_binding(node):
+                return False
+            ref["python_import_module"], ref["target_name"] = imported
+            return True
         binding = self._method_targets.from_imports.get(node.text)
         renamed = binding is not None and binding[1] != name
-        # A parameter or assignment can shadow an explicit import, even
-        # inside an argument such as build(prepare()).read(). Leave ordinary
-        # unqualified dependency-injection calls to the existing resolver.
-        if (binding or receiver or ref["kind"] == "reference") and self._is_locally_bound(node, source, name):
+        # A call through an injected parameter or other local value does
+        # not establish a dependency on an unrelated global function.
+        if self._is_locally_bound(node, source, name, scopes=scopes):
             return False
         # A plain function import carries the same module identity as an
         # alias. Without it, two modules exporting e.g. loc() can acquire
         # each other's callers and callbacks just by their index order.
         plain_function = binding is not None and not renamed and not name[:1].isupper()
-        if ref["kind"] == "reference" and not renamed and (not plain_function or name in _BUILTIN_TYPES):
-            return name not in _BUILTIN_TYPES
+        if ref["kind"] == "reference" and not renamed:
+            if name in _BUILTIN_TYPES:
+                return False
+            if binding is None:
+                return True
+            # References to constants need the import identity too. An
+            # identically named option in another module is unrelated.
+            if self._method_targets.competing_binding(node):
+                return False
+            ref["python_import_module"], ref["target_name"] = binding
+            return True
         if not receiver and binding is None:
             return True
         # A plain constructor import is only a disambiguation hint. A
@@ -1380,9 +1414,16 @@ class PythonExtractor(LanguageExtractor):
             return None
         scope = next(self._containing_value_scopes(root), None)
         binding = self._method_targets.module_member(node, scope)
+        if binding is None:
+            binding = self._method_targets.exported_member(node, scope)
         if binding is None and scope is not None:
+            lazy = self._method_targets.lazy_module_member(node, scope, self._comprehension_binds, source)
+            if lazy is not None:
+                return lazy
             scope = None
             binding = self._method_targets.module_member(node)
+            if binding is None:
+                binding = self._method_targets.exported_member(node)
         if binding and self._is_locally_bound(root, source, self.node_text(root, source), stop_at=scope):
             return ()
         return binding
@@ -1392,7 +1433,11 @@ class PythonExtractor(LanguageExtractor):
         if func_node is None:
             return
 
-        target_line = self._method_targets.target(func_node) if func_node.type == "attribute" else None
+        target_line = (
+            self._method_targets.target(func_node, self._comprehension_binds, source)
+            if func_node.type == "attribute"
+            else None
+        )
         module_member = (
             self._module_member(func_node, source) if func_node.type == "attribute" and target_line is None else None
         )
@@ -1508,6 +1553,16 @@ class PythonExtractor(LanguageExtractor):
                     )
 
     @staticmethod
+    def _is_except_type_tuple(node) -> bool:
+        """The types in `except (A, B) as err` already have type_ref edges."""
+        if node.type != "tuple":
+            return False
+        parent = node.parent
+        if parent is not None and parent.type == "as_pattern":
+            parent = parent.parent
+        return parent is not None and parent.type == "except_clause"
+
+    @staticmethod
     def _is_class_base_list(node) -> bool:
         """True when ``node`` is the ``argument_list`` of a class's base-class
         list (``class Foo(Base):``) rather than a call's arguments. Tree-
@@ -1538,10 +1593,14 @@ class PythonExtractor(LanguageExtractor):
         if self._bind_identifier(node, source, ref, local_only=local_only):
             refs.append(ref)
 
-    def _local_function_line(self, node, source, name: str) -> int | None:
+    def _local_function_line(self, node, source, name: str, ancestors) -> int | None:
         """Look up a written local definition through the containing Python scopes."""
         scopes = []
-        for scope in self._containing_value_scopes(node, include_comprehensions=True):
+        for scope in ancestors:
+            if scope.type == "as_pattern_target":
+                if self.node_text(scope, source) == name:
+                    return None
+                continue
             scopes.append(scope)
             if scope.type in _COMPREHENSION_NODES:
                 continue
@@ -1593,15 +1652,22 @@ class PythonExtractor(LanguageExtractor):
         return any(name in self._binding_target_names(clause.child_by_field_name("left"), source) for clause in clauses)
 
     @staticmethod
-    def _containing_value_scopes(node, *, include_comprehensions=False):
+    def _containing_value_scopes(node, *, include_bindings=False):
         current = node.parent
         while current is not None:
             if current.type in ("function_definition", "lambda"):
                 body = current.child_by_field_name("body")
                 if body is not None and body.start_byte <= node.start_byte < body.end_byte:
                     yield current
-            elif include_comprehensions and current.type in _COMPREHENSION_NODES:
+            elif include_bindings and current.type in _COMPREHENSION_NODES:
                 yield current
+            elif include_bindings and current.type == "except_clause":
+                # Both except and except* bind their alias after evaluating
+                # the type expression. This also applies at module scope.
+                value = current.child_by_field_name("value")
+                alias = value.child_by_field_name("alias") if value is not None else None
+                if alias is not None and node.start_byte >= alias.end_byte:
+                    yield alias
             current = current.parent
 
     def _binding_target_names(self, node, source) -> set[str]:
@@ -1612,6 +1678,7 @@ class PythonExtractor(LanguageExtractor):
             return {self.node_text(node, source)}
         patterns = {
             "pattern_list",
+            "as_pattern_target",
             "tuple_pattern",
             "list_pattern",
             "tuple",
@@ -1648,12 +1715,18 @@ class PythonExtractor(LanguageExtractor):
             "class_definition",
             "lambda",
             "decorated_definition",
-        } | _COMPREHENSION_NODES
+        }
         while pending:
             child = pending.pop()
             if child.type in nested_scopes:
                 continue
-            if child.type in ("assignment", "augmented_assignment"):
+            # A walrus inside a comprehension writes to the enclosing
+            # scope. for_in_clause targets stay local to the comprehension.
+            if child.type == "named_expression":
+                bound.update(self._binding_target_names(child.child_by_field_name("name"), source))
+            elif child.type == "as_pattern" and child.parent.type == "with_item":
+                bound.update(self._binding_target_names(child.child_by_field_name("alias"), source))
+            elif child.type in ("assignment", "augmented_assignment"):
                 names = self._binding_target_names(child.child_by_field_name("left"), source)
                 bound.update(names)
                 statement = child.parent
@@ -1666,6 +1739,8 @@ class PythonExtractor(LanguageExtractor):
                     # old callback (e.g. callback = register(callback)).
                     for name in names:
                         writes.setdefault(name, []).append(child.end_byte)
+            elif child.type == "for_statement":
+                bound.update(self._binding_target_names(child.child_by_field_name("left"), source))
             elif child.type == "global_statement":
                 globals_.update(self.node_text(item, source) for item in child.named_children)
             elif child.type == "nonlocal_statement":
@@ -1675,9 +1750,15 @@ class PythonExtractor(LanguageExtractor):
         cache[node.id] = result
         return result
 
-    def _is_locally_bound(self, node, source, name: str, *, stop_at=None) -> bool:
+    def _is_locally_bound(self, node, source, name: str, *, stop_at=None, scopes=None) -> bool:
         """Resolve bare-value shadowing without inventing global-name edges."""
-        for scope in self._containing_value_scopes(node, include_comprehensions=True):
+        if scopes is None:
+            scopes = self._containing_value_scopes(node, include_bindings=True)
+        for scope in scopes:
+            if scope.type == "as_pattern_target":
+                if self.node_text(scope, source) == name:
+                    return True
+                continue
             if scope.type in _COMPREHENSION_NODES:
                 if self._comprehension_binds(scope, node, source, name):
                     return True

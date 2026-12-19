@@ -72,6 +72,15 @@ def test_supported_test_and_audit_matrices_are_locked_and_identical() -> None:
     assert ".venv/bin/python -m pytest" in test_job
 
 
+def test_wheel_smoke_uses_mcp_dependencies_without_the_dev_extra() -> None:
+    job = _job(_workflow(), "wheel-smoke", "self-analysis")
+    export = job.split("uv export", 1)[1].split("uv venv", 1)[0]
+    assert "--extra mcp" in export and "--group ci-fallback" in export
+    assert "--extra dev" not in export
+    assert "--require-hashes" in job
+    assert "ROAM_WHEEL_MANIFEST: ${{ github.workspace }}/server.json" in job
+
+
 def test_audit_is_exact_pinned_and_fail_closed() -> None:
     text = _workflow()
     audit_job = _job(text, "dependency-audit", "test-no-optional-deps")

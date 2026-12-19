@@ -14,17 +14,57 @@ tree. Check installable capabilities against the actual published package
 artifact; a newer Git tag or source change alone does not establish what
 `pip install` gives you.
 
-The opening perspective was updated on 15 December 2026. The earlier review
+The opening perspective was updated on 19 December 2026. The earlier review
 and dated measurements apply to their original versions.
 
 ## 1. The one card
 
-**Roam equips coding agents with reusable local code analysis and mechanical
-checks.** Agents can investigate repositories, evaluate implementation choices,
-and check changes with those tools. The purpose is wider than understanding
-code, finding defects, or reviewing a patch. The [product model behind the
-words](#the-product-model-behind-the-words) explains how to carry that meaning
-across surfaces without using one mandatory headline.
+**Roam gives coding agents a library of local tools for deciding how to
+change software and checking what happened.** An index makes relationships
+in the codebase available to query. A catalog of algorithms gives the agent
+other implementations to consider and cases that might distinguish them.
+Results from a real run can answer questions the source alone leaves open.
+People supply the goal and decide which differences matter.
+
+### Start with a decision
+
+A team wants to replace checkout. Both versions refund €90 to the card.
+The customer used €10 of store credit too. Someone needs to ask whether
+the refund restores it. That single question changes the investigation.
+
+| Question | What the agent can do with Roam | Where the answer comes from |
+| --- | --- | --- |
+| What could depend on this calculation? | Follow indexed callers with `impact` and inspect their source. | A possible path through code. Verify it in the application. |
+| Is the replacement worth trying? | Use `algo` to investigate a repeated lookup. Try a code with two different discounts. | The agreed rule determines which match wins. Measure performance separately. |
+| What actually changed? | Use `case-table --cases` with the same inputs and saved fields from both versions. | The test harness ran the code. Equal card amounts can hide different credit balances. |
+| What should the next reviewer check? | Inspect related changes with `critique`, review the suggested tests and keep a regression case for the credit. | Re-run the case on a fresh capture. State which other paths remain untested. |
+
+### Carry the decision into the next change
+
+Suppose the new checkout stores credit balances in a different format.
+The refund case passes after the upgrade. A rollback could still leave
+the old checkout unable to read the new balance. Ask the team to try
+the return journey with a real balance and record what the old version
+reads. A successful restart answers a different question.
+
+Use `states` to see which supplied observations tell those situations
+apart. A small set of checks may distinguish every recorded pair and still
+miss a rule nobody recorded. Use `cutover` to review the supplied paths
+in both directions. A missing return test stays an open question. The
+[worked rollout](https://roam-code.com/docs/command-reference#rollout)
+shows the model, the failure and the order of the return steps.
+
+Leave the agreed rule, a case that would expose a mistake, the evidence
+for each version and a way to repeat the check. The next agent can then
+test a new implementation without having to reconstruct the whole debate.
+
+[Try the refund comparison](https://roam-code.com/docs/command-reference#refund-example)
+or read the [case format](concepts/detector-evidence.md#compare-the-same-inputs-across-two-implementations).
+These are separate tools a person or agent can combine. Connecting an MCP
+server does not automatically run this investigation. Check the
+[tool presets](mcp-tools.md) and use the CLI for workflows your client
+doesn't expose. See [the product model](#the-product-model-behind-the-words)
+for how to explain this in a different context.
 
 ### Why reuse matters as agents improve
 
@@ -98,11 +138,10 @@ in particular, "instant" is not a timing promise for every command.
 - **Power.** The breadth is deliberate. Small tools can share an index and
   serve many different engineering questions. Check the [MCP inventory](mcp-tools.md)
   for the tools exposed by each preset.
-- **For agents.** "Your agent writes the code. Roam gives it the bigger
-  picture." (`README.md:5`). "Roam is agent-first: agents use its local
-  codebase context and static checks as they work, while people set direction
-  and decide what ships" (`docs/website-maintenance.md:16-18`). Compare the
-  complete task with the agent's usual approach before claiming savings.
+- **For agents.** Give the agent a question, let it choose a check and
+  ask for an observation you can reproduce. The [first task](../README.md#try-a-task)
+  and [website guidance](website-maintenance.md) use this division of work.
+  Compare the complete task with the agent's usual approach before claiming savings.
 
 Why mechanical: the owner's standing rule for every flow is to ask whether a
 question can be answered mechanically before making a model call, because the
@@ -123,28 +162,22 @@ and does not inherit the graph's resolution uncertainty.
 
 ## 2. What it is, in one screen
 
-The package description read on 2026-09-06, verbatim (`pyproject.toml:12`,
-then identical in `codemeta.json:6`):
+Roam is local code intelligence for coding agents and developers.
+The CLI and MCP server share analysis, with different entry points and
+tool availability. Local analysis requires no account or API key. See
+[the network boundary](network-boundary.md) for initial downloads,
+optional features and what depends on the connected agent.
 
-> Local codebase intelligence for AI coding agents: structural repo map,
-> change-safety gates, MCP security receipts, and tamper-evident
-> ChangeEvidence packets. Local analysis, zero API keys, no source-code egress.
+A developer can enter through any of the questions below. For instance,
+an unexpected value on a report is a reason to trace back to source.
+A new implementation idea is a reason to start with a distinguishing test.
 
-The working-tree description now says "no automatic source-code upload" in
-both metadata files. The older absolute above is a historical quotation, not
-the current data-handling promise: optional features and connected agents have
-the paths described in [the network boundary](network-boundary.md).
-
-The category: **local codebase intelligence and assurance for AI-assisted
-software change**. The familiar **maps, checks, and evidence** grouping describes
-major parts of the package, not an exhaustive definition. Algorithmic alternatives
-and executable experiments are capabilities too; they are not merely more map
-context. Some checks are advisory, not gates that establish clearance.
-
-| Layer | What it is | Where in the code |
+| Capability | What it supplies | Where in the code |
 |---|---|---|
 | Maps | symbols, calls, imports, dependencies, layers, clusters, git history, tests, effects, taint summaries, in 29 SQLite tables | `src/roam/db/schema.py`, `src/roam/index/indexer.py` |
 | Checks | pre- and post-change analysis: blast radius, affected tests, clones, algorithmic risk, architecture drift, rules, conventions; gate behavior and limits are command-specific | `src/roam/commands/cmd_preflight.py`, `cmd_impact.py`, `cmd_critique.py`, `cmd_verify.py`, `src/roam/rules/` |
+| Alternatives | Algorithm choices, costs, assumptions and example cases for supported tasks | `src/roam/catalog/`, `src/roam/commands/cmd_math.py` |
+| Observations | Differences and missing answers in supplied cases, or runtime results from specific experiments | `src/roam/commands/cmd_case_table.py`, `cmd_calc_probe.py`, `cmd_calc_golden.py` |
 | Evidence | tamper-evident records of what was checked: proof bundles, run ledger, ChangeEvidence packets, MCP decision receipts | `src/roam/proof_bundle.py`, `src/roam/runs/`, `src/roam/evidence/` |
 
 Review is one workflow Roam can support. Its tools also serve investigation and
@@ -465,20 +498,21 @@ measurements in this document keep their original dates and scope.
 
 ### The product model behind the words
 
-Roam gives coding agents local tools for investigating code, evaluating
-implementation choices, and checking changes. It makes useful engineering
-questions executable through reusable analysis and mechanical checks. The
-agent uses the returned observations to decide what to read, change, or test;
-people retain direction and acceptance. This is a product model for writers,
-not a mandatory headline or a promise of autonomous improvement.
+Start with the decision. A developer considering a rewrite wants to know
+what depends on the code, whether the proposed alternative fits and which
+result would change their mind. Roam makes parts of that investigation
+repeatable. An agent can return a source location, a distinguishing input
+or a difference between two recorded answers. A reviewer can inspect it
+and decide what to do next.
 
-Keep three kinds of work visible in an explanation of the whole product:
+Cover the decisions an agent and a reviewer make together.
 
 | Work the agent needs to do | What Roam can supply | What the result does not settle |
 |---|---|---|
 | Investigate a repository | Indexed definitions, code relationships, dependencies, architecture and history | Complete runtime behavior or every possible caller |
-| Evaluate an implementation | Pattern findings and candidate algorithmic alternatives; `roam algo` (legacy alias `roam math`) is one example | Whether an alternative fits the program's semantics or is faster on its workload |
+| Evaluate an implementation | [`roam algo`](concepts/detector-evidence.md#follow-the-question-from-a-finding-to-an-experiment) (legacy alias `roam math`) connects source operations to alternatives, worked examples and differences between supplied results | Whether an alternative fits the program's semantics or is faster on its workload |
 | Check a change | Scoped checks, test-selection guidance, fixed experiments or calculation replays where applicable, and configured evidence records | Unexecuted tests, universal correctness, or permission to ship |
+| Revisit a decision | A recorded input and expected output, source references to recheck and differences from a fresh run | Whether the original rule still applies or a previous result covers a new version |
 
 This is a coverage check, not a command taxonomy or a requirement to list every
 capability in every paragraph. Navigation-only, bug-finder-only and
@@ -738,6 +772,35 @@ marks it out of scope; it never invents a value.
 8. Who accepted residual risk?
 
 ## 9. Potential, and what is still open
+
+### What should survive a rewrite?
+
+The long-term goal is for a team to keep the ability to check a decision
+even after the code, language, agent or people change. A good test of that
+idea is a handover. Can another developer find the relevant behavior in a
+different implementation, reproduce the observation and explain when the
+old expectation should change?
+
+Three things travel differently.
+
+- **A method can travel widely.** Compare results by recipient when totals
+  agree. Try a duplicate with conflicting values. Check the value again
+  after saving. Each method has a counterexample that makes it worth trying.
+- **A rule belongs to a particular use.** A refund restores credit in the
+  example shop. A different shop can have a different policy. A person
+  responsible for the behavior decides when an exception or replacement applies.
+- **An observation belongs to a run.** A saved answer says something about
+  the inputs, source and environment that produced it. A new implementation
+  calls for a new observation, even if a fingerprint suggests a match.
+
+The research question is how much of that handover Roam can make repeatable.
+A stronger agent might propose better distinguishing cases or find a new
+implementation in another language. Test that possibility against the same
+agent with the existing tests and ordinary tools. Include an intended change
+of policy. An agent that insists on restoring obsolete behavior has failed
+that case, even if it reproduces the old output perfectly.
+
+### Earlier source review
 
 A multi-angle pass over the final source and both orientation documents
 (2026-09-06, an independent reviewer model working from the code) settled

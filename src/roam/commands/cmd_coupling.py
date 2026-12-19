@@ -12,13 +12,14 @@ from __future__ import annotations
 
 import math
 import sqlite3
+from itertools import islice
 
 import click
 
 from roam.capability import roam_capability
 from roam.commands.changed_files import get_changed_files, resolve_changed_to_db
 from roam.commands.resolve import ensure_index
-from roam.db.connection import find_project_root, open_db
+from roam.db.connection import batched_in, find_project_root, open_db
 from roam.graph.coupling_patterns import classify_pair
 from roam.output.formatter import format_table, json_envelope, to_json
 
@@ -62,58 +63,70 @@ def _npmi(p_ab, p_a, p_b):
     return pmi / neg_log_pab
 
 
+_SURPRISE_BATCH_SIZE = 400
+
+
 def _compute_surprise(conn, change_fids):
-    """Compute surprise score (0-1) for a set of file IDs.
-
-    0.0 = you always change these files together (seen before).
-    1.0 = never seen this combination.
-
-    Uses both Jaccard similarity (set overlap) and NPMI (information-
-    theoretic) to find the closest historical pattern.
-    """
+    """Return one minus the largest Jaccard similarity to a historical file set."""
     if not change_fids or len(change_fids) < 2:
         return 0.0, None, 0.0
 
-    change_set = set(change_fids)
+    # Disjoint file batches make the distinct overlaps additive, even when
+    # one historical commit touches files from several batches. Keep one
+    # count per matching edge instead of loading all its membership rows.
+    files = sorted(set(change_fids))
+    overlaps = {}
+    for start in range(0, len(files), _SURPRISE_BATCH_SIZE):
+        for edge, count in batched_in(
+            conn,
+            "SELECT hyperedge_id, COUNT(DISTINCT file_id) FROM git_hyperedge_members "
+            "WHERE file_id IN ({ph}) GROUP BY hyperedge_id",
+            files[start : start + _SURPRISE_BATCH_SIZE],
+        ):
+            overlaps[edge] = overlaps.get(edge, 0) + count
 
-    # Get all hyperedge IDs that share at least one member with our change set
-    ph = ",".join("?" for _ in change_set)
-    candidate_edges = conn.execute(
-        f"""SELECT DISTINCT hyperedge_id FROM git_hyperedge_members
-            WHERE file_id IN ({ph})""",
-        list(change_set),
-    ).fetchall()
-
-    if not candidate_edges:
+    if not overlaps:
         return 0.5, None, 0.0  # no history → moderate surprise
 
+    # Count live members. A deleted file can make git_hyperedges.file_count stale.
     max_jaccard = 0.0
-    best_pattern = None
-
-    for row in candidate_edges:
-        he_id = row["hyperedge_id"]
-        members = conn.execute(
-            "SELECT file_id FROM git_hyperedge_members WHERE hyperedge_id = ?",
-            (he_id,),
-        ).fetchall()
-        pattern_set = {m["file_id"] for m in members}
-
-        intersection = len(change_set & pattern_set)
-        union = len(change_set) + len(pattern_set) - intersection
-        if union > 0:
-            jaccard = intersection / union
+    best = set()
+    edge_ids = iter(overlaps)
+    while batch := list(islice(edge_ids, _SURPRISE_BATCH_SIZE)):
+        for edge, size in batched_in(
+            conn,
+            "SELECT hyperedge_id, COUNT(DISTINCT file_id) FROM git_hyperedge_members "
+            "WHERE hyperedge_id IN ({ph}) GROUP BY hyperedge_id",
+            batch,
+        ):
+            overlap = overlaps[edge]
+            jaccard = overlap / (len(files) + size - overlap)
             if jaccard > max_jaccard:
                 max_jaccard = jaccard
-                best_pattern = pattern_set
+                best = {edge}
+            elif jaccard == max_jaccard:
+                best.add(edge)
 
-    # Resolve best pattern paths
+    winner = next(iter(best), None)
+    if len(best) > 1:
+        # Preserve the old first-match tie break, not the GROUP BY order.
+        for start in range(0, len(files), _SURPRISE_BATCH_SIZE):
+            rows = batched_in(
+                conn,
+                "SELECT DISTINCT hyperedge_id FROM git_hyperedge_members WHERE file_id IN ({ph})",
+                files[start : start + _SURPRISE_BATCH_SIZE],
+            )
+            winner = next((row[0] for row in rows if row[0] in best), None)
+            if winner is not None:
+                break
+
     best_paths = None
-    if best_pattern:
-        ph = ",".join("?" for _ in best_pattern)
+    if winner is not None:
         rows = conn.execute(
-            f"SELECT path FROM files WHERE id IN ({ph})",
-            list(best_pattern),
-        ).fetchall()
+            "SELECT DISTINCT f.path FROM files f JOIN git_hyperedge_members m ON f.id = m.file_id "
+            "WHERE m.hyperedge_id = ?",
+            (winner,),
+        )
         best_paths = sorted(r["path"] for r in rows)
 
     return round(1.0 - max_jaccard, 3), best_paths, round(max_jaccard, 3)
@@ -149,8 +162,6 @@ def _against_mode(conn, change_fids, file_map, min_strength, min_cochanges):
     all_fids = list({fid for fid in file_map.values() if fid is not None})
     partners_by_fid: dict[int, list] = {fid: [] for fid in all_fids}
     if all_fids:
-        from roam.db.connection import batched_in
-
         rows = batched_in(
             conn,
             "SELECT file_id_a, file_id_b, cochange_count "

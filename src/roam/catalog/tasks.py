@@ -28,11 +28,22 @@ REVIEW_TASKS = frozenset(
         "loop-invariant-call",
         "nested-lookup",
         "py-prefix-recount",
+        "py-window-count",
         "py-pop0-queue",
         "py-first-result",
         "js-json-deepclone",
         "repeated-lookup",
         "avoid-materialization",
+        "accumulation",
+        "max-min",
+        "groupby",
+        "unique",
+        "manual-power",
+        "manual-gcd",
+        "string-reverse",
+        "sorting",
+        "string-concat",
+        "quadratic-string",
     }
 )
 _JOIN_REVIEW = (
@@ -49,6 +60,44 @@ _HOIST_REVIEW = (
 _MEMO_REVIEW = (
     "Check for repeated inputs and skipped effects. Reuse only shareable results while all inputs remain valid."
 )
+_SUM_REVIEW = "Preserve the initial value, numeric type, rounding stage and evaluation order."
+_EXTREMA_REVIEW = "Check empty inputs, tied records and how missing scores or NaNs are handled."
+_GROUP_REVIEW = "Check key equality, group order, repeated rows and zero totals."
+_UNIQUE_REVIEW = "Check key equality, survivor order and the policy for conflicting payloads."
+_POWER_REVIEW = "Check exactness, overflow and the rules for zero and negative exponents."
+_GCD_REVIEW = "Check the sign, the result for two zeros and whether the magnitude fits."
+_REVERSE_REVIEW = "Choose bytes, code units, code points or grapheme clusters before reversing text."
+_SORTING_REVIEW = "Check the built-in sort for stable ties, comparison rules and input mutation."
+_BUILD_REVIEW = "Check the seed, visible prefixes, conversions and error timing before joining once."
+
+# Both detectors ask whether repeated appends can be replaced by one final construction.
+_BUILD_EXAMPLE = {
+    "name": "Build one string or expose intermediate prefixes",
+    "cost": (
+        "Vary part count and size independently. Measure elapsed time and peak memory including retained parts. "
+        "Copying every growing prefix can dominate. A loop alone cannot establish that cost."
+    ),
+    "question": "Can the caller wait for the final string, and can a bad part stop later reads?",
+    "example": "Start with a header. Try no parts, an empty part and a null followed by another read.",
+    "observe": (
+        "Append strings to the seed in order. When prefixes are requested, emit one after each successful append. "
+        "Visits are zero-based read positions. This model rejects null immediately. Collecting all parts before "
+        "joining can read beyond the failure."
+    ),
+    "cases": [
+        {"seed": "", "parts": [], "result": "", "visits": []},
+        {"seed": "H:", "parts": [], "result": "H:", "visits": []},
+        {"seed": "", "parts": ["A", "", "B"], "result": "AB", "visits": [0, 1, 2]},
+        {
+            "seed": "H:",
+            "parts": ["A", "", "B"],
+            "prefixes": ["H:A", "H:A", "H:AB"],
+            "result": "H:AB",
+            "visits": [0, 1, 2],
+        },
+        {"seed": "H:", "parts": ["A", None, "B"], "prefixes": ["H:A"], "error_at": 1, "visits": [0, 1]},
+    ],
+}
 
 # Explicit hypotheses. The caller chooses a valid domain and observable.
 CASE_PROBES = {
@@ -62,11 +111,138 @@ CASE_PROBES = {
 # Small distinguishing examples for a person or agent choosing a method.
 # These are inputs to try, never measured results for a scanned project.
 REVIEW_EXAMPLES = {
+    "string-concat": _BUILD_EXAMPLE,
+    "quadratic-string": _BUILD_EXAMPLE,
+    "manual-power": {
+        "name": "Choose the result type for a power",
+        "cost": "Compare multiplication counts and operand sizes. Include conversions and check the result type.",
+        "question": "Can the proposed operation represent every result the caller requires?",
+        "example": "Compare 3 to the power 34 in integers and binary64. Try a negative base and a negative exponent.",
+        "observe": (
+            "The exact results are strings representing integers or fractions. The reference returns 1 for "
+            "exponent zero, including zero to zero, and refuses zero raised to a negative exponent. "
+            "Confirm this domain and error policy with the caller."
+        ),
+        "cases": [
+            {"base": 3, "exponent": 34, "exact": "16677181699666569"},
+            {"base": -3, "exponent": 3, "exact": "-27"},
+            {"base": -3, "exponent": 4, "exact": "81"},
+            {"base": 8, "exponent": 0, "exact": "1"},
+            {"base": 0, "exponent": 0, "exact": "1"},
+            {"base": 2, "exponent": -3, "exact": "1/8"},
+            {"base": 0, "exponent": -1, "error": "division_by_zero"},
+        ],
+    },
+    "manual-gcd": {
+        "name": "Check the sign and range of a greatest common divisor",
+        "cost": "Compare remainder steps on similar and widely separated magnitudes. Include integer width.",
+        "question": "Does the result fit when one argument is the smallest signed integer?",
+        "example": "Swap the operands and change signs. Pair the minimum signed 32-bit value with zero.",
+        "observe": (
+            "The reference returns a nonnegative magnitude and defines gcd(0, 0) as zero. "
+            "Check representability before taking an absolute value or converting the result."
+        ),
+        "cases": [
+            {"inputs": [-18, 24], "gcd": 6},
+            {"inputs": [-9, -3], "gcd": 3},
+            {"inputs": [0, -9], "gcd": 9},
+            {"inputs": [0, 0], "gcd": 0},
+            {"inputs": [-2147483648, 0], "gcd": 2147483648},
+        ],
+    },
+    "string-reverse": {
+        "name": "Reverse text in the intended units",
+        "cost": "Include decoding, segmentation and output storage. Compare ASCII and multi-code-point input.",
+        "question": "Does one step reverse a byte, a UTF-16 code unit, a Unicode code point or a grapheme cluster?",
+        "example": "Reverse ASCII, Greek alpha with a combining accent, and an emoji followed by a letter.",
+        "observe": (
+            "Clusters are pre-segmented arrays of decimal Unicode code points. Compare by_point with by_cluster. "
+            "The validity flags test strict decoding after reversing UTF-8 bytes or UTF-16 units. "
+            "Valid text can still move a combining mark to the wrong letter."
+        ),
+        "cases": [
+            {
+                "clusters": [[65], [66]],
+                "by_point": [66, 65],
+                "by_cluster": [66, 65],
+                "utf8_valid": True,
+                "utf16_valid": True,
+            },
+            {
+                "clusters": [[945, 769], [946]],
+                "by_point": [946, 769, 945],
+                "by_cluster": [946, 945, 769],
+                "utf8_valid": False,
+                "utf16_valid": True,
+            },
+            {
+                "clusters": [[128512], [65]],
+                "by_point": [65, 128512],
+                "by_cluster": [65, 128512],
+                "utf8_valid": False,
+                "utf16_valid": False,
+            },
+        ],
+    },
+    "sorting": {
+        "name": "Preserve tie order and the caller's input",
+        "cost": "Count comparisons, key evaluations and copies on sorted, shuffled and duplicate-heavy inputs.",
+        "question": "Which ordering is required, and may the operation change the original collection?",
+        "example": "Sort decimal strings 1, 01, 2, 10 and 2. Keep a second reference to the original collection.",
+        "observe": (
+            "Numeric and lexical results give zero-based source positions after stable ascending sorts. "
+            "Compare record identities at ties and inspect the second reference after the operation."
+        ),
+        "cases": [
+            {"keys": ["1", "01", "2", "10", "2"], "numeric": [0, 1, 2, 4, 3], "lexical": [1, 0, 3, 2, 4]},
+            {"keys": ["2", "2"], "numeric": [0, 1], "lexical": [0, 1]},
+            {"keys": [], "numeric": [], "lexical": []},
+        ],
+    },
     "accumulation": {
         "name": "Accumulate before or after rounding",
-        "question": "Can regrouping or reordering terms change the final amount?",
-        "example": "Use a cancelling pair and a half-unit boundary. Permute the terms and move one input by one unit.",
-        "observe": "Compare integer minor units, sign, rounding stage and any intermediate amount visible to the caller.",
+        "cost": "Compare work per term and accumulator size at the required precision.",
+        "question": "Can rounding each term or changing the order of addition change the result?",
+        "example": "Round two 0.5 units separately and together. Add 1 between two large cancelling values.",
+        "observe": (
+            "The round cases use integer tenths rounded to whole units with ties away from zero. "
+            "The binary64 cases give decimal strings. Add left to right from 0.0 and compare with exact integer addition. "
+            "Choose the caller's rounding rule and check any visible intermediate totals."
+        ),
+        "cases": [
+            {"kind": "round", "tenths": [5, 5], "per_term": 2, "on_total": 1},
+            {"kind": "round", "tenths": [-5, -5], "per_term": -2, "on_total": -1},
+            {"kind": "round", "tenths": [5, -5], "per_term": 0, "on_total": 0},
+            {"kind": "round", "tenths": [4, 4], "per_term": 0, "on_total": 1},
+            {
+                "kind": "binary64",
+                "terms": ["10000000000000000", "1", "-10000000000000000"],
+                "left_fold": 0,
+                "exact": 1,
+            },
+            {
+                "kind": "binary64",
+                "terms": ["10000000000000000", "-10000000000000000", "1"],
+                "left_fold": 1,
+                "exact": 1,
+            },
+        ],
+    },
+    "max-min": {
+        "name": "Select an extreme value or its record",
+        "cost": "Count comparisons, key evaluations and storage. Check whether a second pass is possible.",
+        "question": "Does the caller need a score, the first winning record or the last?",
+        "example": "Tie both extremes. Try an empty collection, all negatives and all positives.",
+        "observe": (
+            "Compare zero-based source positions. Null means no winner in this model. "
+            "Check the caller's empty-input policy before choosing a default. Test NaNs separately."
+        ),
+        "cases": [
+            {"scores": [1, 0, 1, 0], "min_first": 1, "min_last": 3, "max_first": 0, "max_last": 2},
+            {"scores": [], "min_first": None, "min_last": None, "max_first": None, "max_last": None},
+            {"scores": [-3, -1], "min_first": 0, "min_last": 0, "max_first": 1, "max_last": 1},
+            {"scores": [3, 1], "min_first": 1, "min_last": 1, "max_first": 0, "max_last": 0},
+        ],
     },
     "membership": {
         "name": "Choose a membership rule",
@@ -76,9 +252,48 @@ REVIEW_EXAMPLES = {
     },
     "groupby": {
         "name": "Group records before filtering",
-        "question": "Which fields keep groups separate, and when are zero totals or missing keys handled?",
-        "example": "Repeat a key with equal and opposite amounts, then move one row to another group.",
-        "observe": "Compare the rows emitted, refusal reasons and surviving totals for each key.",
+        "cost": "Compare peak retained rows for per-key totals, full buckets and runs of adjacent keys.",
+        "question": "Should matching rows separated by another key belong to one group?",
+        "example": "Cancel the first amount with the last. Repeat a number as text and try a null key.",
+        "observe": (
+            "These cases group by type and value across the full input, keeping null keys and zero totals. "
+            "Compare zero-based row positions within each group. Emit groups in order of first appearance."
+        ),
+        "cases": [
+            {"keys": ["A", "B", "A"], "amounts": [7, 2, -7], "groups": [[0, 2], [1]], "totals": [0, 2]},
+            {"keys": [None, "1", 1, 1], "amounts": [5, 7, 2, 2], "groups": [[0], [1], [2, 3]], "totals": [5, 7, 4]},
+        ],
+    },
+    "unique": {
+        "name": "Choose a duplicate policy",
+        "cost": "Count key comparisons, hashing costs and retained keys at different duplicate rates.",
+        "question": "Do duplicate keys identify copies, conflicting records or separate occurrences?",
+        "example": "Repeat a key with identical and different payloads. Try 1, true, text 1 and two equal lists.",
+        "observe": (
+            "Compare keys by type and value. First and last give zero-based survivor positions in input order. "
+            "Counts retain multiplicity in first-key order. Conflicts mark payloads differing from the first. "
+            "Equal multisets can differ in order. Decide which differences must be reported before removing rows."
+        ),
+        "cases": [
+            {"keys": [5, 5], "payloads": [10, 10], "first": [0], "last": [1], "counts": [2], "conflicts": []},
+            {
+                "keys": [5, 8, 5],
+                "payloads": [10, 40, 20],
+                "first": [0, 1],
+                "last": [1, 2],
+                "counts": [2, 1],
+                "conflicts": [2],
+            },
+            {
+                "keys": ["1", 1, True, 1],
+                "payloads": [5, 6, 7, 6],
+                "first": [0, 1, 2],
+                "last": [0, 2, 3],
+                "counts": [1, 2, 1],
+                "conflicts": [],
+            },
+            {"keys": [[1], [1]], "payloads": [3, 4], "first": [0], "last": [1], "counts": [2], "conflicts": [1]},
+        ],
     },
     "avoid-materialization": {
         "name": "Count a set union or read the first field",
@@ -147,6 +362,23 @@ REVIEW_EXAMPLES = {
             {"scores": [], "order": [], "visits": []},
             {"scores": [2, 1, 1], "order": [1, 2, 0], "visits": [0, 1, 2]},
             {"scores": [0, None], "error_at": 1, "visits": [0, 1]},
+        ],
+    },
+    "py-window-count": {
+        "name": "Count events in moving windows",
+        "cost": "Counting every event for every start takes O(n²). With ordered stable integers, both boundaries advance in O(n) after sorting.",
+        "question": "Can the lower and upper indices advance without dropping tied starts?",
+        "example": "Sort [4, 1, 1, 3]. At width 2 the event at 3 lies on the upper edge for both starts at 1.",
+        "observe": (
+            "Move the lower index only past values strictly before the start. "
+            "Advance the upper index through equal values for a closed endpoint. "
+            "Stop before them for a half-open endpoint. Count each duplicate start."
+        ),
+        "cases": [
+            {"events": [4, 1, 1, 3], "width": 2, "closed": [3, 3, 2, 1], "half_open": [2, 2, 2, 1]},
+            {"events": [0, 0, 0], "width": 0, "closed": [3, 3, 3], "half_open": [0, 0, 0]},
+            {"events": [-1, 0], "width": -1, "closed": [0, 0], "half_open": [0, 0]},
+            {"events": [], "width": 5, "closed": [], "half_open": []},
         ],
     },
     "py-prefix-recount": {
@@ -263,10 +495,10 @@ CATALOG: dict[str, dict] = {
             {
                 "id": "builtin-sort",
                 "name": "Built-in sort",
-                "time": "O(n log n)",
-                "space": "O(n)",
+                "time": "Typically O(n log n) comparisons, implementation dependent",
+                "space": "Depends on the sort and whether the caller needs a copy",
                 "rank": 1,
-                "tip": "Use sorted() / list.sort() / Arrays.sort()",
+                "tip": _SORTING_REVIEW,
             },
             {
                 "id": "manual-sort",
@@ -332,16 +564,16 @@ CATALOG: dict[str, dict] = {
             {
                 "id": "join-builder",
                 "name": "Join / StringBuilder",
-                "time": "O(n)",
-                "space": "O(n)",
+                "time": "O(parts + output length) for one join of strings",
+                "space": "Include retained parts and the final string",
                 "rank": 1,
-                "tip": "Collect parts in a list, join once at the end",
+                "tip": _BUILD_REVIEW,
             },
             {
                 "id": "loop-concat",
                 "name": "Loop concatenation",
-                "time": "O(n^2)",
-                "space": "O(n)",
+                "time": "Depends on how often the runtime copies prior text",
+                "space": "Depends on buffer growth and retained prefixes",
                 "rank": 10,
                 "tip": "",
             },
@@ -354,11 +586,11 @@ CATALOG: dict[str, dict] = {
         "ways": [
             {
                 "id": "set-dedup",
-                "name": "Set-based dedup",
-                "time": "O(n)",
-                "space": "O(n)",
+                "name": "Track seen keys while selecting rows",
+                "time": "O(n) expected for constant-cost hashing and equality",
+                "space": "O(k) seen keys for k distinct keys",
                 "rank": 1,
-                "tip": "Use set() / dict.fromkeys() / [...new Set(arr)]",
+                "tip": _UNIQUE_REVIEW,
             },
             {
                 "id": "nested-dedup",
@@ -377,11 +609,11 @@ CATALOG: dict[str, dict] = {
         "ways": [
             {
                 "id": "builtin-minmax",
-                "name": "Built-in max()/min()",
-                "time": "O(n)",
+                "name": "Single-pass min or max",
+                "time": "O(n) comparisons",
                 "space": "O(1)",
                 "rank": 1,
-                "tip": "Use max() / min() / Math.max() / Collections.max()",
+                "tip": _EXTREMA_REVIEW,
             },
             {
                 "id": "manual-loop",
@@ -401,16 +633,16 @@ CATALOG: dict[str, dict] = {
             {
                 "id": "builtin-sum",
                 "name": "Built-in sum/reduce",
-                "time": "O(n)",
-                "space": "O(1)",
+                "time": "O(n) reduction steps",
+                "space": "O(1) for a single fixed-width accumulator",
                 "rank": 1,
-                "tip": "Use sum() / math.prod() / reduce() / stream().reduce()",
+                "tip": _SUM_REVIEW,
             },
             {
                 "id": "manual-sum",
                 "name": "Manual accumulator",
-                "time": "O(n)",
-                "space": "O(1)",
+                "time": "O(n) reduction steps",
+                "space": "O(1) for a single fixed-width accumulator",
                 "rank": 5,
                 "tip": "",
             },
@@ -446,17 +678,17 @@ CATALOG: dict[str, dict] = {
         "ways": [
             {
                 "id": "builtin-pow",
-                "name": "Built-in pow()",
-                "time": "O(log n)",
-                "space": "O(1)",
+                "name": "Power operation for the required numeric type",
+                "time": "Depends on exponent, representation and precision",
+                "space": "Include result size for exact integers",
                 "rank": 1,
-                "tip": "Use pow(base, exp, mod) / ** / Math.pow()",
+                "tip": _POWER_REVIEW,
             },
             {
                 "id": "loop-multiply",
                 "name": "Loop multiplication",
-                "time": "O(n)",
-                "space": "O(1)",
+                "time": "O(n) multiplications for nonnegative exponent n",
+                "space": "Depends on the accumulator width",
                 "rank": 10,
                 "tip": "",
             },
@@ -469,17 +701,17 @@ CATALOG: dict[str, dict] = {
         "ways": [
             {
                 "id": "builtin-gcd",
-                "name": "Built-in math.gcd",
-                "time": "O(log n)",
-                "space": "O(1)",
+                "name": "Library GCD or Euclidean loop",
+                "time": "O(log n) remainder steps for Euclid on magnitudes up to n >= 2",
+                "space": "O(1) fixed-width values for iterative Euclid",
                 "rank": 1,
-                "tip": "Use math.gcd() / BigInteger.gcd() / __gcd()",
+                "tip": _GCD_REVIEW,
             },
             {
                 "id": "manual-gcd",
                 "name": "Manual loop",
-                "time": "O(n) worst case",
-                "space": "O(1)",
+                "time": "Depends on whether the loop uses remainders or repeated subtraction",
+                "space": "Depends on integer width",
                 "rank": 5,
                 "tip": "",
             },
@@ -492,11 +724,11 @@ CATALOG: dict[str, dict] = {
         "ways": [
             {
                 "id": "defaultdict-groupby",
-                "name": "defaultdict / Collectors.groupingBy",
-                "time": "O(n)",
-                "space": "O(n)",
+                "name": "Group into ordered buckets per key",
+                "time": "O(n) expected for constant-cost hashing and equality",
+                "space": "O(n) for all rows or O(k) for k fixed-width totals",
                 "rank": 1,
-                "tip": "Use defaultdict(list) / setdefault() / Collectors.groupingBy()",
+                "tip": _GROUP_REVIEW,
             },
             {
                 "id": "manual-check",
@@ -584,17 +816,17 @@ CATALOG: dict[str, dict] = {
         "ways": [
             {
                 "id": "builtin-reverse",
-                "name": "Built-in reverse/slice",
-                "time": "O(n)",
-                "space": "O(n)",
+                "name": "Reverse the chosen sequence of units",
+                "time": "O(n) to reverse n units after segmentation",
+                "space": "Depends on segmentation and whether the output is a copy",
                 "rank": 1,
-                "tip": "Use s[::-1] / StringBuilder.reverse() / strings.Reverse()",
+                "tip": _REVERSE_REVIEW,
             },
             {
                 "id": "manual-reverse",
                 "name": "Manual char loop",
-                "time": "O(n)",
-                "space": "O(n)",
+                "time": "Depends on decoding and repeated copying",
+                "space": "Depends on the output buffer",
                 "rank": 5,
                 "tip": "",
             },
@@ -1042,23 +1274,23 @@ CATALOG: dict[str, dict] = {
         ],
     },
     "quadratic-string": {
-        "name": "Quadratic string building in loop",
+        "name": "Review repeated string appends",
         "category": "string",
         "kind": "algorithm",
         "ways": [
             {
                 "id": "join-parts",
                 "name": "Collect + join",
-                "time": "O(n)",
-                "space": "O(n)",
+                "time": "O(parts + output length) for one join of strings",
+                "space": "Include retained parts and the final string",
                 "rank": 1,
-                "tip": "Append parts to a list, then ''.join(parts) at the end",
+                "tip": _BUILD_REVIEW,
             },
             {
                 "id": "augment-concat",
                 "name": "str += in loop",
-                "time": "O(n^2)",
-                "space": "O(n)",
+                "time": "Depends on how often the runtime copies prior text",
+                "space": "Depends on buffer growth and retained prefixes",
                 "rank": 10,
                 "tip": "",
             },
@@ -1414,6 +1646,159 @@ def best_way(task_id: str) -> dict | None:
 #   python, javascript, typescript, go, java, rust, ruby, c, cpp, php
 # ---------------------------------------------------------------------------
 
+
+def _review_tips(check: str, options: dict[str, str]) -> dict[str, str]:
+    """Keep the same preconditions for the detected way and the alternative."""
+    return {"default": check, **{lang: f"{check} {option}" for lang, option in options.items()}}
+
+
+_BUILD_TIPS = _review_tips(
+    _BUILD_REVIEW,
+    {
+        "python": "Compare ''.join(parts) for strings. Validate during collection if errors must stop reads.",
+        "javascript": "Array.join('') treats null and undefined as empty strings. Check coercion.",
+        "typescript": "Array.join('') treats null and undefined as empty strings. Check coercion.",
+        "go": "Compare strings.Builder for a final string and include buffer growth.",
+        "java": "Compare StringBuilder and include any required toString() snapshots.",
+        "rust": "Compare String::push_str and count reallocations.",
+        "ruby": "Compare Array#join with appending to a mutable string. Check aliases.",
+        "c": "Check capacity, terminators and length arithmetic before appending to a buffer.",
+        "cpp": "Compare std::string::append and reserve when the final length is known.",
+        "php": "Measure implode including the memory for the parts array.",
+    },
+)
+
+
+_POWER_TIPS = _review_tips(
+    _POWER_REVIEW,
+    {
+        "python": "For integer inputs, ** keeps nonnegative powers exact. Negative powers can return floats.",
+        "javascript": "Number powers can round. BigInt powers require nonnegative BigInt exponents.",
+        "typescript": "Number powers can round. BigInt powers require nonnegative BigInt exponents.",
+        "go": "math.Pow uses float64. Use checked integer arithmetic when the result must be exact.",
+        "java": "Math.pow returns a double. Check BigInteger.pow for exact nonnegative integer powers.",
+        "rust": "Check integer checked_pow with a nonnegative exponent and handle overflow.",
+        "ruby": "Check the result type of Integer ** with negative exponents.",
+        "c": "pow uses floating point. Check range before converting and verify integer precision.",
+        "cpp": "std::pow with integer arguments uses floating point. Check exact integer requirements.",
+        "php": "Verify whether ** produces an integer or float at the input bounds.",
+    },
+)
+
+_GCD_TIPS = _review_tips(
+    _GCD_REVIEW,
+    {
+        "python": "math.gcd returns a nonnegative integer, including zero for two zeros.",
+        "javascript": "Keep safe integers or use BigInt consistently throughout the remainder loop.",
+        "typescript": "Keep safe integers or use BigInt consistently throughout the remainder loop.",
+        "go": "Check big.Int.GCD for magnitudes wider than the signed result type.",
+        "java": "BigInteger.gcd handles magnitudes beyond the signed primitive range.",
+        "rust": "Check unsigned_abs before a remainder loop on signed inputs.",
+        "ruby": "Check Integer#gcd against the caller's zero policy.",
+        "c": "Use Euclid on unsigned magnitudes. Avoid abs(INT_MIN) when its result cannot fit.",
+        "cpp": "Use std::gcd only if both absolute values fit the common type.",
+        "php": "Check integer bounds before taking absolute values in a remainder loop.",
+    },
+)
+
+_REVERSE_TIPS = _review_tips(
+    _REVERSE_REVIEW,
+    {
+        "python": "s[::-1] reverses code points in str. Segment first to preserve combining marks.",
+        "javascript": "Array.from iterates code points. Consider Intl.Segmenter for user-visible clusters.",
+        "typescript": "Array.from iterates code points. Consider Intl.Segmenter for user-visible clusters.",
+        "go": "Reverse []rune for code points in valid UTF-8. Segment first to preserve clusters.",
+        "java": "StringBuilder.reverse preserves valid surrogate pairs. Check combining marks separately.",
+        "rust": "chars().rev() reverses Unicode scalar values. Segment first to preserve clusters.",
+        "ruby": "For user-visible text, check String#grapheme_clusters before reversing.",
+        "c": "Byte swaps can corrupt UTF-8. Decode before reversing code points.",
+        "cpp": "std::reverse on a UTF-8 std::string reverses bytes. Decode before reversing code points.",
+        "php": "strrev reverses bytes. Segment UTF-8 before reversing user-visible clusters.",
+    },
+)
+
+_SORTING_TIPS = _review_tips(
+    _SORTING_REVIEW,
+    {
+        "python": "sorted() copies the sequence. list.sort() changes it in place.",
+        "javascript": "Array.prototype.sort() mutates the array. Supply a comparator for numeric order.",
+        "typescript": "Array.prototype.sort() mutates the array. Supply a comparator for numeric order.",
+        "go": "Check sort.SliceStable when equal records must keep their order.",
+        "java": "Arrays.sort() for object arrays retains ties and mutates the input.",
+        "rust": "Use slice.sort() for stable order and check whether a copy is needed.",
+        "ruby": "Check tie order with Array#sort_by. Include source positions to break ties if required.",
+        "c": "qsort mutates the array and leaves tie order unspecified.",
+        "cpp": "Consider std::stable_sort when equal records must keep their order.",
+        "php": "Check whether sorting must preserve array keys before choosing sort or asort.",
+    },
+)
+
+
+_UNIQUE_TIPS = _review_tips(
+    _UNIQUE_REVIEW,
+    {
+        "python": "dict.fromkeys keeps first occurrences for hashable values. True and 1 share a key.",
+        "javascript": "Set keeps insertion order and compares objects by identity.",
+        "typescript": "Set keeps insertion order and compares objects by identity.",
+        "go": "For comparable keys, append first occurrences while tracking a map of seen keys.",
+        "java": "LinkedHashSet preserves first occurrence order under equals and hashCode.",
+        "rust": "Filter the input with HashSet::insert to keep first occurrences.",
+        "ruby": "Check Array#uniq with a block selecting the intended key.",
+        "c": "Track seen keys while emitting rows in input order. Match equality and hash functions.",
+        "cpp": "For first occurrences, emit on successful unordered_set insertion.",
+        "php": "array_unique uses string comparison by default. Check mixed types and preserved indices.",
+    },
+)
+
+_EXTREMA_TIPS = _review_tips(
+    _EXTREMA_REVIEW,
+    {
+        "python": "min and max return the first tied record. Supply default only if the caller expects it.",
+        "javascript": "Prefer a single pass for large arrays. Spreading into Math.max can exceed argument limits.",
+        "typescript": "Prefer a single pass for large arrays. Spreading into Math.max can exceed argument limits.",
+        "go": "Guard empty slices before slices.Min or slices.Max.",
+        "java": "Check Collections.min or Collections.max with the caller's comparator.",
+        "rust": "Iterator::min keeps the first tie and Iterator::max the last.",
+        "ruby": "Check Enumerable#min_by or max_by with the caller's key.",
+        "c": "Seed from the first valid element after checking the length.",
+        "cpp": "std::min_element and std::max_element return end on empty ranges.",
+        "php": "Guard empty arrays and compare mixed types before using min or max.",
+    },
+)
+
+_SUM_TIPS = _review_tips(
+    _SUM_REVIEW,
+    {
+        "python": "Compare sum and math.fsum for float cancellation. Check exact decimal requirements separately.",
+        "javascript": "Pass a compatible seed to reduce and check skipped array holes.",
+        "typescript": "Pass a compatible seed to reduce and check skipped array holes.",
+        "go": "Keep a single pass with an explicit accumulator type. Check overflow.",
+        "java": "Check overflow before mapToInt().sum(). Parallel reduction requires associativity.",
+        "rust": "Use fold for an explicit seed. Check overflow behavior.",
+        "ruby": "Compare Enumerable#sum and reduce on cancelling floats.",
+        "c": "Check intermediate range and signed overflow before changing the loop.",
+        "cpp": "The initial value sets the accumulator type in std::accumulate. Compare 0 with 0.0.",
+        "php": "Pass an explicit seed to array_reduce and check conversions of numeric strings.",
+    },
+)
+
+_GROUP_TIPS = _review_tips(
+    _GROUP_REVIEW,
+    {
+        "python": "defaultdict(list) collects all matches. itertools.groupby only combines adjacent keys.",
+        "javascript": "Use Map for first-seen group order and check object identity.",
+        "typescript": "Use Map for first-seen group order and check object identity.",
+        "go": "Track first-seen keys separately when iterating map buckets.",
+        "java": "For ordered streams, consider groupingBy with a LinkedHashMap supplier. Check null keys.",
+        "rust": "Track first-seen keys alongside HashMap buckets when output order matters.",
+        "ruby": "Check Enumerable#group_by with the intended key.",
+        "c": "Keep each bucket in input order and track key order separately.",
+        "cpp": "Keep first-seen keys alongside unordered_map buckets when output order matters.",
+        "php": "Check array-key conversion before grouping numeric strings with integers.",
+    },
+)
+
+
 _MEMO_TIPS = {
     "default": _MEMO_REVIEW,
     **{
@@ -1491,19 +1876,7 @@ _HOIST_TIPS = {
 
 _LANGUAGE_TIPS: dict[tuple[str, str], dict[str, str]] = {
     # -- sorting --
-    ("sorting", "builtin-sort"): {
-        "default": "Use the language's built-in sort",
-        "python": "Use sorted() or list.sort()",
-        "javascript": "Use Array.prototype.sort()",
-        "typescript": "Use Array.prototype.sort()",
-        "go": "Use sort.Slice() or slices.Sort()",
-        "java": "Use Arrays.sort() or Collections.sort()",
-        "rust": "Use .sort() or .sort_unstable() on slices",
-        "ruby": "Use Array#sort or Array#sort_by",
-        "c": "Use qsort() from <stdlib.h>",
-        "cpp": "Use std::sort() from <algorithm>",
-        "php": "Use sort() / usort() / array_multisort()",
-    },
+    ("sorting", "builtin-sort"): _SORTING_TIPS,
     # -- search-sorted --
     ("search-sorted", "binary-search"): {
         "default": "Use binary search on sorted data",
@@ -1533,61 +1906,13 @@ _LANGUAGE_TIPS: dict[tuple[str, str], dict[str, str]] = {
         "php": "Use array keys or SplObjectStorage for O(1) lookups",
     },
     # -- string-concat --
-    ("string-concat", "join-builder"): {
-        "default": "Collect parts in a list, join once at the end",
-        "python": "Collect parts in a list, then ''.join(parts)",
-        "javascript": "Use Array.push() + Array.join(), or template literals",
-        "typescript": "Use Array.push() + Array.join(), or template literals",
-        "go": "Use strings.Builder for efficient concatenation",
-        "java": "Use StringBuilder to collect parts",
-        "rust": "Use String::push_str() or format!() / write!()",
-        "ruby": "Use Array#join or StringIO",
-        "c": "Pre-allocate buffer and use strncat() / memcpy()",
-        "cpp": "Use std::ostringstream or reserve() + append()",
-        "php": "Use implode() on an array of parts",
-    },
+    ("string-concat", "join-builder"): _BUILD_TIPS,
     # -- unique --
-    ("unique", "set-dedup"): {
-        "default": "Use a set-based approach for deduplication",
-        "python": "Use set() or dict.fromkeys() for dedup",
-        "javascript": "Use [...new Set(arr)] for dedup",
-        "typescript": "Use [...new Set(arr)] or Array.from(new Set(arr))",
-        "go": "Use map[T]bool to track seen values",
-        "java": "Use new ArrayList<>(new LinkedHashSet<>(list))",
-        "rust": "Use HashSet to filter duplicates",
-        "ruby": "Use Array#uniq",
-        "c": "Use a hash set to track seen values",
-        "cpp": "Use std::unordered_set to track seen values",
-        "php": "Use array_unique()",
-    },
+    ("unique", "set-dedup"): _UNIQUE_TIPS,
     # -- max-min --
-    ("max-min", "builtin-minmax"): {
-        "default": "Use the language's built-in min/max",
-        "python": "Use min() / max() built-ins",
-        "javascript": "Use Math.min(...arr) / Math.max(...arr)",
-        "typescript": "Use Math.min(...arr) / Math.max(...arr)",
-        "go": "Use slices.Min() / slices.Max() (Go 1.21+) or a single pass",
-        "java": "Use Collections.min() / Collections.max() or Stream.min()",
-        "rust": "Use .iter().min() / .iter().max()",
-        "ruby": "Use Enumerable#min / Enumerable#max",
-        "c": "Use a single-pass loop (no built-in min/max for arrays)",
-        "cpp": "Use std::min_element() / std::max_element()",
-        "php": "Use min() / max()",
-    },
+    ("max-min", "builtin-minmax"): _EXTREMA_TIPS,
     # -- accumulation --
-    ("accumulation", "builtin-sum"): {
-        "default": "Use the language's built-in sum/reduce",
-        "python": "Use sum() / math.prod() / functools.reduce()",
-        "javascript": "Use Array.prototype.reduce()",
-        "typescript": "Use Array.prototype.reduce()",
-        "go": "Use a single-pass loop (no built-in reduce)",
-        "java": "Use stream().reduce() or stream().mapToInt().sum()",
-        "rust": "Use .iter().sum() or .iter().fold()",
-        "ruby": "Use Enumerable#sum or Enumerable#reduce",
-        "c": "Use a single-pass loop",
-        "cpp": "Use std::accumulate() from <numeric>",
-        "php": "Use array_sum() or array_reduce()",
-    },
+    ("accumulation", "builtin-sum"): _SUM_TIPS,
     # -- fibonacci / memoization --
     ("fibonacci", "iterative-fib"): {
         "default": "Use iterative loop or add memoization",
@@ -1603,63 +1928,15 @@ _LANGUAGE_TIPS: dict[tuple[str, str], dict[str, str]] = {
         "php": "Use iterative loop or a static array memo",
     },
     # -- manual-power --
-    ("manual-power", "builtin-pow"): {
-        "default": "Use the built-in power function",
-        "python": "Use pow(base, exp, mod) or ** operator",
-        "javascript": "Use Math.pow(base, exp) or ** operator",
-        "typescript": "Use Math.pow(base, exp) or ** operator",
-        "go": "Use math.Pow()",
-        "java": "Use Math.pow() or BigInteger.modPow()",
-        "rust": "Use .pow() or .checked_pow()",
-        "ruby": "Use ** operator or Integer#pow",
-        "c": "Use pow() from <math.h>",
-        "cpp": "Use std::pow() from <cmath>",
-        "php": "Use pow() or ** operator",
-    },
+    ("manual-power", "builtin-pow"): _POWER_TIPS,
     # -- manual-gcd --
-    ("manual-gcd", "builtin-gcd"): {
-        "default": "Use the language's built-in GCD",
-        "python": "Use math.gcd()",
-        "javascript": "Implement Euclidean algorithm (no built-in)",
-        "typescript": "Implement Euclidean algorithm (no built-in)",
-        "go": "Use big.Int.GCD() or implement Euclidean algorithm",
-        "java": "Use BigInteger.gcd() or implement Euclidean algorithm",
-        "rust": "Use num::integer::gcd from the num crate",
-        "ruby": "Use Integer#gcd",
-        "c": "Implement Euclidean algorithm or use __gcd()",
-        "cpp": "Use std::gcd() from <numeric> (C++17)",
-        "php": "Implement Euclidean algorithm (no built-in)",
-    },
+    ("manual-gcd", "builtin-gcd"): _GCD_TIPS,
     # -- groupby --
-    ("groupby", "defaultdict-groupby"): {
-        "default": "Use a hash-map with default-list pattern for grouping",
-        "python": "Use collections.defaultdict(list) or dict.setdefault()",
-        "javascript": "Use Map or reduce() to group by key",
-        "typescript": "Use Map<K, V[]> or reduce() to group by key",
-        "go": "Use map[K][]V to group by key",
-        "java": "Use Collectors.groupingBy() with Stream API",
-        "rust": "Use HashMap<K, Vec<V>> or itertools group_by()",
-        "ruby": "Use Enumerable#group_by",
-        "c": "Use a hash table mapping keys to linked lists",
-        "cpp": "Use std::unordered_map<K, std::vector<V>>",
-        "php": "Use array grouping with foreach or array_reduce()",
-    },
+    ("groupby", "defaultdict-groupby"): _GROUP_TIPS,
     # -- nested-lookup --
     ("nested-lookup", "hash-join"): _JOIN_TIPS,
     # -- string-reverse --
-    ("string-reverse", "builtin-reverse"): {
-        "default": "Use the language's built-in reverse",
-        "python": "Use s[::-1] or ''.join(reversed(s))",
-        "javascript": "Use s.split('').reverse().join('')",
-        "typescript": "Use s.split('').reverse().join('')",
-        "go": "Use []rune conversion and reverse loop, or strings.Builder",
-        "java": "Use new StringBuilder(s).reverse().toString()",
-        "rust": "Use s.chars().rev().collect::<String>()",
-        "ruby": "Use String#reverse",
-        "c": "Swap characters in-place from both ends",
-        "cpp": "Use std::reverse() from <algorithm>",
-        "php": "Use strrev()",
-    },
+    ("string-reverse", "builtin-reverse"): _REVERSE_TIPS,
     # -- matrix-mult --
     ("matrix-mult", "blas-mult"): {
         "default": "Compare a matrix library on representative shapes including conversion costs.",
@@ -1749,35 +2026,11 @@ _LANGUAGE_TIPS: dict[tuple[str, str], dict[str, str]] = {
     # -- branching-recursion --
     ("branching-recursion", "memoized"): _MEMO_TIPS,
     # -- quadratic-string --
-    ("quadratic-string", "join-parts"): {
-        "default": "Collect parts in a list, then join at the end",
-        "python": "Append parts to a list, then ''.join(parts)",
-        "javascript": "Use Array.push() + Array.join()",
-        "typescript": "Use Array.push() + Array.join()",
-        "go": "Use strings.Builder for efficient concatenation",
-        "java": "Use StringBuilder.append() + toString()",
-        "rust": "Use String::push_str() or write!() macro",
-        "ruby": "Use Array#join or StringIO",
-        "c": "Pre-allocate buffer and use memcpy()/strncat()",
-        "cpp": "Use std::ostringstream or std::string::reserve() + append()",
-        "php": "Collect parts in an array, then implode()",
-    },
+    ("quadratic-string", "join-parts"): _BUILD_TIPS,
     # -- loop-invariant-call --
     ("loop-invariant-call", "hoisted"): _HOIST_TIPS,
     # -- sorting (anti-pattern) --
-    ("sorting", "manual-sort"): {
-        "default": "Replace manual sort with the language's built-in sort",
-        "python": "Replace with sorted() or list.sort()",
-        "javascript": "Replace with Array.prototype.sort()",
-        "typescript": "Replace with Array.prototype.sort()",
-        "go": "Replace with sort.Slice() or slices.Sort()",
-        "java": "Replace with Arrays.sort() or Collections.sort()",
-        "rust": "Replace with .sort() or .sort_unstable()",
-        "ruby": "Replace with Array#sort or Array#sort_by",
-        "c": "Replace with qsort() from <stdlib.h>",
-        "cpp": "Replace with std::sort() from <algorithm>",
-        "php": "Replace with sort() / usort()",
-    },
+    ("sorting", "manual-sort"): _SORTING_TIPS,
     # -- search-sorted (anti-pattern) --
     ("search-sorted", "linear-scan"): {
         "default": "Use binary search instead of linear scan on sorted data",
@@ -1807,61 +2060,13 @@ _LANGUAGE_TIPS: dict[tuple[str, str], dict[str, str]] = {
         "php": "Use array_flip() + isset() instead of in_array()",
     },
     # -- string-concat (anti-pattern) --
-    ("string-concat", "loop-concat"): {
-        "default": "Collect parts in a list and join once instead of concatenating in a loop",
-        "python": "Use a list and ''.join(parts) instead of += in a loop",
-        "javascript": "Use Array.push() + Array.join() instead of += in a loop",
-        "typescript": "Use Array.push() + Array.join() instead of += in a loop",
-        "go": "Use strings.Builder instead of += in a loop",
-        "java": "Use StringBuilder instead of += in a loop",
-        "rust": "Use String::push_str() instead of format!() in a loop",
-        "ruby": "Use Array#join or StringIO instead of += in a loop",
-        "c": "Pre-allocate a buffer and use memcpy() instead of strcat() in a loop",
-        "cpp": "Use std::ostringstream or reserve()+append() instead of += in a loop",
-        "php": "Collect parts in an array and implode() instead of .= in a loop",
-    },
+    ("string-concat", "loop-concat"): _BUILD_TIPS,
     # -- unique (anti-pattern) --
-    ("unique", "nested-dedup"): {
-        "default": "Use a set-based approach instead of nested-loop deduplication",
-        "python": "Use set() or dict.fromkeys() instead of nested-loop dedup",
-        "javascript": "Use [...new Set(arr)] instead of nested-loop dedup",
-        "typescript": "Use Array.from(new Set(arr)) instead of nested-loop dedup",
-        "go": "Use map[T]bool to track seen values instead of nested loops",
-        "java": "Use new LinkedHashSet<>(list) instead of nested-loop dedup",
-        "rust": "Use HashSet to filter duplicates instead of nested loops",
-        "ruby": "Use Array#uniq instead of nested-loop dedup",
-        "c": "Use a hash set to track seen values instead of nested loops",
-        "cpp": "Use std::unordered_set instead of nested-loop dedup",
-        "php": "Use array_unique() instead of nested-loop dedup",
-    },
+    ("unique", "nested-dedup"): _UNIQUE_TIPS,
     # -- max-min (anti-pattern) --
-    ("max-min", "manual-loop"): {
-        "default": "Use the language's built-in min/max instead of manual tracking",
-        "python": "Use min() / max() built-ins instead of manual tracking",
-        "javascript": "Use Math.min(...arr) / Math.max(...arr) instead of manual loop",
-        "typescript": "Use Math.min(...arr) / Math.max(...arr) instead of manual loop",
-        "go": "Use slices.Min() / slices.Max() (Go 1.21+) instead of manual loop",
-        "java": "Use Collections.min() / Collections.max() instead of manual loop",
-        "rust": "Use .iter().min() / .iter().max() instead of manual loop",
-        "ruby": "Use Enumerable#min / Enumerable#max instead of manual loop",
-        "c": "Consider a macro or inline helper for min/max",
-        "cpp": "Use std::min_element() / std::max_element() instead of manual loop",
-        "php": "Use min() / max() instead of manual loop",
-    },
+    ("max-min", "manual-loop"): _EXTREMA_TIPS,
     # -- accumulation (anti-pattern) --
-    ("accumulation", "manual-sum"): {
-        "default": "Use the language's built-in sum/reduce instead of a manual accumulator",
-        "python": "Use sum() or functools.reduce() instead of a manual accumulator",
-        "javascript": "Use Array.prototype.reduce() instead of a manual accumulator",
-        "typescript": "Use Array.prototype.reduce() instead of a manual accumulator",
-        "go": "A for-range loop is idiomatic in Go; ensure clarity",
-        "java": "Use stream().mapToInt().sum() instead of a manual accumulator",
-        "rust": "Use .iter().sum() or .iter().fold() instead of a manual accumulator",
-        "ruby": "Use Enumerable#sum or Enumerable#reduce instead of manual loop",
-        "c": "A for loop is idiomatic in C; ensure clarity",
-        "cpp": "Use std::accumulate() from <numeric> instead of a manual loop",
-        "php": "Use array_sum() or array_reduce() instead of a manual loop",
-    },
+    ("accumulation", "manual-sum"): _SUM_TIPS,
     # -- fibonacci (anti-pattern) --
     ("fibonacci", "naive-recursive"): {
         "default": "Add memoization or convert to an iterative approach",
@@ -1877,63 +2082,15 @@ _LANGUAGE_TIPS: dict[tuple[str, str], dict[str, str]] = {
         "php": "Add a static array memo or convert to an iterative loop",
     },
     # -- manual-power (anti-pattern) --
-    ("manual-power", "loop-multiply"): {
-        "default": "Use the built-in power function instead of loop multiplication",
-        "python": "Use pow(base, exp, mod) or ** instead of a multiply loop",
-        "javascript": "Use Math.pow() or ** operator instead of a multiply loop",
-        "typescript": "Use Math.pow() or ** operator instead of a multiply loop",
-        "go": "Use math.Pow() instead of a multiply loop",
-        "java": "Use Math.pow() or BigInteger.modPow() instead of a multiply loop",
-        "rust": "Use .pow() or .checked_pow() instead of a multiply loop",
-        "ruby": "Use ** operator or Integer#pow instead of a multiply loop",
-        "c": "Use pow() from <math.h> instead of a multiply loop",
-        "cpp": "Use std::pow() from <cmath> instead of a multiply loop",
-        "php": "Use pow() or ** operator instead of a multiply loop",
-    },
+    ("manual-power", "loop-multiply"): _POWER_TIPS,
     # -- manual-gcd (anti-pattern) --
-    ("manual-gcd", "manual-gcd"): {
-        "default": "Use the language's built-in or standard GCD function",
-        "python": "Use math.gcd() instead of a manual loop",
-        "javascript": "Implement a concise Euclidean helper (no built-in)",
-        "typescript": "Implement a concise Euclidean helper (no built-in)",
-        "go": "Use big.Int.GCD() or a concise Euclidean helper",
-        "java": "Use BigInteger.gcd() or a concise Euclidean helper",
-        "rust": "Use num::integer::gcd from the num crate",
-        "ruby": "Use Integer#gcd instead of a manual loop",
-        "c": "Use __gcd() or a concise Euclidean helper",
-        "cpp": "Use std::gcd() from <numeric> (C++17)",
-        "php": "Implement a concise Euclidean helper (no built-in)",
-    },
+    ("manual-gcd", "manual-gcd"): _GCD_TIPS,
     # -- groupby (anti-pattern) --
-    ("groupby", "manual-check"): {
-        "default": "Use a defaultdict/hash-map pattern instead of manual key-existence checks",
-        "python": "Use collections.defaultdict(list) or dict.setdefault()",
-        "javascript": "Use a Map or reduce() pattern to group by key",
-        "typescript": "Use Map<K, V[]> or reduce() pattern to group by key",
-        "go": "Initialize the slice in the map on first access: m[k] = append(m[k], v)",
-        "java": "Use Collectors.groupingBy() or computeIfAbsent()",
-        "rust": "Use entry().or_insert_with(Vec::new) on a HashMap",
-        "ruby": "Use Enumerable#group_by or Hash.new { |h,k| h[k] = [] }",
-        "c": "Use a hash table mapping keys to linked lists",
-        "cpp": "Use std::unordered_map<K, std::vector<V>> with operator[]",
-        "php": "Use $groups[$key][] = $value pattern",
-    },
+    ("groupby", "manual-check"): _GROUP_TIPS,
     # -- nested-lookup (anti-pattern) --
     ("nested-lookup", "nested-iteration"): _JOIN_TIPS,
     # -- string-reverse (anti-pattern) --
-    ("string-reverse", "manual-reverse"): {
-        "default": "Use the language's built-in reverse instead of a manual char loop",
-        "python": "Use s[::-1] instead of a manual char loop",
-        "javascript": "Use s.split('').reverse().join('') instead of a manual loop",
-        "typescript": "Use s.split('').reverse().join('') instead of a manual loop",
-        "go": "Use []rune conversion + reverse loop, or strings.Builder",
-        "java": "Use new StringBuilder(s).reverse().toString()",
-        "rust": "Use s.chars().rev().collect::<String>()",
-        "ruby": "Use String#reverse instead of a manual loop",
-        "c": "Swap characters in-place from both ends",
-        "cpp": "Use std::reverse() from <algorithm>",
-        "php": "Use strrev() instead of a manual loop",
-    },
+    ("string-reverse", "manual-reverse"): _REVERSE_TIPS,
     # -- matrix-mult (anti-pattern) --
     ("matrix-mult", "naive-triple"): {
         "default": "Use an optimized matrix library instead of a naive triple loop",
@@ -2023,19 +2180,7 @@ _LANGUAGE_TIPS: dict[tuple[str, str], dict[str, str]] = {
     # -- branching-recursion (anti-pattern) --
     ("branching-recursion", "naive-branching"): _MEMO_TIPS,
     # -- quadratic-string (anti-pattern) --
-    ("quadratic-string", "augment-concat"): {
-        "default": "Collect parts in a list and join instead of str += in a loop",
-        "python": "Use a list and ''.join(parts) instead of str += in a loop",
-        "javascript": "Use Array.push() + Array.join() instead of str += in a loop",
-        "typescript": "Use Array.push() + Array.join() instead of str += in a loop",
-        "go": "Use strings.Builder instead of str += in a loop",
-        "java": "Use StringBuilder.append() instead of str += in a loop",
-        "rust": "Use String::push_str() or write!() instead of format!() in a loop",
-        "ruby": "Use Array#join or StringIO instead of str += in a loop",
-        "c": "Pre-allocate a buffer and use memcpy() instead of strcat() in a loop",
-        "cpp": "Use std::ostringstream or reserve()+append() instead of += in a loop",
-        "php": "Collect parts in an array and implode() instead of .= in a loop",
-    },
+    ("quadratic-string", "augment-concat"): _BUILD_TIPS,
     # -- loop-invariant-call (anti-pattern) --
     ("loop-invariant-call", "repeated-call"): _HOIST_TIPS,
 }

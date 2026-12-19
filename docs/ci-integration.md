@@ -45,19 +45,37 @@ jobs:
 
 Results appear in the PR's **Security** tab under **Code scanning alerts**.
 
-For non-GitHub platforms, roam ships ready-made templates -- run once at the
-repo root:
+## Generate a template for your CI provider
+
+From the repository root, preview the configuration for your provider. For
+example, `roam --json ci-setup --platform gitlab` returns the proposed
+`output_path` and rendered `template`. Review the install version, triggers,
+permissions, log visibility and upload settings before writing the file.
+
+Choose **one** of these commands. If the file already exists, Roam leaves
+it in place. Use the preview to merge changes into your current pipeline.
 
 ```bash
 roam ci-setup --platform github --write     # writes .github/workflows/roam.yml
-roam ci-setup --platform gitlab --write     # writes .gitlab-ci.yml
-roam ci-setup --platform jenkins --write    # writes Jenkinsfile
-roam ci-setup --platform azure --write      # writes azure-pipelines.yml
-roam ci-setup --platform bitbucket --write  # writes bitbucket-pipelines.yml
+roam ci-setup --platform gitlab --write     # writes .gitlab-ci.roam.yml
+roam ci-setup --platform jenkins --write    # writes Jenkinsfile.roam
+roam ci-setup --platform azure --write      # writes azure-pipelines.roam.yml
+roam ci-setup --platform bitbucket --write  # writes bitbucket-pipelines.roam.yml
 ```
 
-Each template runs `roam init`, generates SARIF, applies a health-score gate,
-and archives JSON+SARIF artifacts -- adapt the variables at the top to taste.
+- **GitHub.** The generated workflow runs on pull requests targeting
+  `main` or `master`. The [example in Roam's repository](../.github/workflows/roam.yml)
+  uses a manual trigger. If you copy that example to your default branch,
+  [run it from the Actions tab](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/manually-run-a-workflow).
+- **GitLab, Jenkins, Azure and Bitbucket.** The generated files have separate
+  names. Merge the relevant jobs into your active configuration, or point
+  the provider at the generated file where supported. For a new pipeline
+  using conventional filenames, use `.gitlab-ci.yml`, `Jenkinsfile`,
+  `azure-pipelines.yml` or `bitbucket-pipelines.yml`, respectively.
+
+Run a trial on your CI provider. Confirm the installed version, inspect the
+command results and verify that any requested artifacts actually arrived.
+Generating a file alone cannot check the hosted runner or its permissions.
 
 ## Quickstart -- composite GitHub Action
 
@@ -105,9 +123,11 @@ Dependabot can propose reviewable updates. GitHub protects the tag of an
 from being moved while that release exists; an ordinary tag does not provide
 that protection by itself.
 
-That is all you need. The action installs roam-code, indexes your codebase,
-runs the requested analysis commands, posts a sticky PR comment with results,
-uploads SARIF findings to GitHub Code Scanning, and enforces quality gates.
+This example pins the Action source and the installed PyPI package separately.
+Check both values when copying an example from an older release. On a pull
+request, check the job log and confirm that the configured comment and SARIF
+upload succeeded. For automation, inspect the [Action outputs](#outputs)
+including `exit-code` and, for `health`, a `health-score` between 0 and 100.
 
 ## Inputs
 
@@ -408,7 +428,7 @@ Any roam command can be passed via the `commands` input. Common choices:
 | `breaking` | Detect breaking API changes |
 | `conventions` | Naming convention violations |
 
-Run `roam --help-all` for all 288 commands.
+Run `roam --help-all` for all 290 commands.
 
 ## Exit Codes
 

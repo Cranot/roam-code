@@ -251,6 +251,19 @@ Lead with the agent workflow and agent setup, not a manual command checklist wit
 as an optional extra. Keep the warm, approachable visual style and put the
 command catalog in the documentation.
 
+Read the audience label, headline and supporting text together. Give a
+developer a reason to involve an agent, an example to try and a result they
+can check. Keep the agent’s work, the tool’s output and the team’s decision
+distinct. Check that the README, package descriptions, MCP card and agent
+instructions name a compatible scope. Tool presets can differ from the CLI.
+
+For the split-payment example, link directly to
+`/docs/command-reference#refund-example`. The user’s script runs both
+implementations. Roam compares the captured fields. Keep the card-only
+control, the changed credit and the fresh run after repair together in
+`tests/test_site_algorithm_example.py`. The separate cart exercise checks
+history and actions. Its values and setup differ.
+
 Make the opening useful without the illustration. Name a question the tools
 help answer, such as “what could this change affect?”, then explain the work:
 find relevant files, evaluate an implementation, and check changes. An example

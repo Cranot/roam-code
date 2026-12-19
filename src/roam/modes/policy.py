@@ -279,6 +279,8 @@ _MODE_EXTRAS: dict[str, set[str]] = {
         "orphan-routes",
         "owner",
         "partition",
+        "states",
+        "cutover",
         "case-table",
         "path-coverage",
         "patterns",

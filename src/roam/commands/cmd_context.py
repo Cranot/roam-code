@@ -31,7 +31,7 @@ from roam.commands.context_helpers import (
     get_symbol_metrics,
 )
 from roam.commands.next_steps import format_next_steps_text, suggest_next_steps
-from roam.commands.resolve import ensure_index, file_not_found_hint, find_symbol, symbol_not_found
+from roam.commands.resolve import ensure_index, file_not_found_hint, find_symbol, symbol_ambiguity, symbol_not_found
 from roam.db.connection import batched_in, open_db
 from roam.db.queries import FILE_BY_PATH
 from roam.output.formatter import (
@@ -1659,8 +1659,12 @@ def context(ctx, names, task, for_file, session_hint, recent_symbols, no_propaga
                 find_symbol,
                 conn,
                 name,
+                scoped_candidates=True,
                 default=None,
             )
+            if sym and "_scoped_candidates" in sym:
+                click.echo(symbol_ambiguity("context", name, sym, json_mode=json_mode))
+                return
             if sym is None:
                 # W1272 — Pattern-2c Convention (c): unresolved exits 0
                 # with a resolution=unresolved + partial_success

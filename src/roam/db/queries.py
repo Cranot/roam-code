@@ -30,13 +30,16 @@ SYMBOL_BY_QUALIFIED = """
     FROM symbols s JOIN files f ON s.file_id = f.id
     WHERE s.qualified_name = ?
 """
-SEARCH_SYMBOLS = """
+SEARCH_SYMBOLS_WHERE = """
     SELECT s.*, f.path as file_path, COALESCE(gm.pagerank, 0) as pagerank
     FROM symbols s JOIN files f ON s.file_id = f.id
     LEFT JOIN graph_metrics gm ON s.id = gm.symbol_id
     WHERE s.name LIKE ? COLLATE NOCASE
+"""
+SEARCH_SYMBOLS_ORDER = """
     ORDER BY COALESCE(gm.pagerank, 0) DESC, s.name LIMIT ?
 """
+SEARCH_SYMBOLS = SEARCH_SYMBOLS_WHERE + SEARCH_SYMBOLS_ORDER
 TOP_SYMBOLS_BY_PAGERANK = """
     SELECT s.*, f.path as file_path, gm.pagerank
     FROM symbols s

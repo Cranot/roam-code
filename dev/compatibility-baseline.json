@@ -40,6 +40,7 @@
     "affected-tests": {
       "flags": [
         "--command",
+        "--first",
         "--staged",
         "target"
       ],
@@ -150,6 +151,7 @@
         "--max-per-task",
         "--only",
         "--path",
+        "--procedure-frame",
         "--profile",
         "--reuse-calls",
         "--since",
@@ -451,6 +453,7 @@
         "--emit-test",
         "--max-rows",
         "--pairwise",
+        "--runner-results",
         "symbol"
       ],
       "function": "case_table",
@@ -1114,7 +1117,9 @@
     },
     "evidence-diff": {
       "flags": [
+        "--changed-context",
         "--claims",
+        "--compact-claims",
         "new_path",
         "old_path"
       ],
@@ -1192,6 +1197,7 @@
         "--cases",
         "--compact",
         "--compare",
+        "--counterparts",
         "--counts-only",
         "--export",
         "--persist"
@@ -1626,6 +1632,7 @@
         "--max-per-task",
         "--only",
         "--path",
+        "--procedure-frame",
         "--profile",
         "--reuse-calls",
         "--since",
@@ -3630,6 +3637,7 @@
       "root"
     ],
     "roam_affected_tests": [
+      "first",
       "root",
       "staged",
       "symbol"
@@ -3675,6 +3683,7 @@
     "roam_algo": [
       "confidence",
       "limit",
+      "procedure_frame",
       "root",
       "task"
     ],
@@ -3817,9 +3826,13 @@
     ],
     "roam_case_table": [
       "call_sites",
+      "cases",
+      "counts_only",
+      "emit_test",
       "max_rows",
       "pairwise",
       "root",
+      "runner_results",
       "symbol"
     ],
     "roam_catalog": [
@@ -4165,6 +4178,9 @@
       "sweep"
     ],
     "roam_evidence_diff": [
+      "changed_context",
+      "claims",
+      "compact_claims",
       "new_path",
       "old_path",
       "root"
@@ -4230,6 +4246,7 @@
     "roam_fingerprint": [
       "compact",
       "compare_path",
+      "counterparts",
       "export_path",
       "root"
     ],

@@ -201,6 +201,67 @@ def _pypi_has(version: str) -> bool:
     return True
 
 
+def check_mcp_metadata() -> tuple[int, dict]:
+    """Compare release metadata using GET only. A matching wheel still needs a client smoke test."""
+    import tomllib
+
+    root = sync.REPO_ROOT
+    try:
+        version = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
+        server = json.loads((root / "server.json").read_text(encoding="utf-8"))
+        readme = (root / "README.md").read_text(encoding="utf-8")
+        (package,) = server["packages"]
+        if not isinstance(version, str) or not version or not isinstance(package, dict):
+            raise Unknown("Expected a project version and one registry package")
+        repository = _fetch_json("https://api.github.com/repos/Cranot/roam-code", what="GitHub repository")
+        full_name = repository.get("full_name")
+        if not isinstance(full_name, str) or full_name.lower() != "cranot/roam-code":
+            raise Unknown("GitHub did not identify the expected repository")
+        name = f"io.github.{full_name}"
+        marker = f"<!-- mcp-name: {name} -->"
+        checks = {
+            "namespace": server.get("name") == name,
+            "readme_marker": marker in readme,
+            "release_pair": (
+                package.get("registryType") == "pypi"
+                and package.get("identifier") == "roam-code"
+                and package.get("version") == server.get("version") == version
+            ),
+        }
+        try:
+            url = PYPI_URL.format(version=urllib.parse.quote(version, safe=""))
+            published = _fetch_json(url, what=f"PyPI roam-code {version}")
+        except _Absent:
+            checks["published_release"] = False
+        else:
+            info, files = published.get("info"), published.get("urls")
+            if not isinstance(info, dict) or info.get("name") != "roam-code" or info.get("version") != version:
+                raise Unknown("PyPI did not identify the requested project and version")
+            description, extras = info.get("description"), info.get("provides_extra")
+            if not isinstance(description, str) or not isinstance(extras, list):
+                raise Unknown("PyPI description or extras unavailable")
+            if not isinstance(files, list) or not all(isinstance(item, dict) for item in files):
+                raise Unknown("PyPI file list unavailable")
+            checks.update(
+                pypi_marker=marker in description,
+                mcp_extra="mcp" in extras,
+                available_wheel=any(
+                    item.get("packagetype") == "bdist_wheel" and item.get("yanked") is False for item in files
+                ),
+            )
+    except (OSError, ValueError, KeyError, TypeError, Unknown, _Absent) as exc:
+        return UNKNOWN, {"status": "UNKNOWN", "reason": str(exc)}
+
+    failed = [key for key, passed in checks.items() if not passed]
+    return (FAIL if failed else OK), {
+        "status": "FAIL" if failed else "OK",
+        "expected_name": name,
+        "version": version,
+        "checks": checks,
+        "failed": failed,
+    }
+
+
 def _remote_tag_has(ref: str) -> bool:
     """Whether the tag ``ref`` exists on the GitHub remote; ``Unknown`` if unasked.
 
@@ -420,8 +481,24 @@ def main(argv: list[str] | None = None) -> int:
         help="also confirm each pinned tag exists on the GitHub REMOTE, which the local tag list cannot show",
     )
     ap.add_argument("--network", action="store_true", help="shorthand for --pypi --remote")
+    ap.add_argument(
+        "--mcp-metadata",
+        action="store_true",
+        help="separate post-release check of GitHub owner and PyPI metadata for server.json (needs network)",
+    )
     ap.add_argument("--json", action="store_true", help="emit the report as JSON on stdout")
     args = ap.parse_args(argv)
+
+    if args.mcp_metadata:
+        if args.pypi or args.remote or args.network:
+            ap.error("run --mcp-metadata separately from --pypi, --remote or --network")
+        code, report = check_mcp_metadata()
+        if args.json:
+            print(json.dumps(report, indent=2, sort_keys=True))
+        else:
+            detail = report.get("reason") or ", ".join(report["failed"]) or "compare the wheel in a client next"
+            print(f"{report['status']} MCP release metadata: {detail}", file=sys.stderr if code else sys.stdout)
+        return code
 
     code, report = check(
         check_pypi=args.pypi or args.network,

@@ -699,6 +699,34 @@ def git_show_at_ref_status(
     if result is not None and git_error == GIT_ERROR:
         # Git diagnostics are localized; only a successful tree query proves absence.
         show_detail = error_details[-1]
+        if ref == ":0":
+            # The staging area is not a tree. A missing stage-zero blob
+            # can be a deletion, an unmerged entry, a gitlink or a read
+            # failure. Only an absent path proves a staged deletion.
+            listing, error = run_git_comparison(
+                root, ["git", "--literal-pathspecs", "ls-files", "--stage", "-z", "--", path], error_details
+            )
+            if error:
+                return None, error
+            if not listing.stdout:
+                error_details.pop()
+                return None, None
+            if not listing.stdout.endswith(b"\0"):
+                return None, git_error
+            for record in listing.stdout[:-1].split(b"\0"):
+                metadata, sep, name = record.partition(b"\t")
+                if not sep:
+                    return None, git_error
+                entry = decode_git_path(name)
+                if entry.startswith(path + "/"):
+                    continue
+                if entry == path and re.fullmatch(rb"160000 [0-9a-f]{40}(?:[0-9a-f]{24})? 0", metadata):
+                    error_details.pop()
+                    raise GitlinkPath(path)
+                return None, git_error
+            # A directory replaced a file. Its children are distinct paths.
+            error_details.pop()
+            return None, None
         listing, listing_error = run_git_comparison(
             root, ["git", "--literal-pathspecs", "ls-tree", "-z", "--end-of-options", ref, "--", path], error_details
         )

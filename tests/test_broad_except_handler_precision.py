@@ -67,3 +67,38 @@ def test_conditional_cleanup_before_rethrow_is_not_recovery(project_factory, mon
     result = CliRunner().invoke(cli, ["--json", "algo", "--only", "detect_broad_except_swallow"])
     assert result.exit_code == 0, result.output
     assert json.loads(result.stdout)["findings"] == []
+
+
+def test_only_parse_possible_handlers_and_keep_suite_order(monkeypatch):
+    from roam.catalog import detectors
+
+    parsed = []
+    parse = detectors.ast.parse
+
+    def counted(source):
+        parsed.append(source)
+        return parse(source)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(detectors.ast, "parse", counted)
+        empty = detectors._own_broad_handlers("def plain(): return f([x for x in xs])")
+        handlers = detectors._own_broad_handlers(
+            """async def run(x):
+    match x:
+        case 0:
+            try: await f()
+            except* BaseException: pass
+        case _:
+            try: await g()
+            except Ｅxception:
+                try: work()
+                except Exception: pass
+            finally:
+                def nested():
+                    try: work()
+                    except Exception: pass
+"""
+        )
+    assert empty == []
+    assert [handler.lineno for handler in handlers] == [5, 8, 10]
+    assert len(parsed) == 1

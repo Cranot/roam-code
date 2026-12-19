@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 import click
 
@@ -23,21 +24,119 @@ def _resolve_scope_file_ids(conn, scope_paths) -> tuple[set[int], list[str]]:
     ``(file_ids, misses)`` — misses are values that matched nothing, so
     the caller can disclose them instead of silently scanning zero files.
     """
-    rows = conn.execute("SELECT id, path FROM files").fetchall()
     ids: set[int] = set()
     misses: list[str] = []
     for raw in scope_paths:
-        norm = str(raw).replace("\\", "/").lstrip("./").rstrip("/")
-        if not norm:
+        literal = str(raw).replace("\\", "/")
+        path = PurePosixPath(literal)
+        if not literal or path.is_absolute() or PureWindowsPath(literal).drive or ".." in path.parts:
+            misses.append(str(raw))
             continue
+        norm = path.as_posix()
+        if norm == ".":
+            rows = conn.execute("SELECT id FROM files")
+        else:
+            # Indexed, literal prefix range. "0" immediately follows "/" in
+            # binary order, so "src/" descendants qualify and "src2/" does not.
+            rows = conn.execute(
+                "SELECT id FROM files WHERE path = ? OR (path >= ? AND path < ?)",
+                (norm, norm + "/", norm + "0"),
+            )
         matched = False
-        for fid, path in rows:
-            if path == norm or path.startswith(norm + "/"):
-                ids.add(int(fid))
-                matched = True
+        for (fid,) in rows:
+            ids.add(int(fid))
+            matched = True
         if not matched:
             misses.append(str(raw))
     return ids, misses
+
+
+def _review_site(finding):
+    """Match the same review question, independently of its rank."""
+    from roam.output.sarif import algo_review_digest
+
+    if not isinstance(finding, dict) or not all(
+        isinstance(finding.get(key), str) and finding[key] for key in ("task_id", "location")
+    ):
+        raise ValueError("missing finding identity")
+    evidence = finding.get("evidence", {})
+    if not isinstance(evidence, dict):
+        raise ValueError("invalid review evidence")
+    selection = evidence.get("selection", {})
+    use = evidence.get("result_use", {})
+    if not isinstance(selection, dict) or not isinstance(use, dict):
+        raise ValueError("invalid operation evidence")
+    digest = algo_review_digest(finding)
+    if digest is None:
+        return None
+    return (
+        finding["task_id"],
+        finding["location"],
+        finding.get("symbol_name"),
+        selection.get("occurrence", 1),
+        use.get("column"),
+        use.get("producer"),
+        use.get("name"),
+        digest,
+    )
+
+
+def _since_review(findings, filename):
+    """Keep the live observations if the comparison itself cannot be trusted."""
+    import json
+    from collections import Counter
+
+    try:
+        baseline = json.loads(Path(filename).read_text(encoding="utf-8-sig"))
+        if not isinstance(baseline, dict) or baseline.get("command", "algo") not in ("algo", "math"):
+            raise ValueError("expected an algo report")
+        rows = baseline.get("findings")
+        summary = baseline.get("summary", {})
+        meta = baseline.get("_meta", {})
+        if not isinstance(rows, list) or not isinstance(summary, dict) or not isinstance(meta, dict):
+            raise ValueError("expected an unabridged findings list")
+        if (
+            summary.get("truncated")
+            or summary.get("partial_success")
+            or "baseline" in summary
+            or summary.get("detectors_failed")
+            or meta.get("stale_index")
+            or meta.get("index_state") == "stale"
+            or meta.get("truncated")
+            or any(summary.get(key, len(rows)) != len(rows) for key in ("total", "total_before_limit"))
+        ):
+            raise ValueError("partial, paged or differential report")
+        keys = Counter(_review_site(row) for row in rows)
+    except (ValueError, OSError, TypeError, RecursionError) as exc:
+        # Never use the valid prefix of a broken snapshot to hide current sites.
+        return (
+            findings,
+            {"state": "unavailable"},
+            (
+                f"--since baseline unavailable ({type(exc).__name__}). Showing current candidates. "
+                "Save a complete scan with roam --budget 0 --json algo --limit 0 and the same filters."
+            ),
+        )
+    # Several distinct operations may share a legacy line-level identity.
+    # A single reviewed row can close at most one current row.
+    delta = []
+    for finding in findings:
+        key = _review_site(finding)
+        if key is not None and keys[key]:
+            keys[key] -= 1
+        else:
+            delta.append(finding)
+    return (
+        delta,
+        {
+            "state": "compared",
+            "reference": len(rows),
+            "current": len(findings),
+            "matched": len(findings) - len(delta),
+            "remaining": len(delta),
+        },
+        None,
+    )
 
 
 def _lookup_patterns(findings: list[dict]) -> list[dict]:
@@ -559,6 +658,69 @@ def _review_reuse(ctx, target, callee, input_slots, limit):
         ctx.exit(2)
 
 
+def _review_procedure_frame(ctx, target, limit):
+    """Review one indexed definition, with the same mode isolation as --reuse-calls."""
+    from roam.db.connection import find_project_root
+    from roam.languages.foxpro_lang import foxpro_procedure_frame
+
+    options = ctx.obj or {}
+    try:
+        if options.get("sarif") or any(
+            ctx.get_parameter_source(k) == click.core.ParameterSource.COMMANDLINE
+            for k in ctx.params.keys() - {"procedure_frame", "limit"}
+        ):
+            raise ValueError("Use --procedure-frame with optional --limit in text or JSON")
+        filename, _, name = target.replace("\\", "/").partition(":")
+        filename = filename.removeprefix("./")
+        if not filename or not name or ":" in name or ".." in filename.split("/"):
+            raise ValueError("Supply --procedure-frame PATH:PROCEDURE with the exact indexed relative path")
+        if limit < 0:
+            raise ValueError("Choose a nonnegative --limit")
+        ensure_index()
+        with open_db(readonly=True) as conn:
+            rows = conn.execute(
+                "SELECT f.hash, s.qualified_name, s.line_start, s.line_end FROM symbols s "
+                "JOIN files f ON f.id=s.file_id WHERE f.path=? AND f.language='foxpro' "
+                "AND (s.name=? COLLATE NOCASE OR s.qualified_name=? COLLATE NOCASE) "
+                "AND s.kind IN ('function','method') LIMIT 2",
+                (filename, name, name),
+            ).fetchall()
+        if len(rows) != 1:
+            raise ValueError("Choose a unique indexed FoxPro procedure or fully qualified method")
+        root = find_project_root().resolve()
+        path = root / filename
+        if path.is_symlink() or not path.resolve().is_relative_to(root) or not path.is_file():
+            raise ValueError("Choose a source file inside the project and run roam index")
+        summary, fields = foxpro_procedure_frame(path, name, *rows[0], limit)
+        fields["path"] = filename
+    except (ValueError, OSError, click.ClickException) as exc:
+        summary = {"verdict": str(exc), "partial_success": True, "status": "invalid_procedure_frame"}
+        fields = {"observations": []}
+    if options.get("json"):
+        click.echo(
+            to_json(
+                json_envelope(
+                    "algo",
+                    summary=summary,
+                    mode="procedure_frame",
+                    budget=options.get("budget", 0),
+                    persist_response=False,
+                    allow_cache=False,
+                    **fields,
+                )
+            )
+        )
+    else:
+        click.echo("VERDICT: " + summary["verdict"])
+        if "definition" in fields:
+            click.echo(f"{filename}:{fields['qualified_name']} ({fields['line_kind']} lines)")
+            click.echo(fields["definition"])
+            for item in fields["observations"]:
+                click.echo(f"L{item['line']}  {item['kind']}  {item['name']}  ({item['count']})")
+    if summary.get("status") == "invalid_procedure_frame":
+        ctx.exit(2)
+
+
 @roam_capability(
     name="algo",
     category="health",
@@ -574,6 +736,11 @@ def _review_reuse(ctx, target, callee, input_slots, limit):
     requires_index=True,
 )
 @click.command()
+@click.option(
+    "--procedure-frame",
+    metavar="PATH:PROCEDURE",
+    help="Review one indexed FoxPro procedure or qualified form or class method and its runtime dependencies.",
+)
 @click.option(
     "--avoidable-work",
     multiple=True,
@@ -700,7 +867,7 @@ def _review_reuse(ctx, target, callee, input_slots, limit):
     default=None,
     help=(
         "show only NEW findings vs the JSON envelope at this path. "
-        "Pair with `roam --json algo > .roam/math-baseline.json` to take a "
+        "Use `roam --json algo --list-tasks` to pick a task. Pair with `roam --budget 0 --json algo --limit 0 > .roam/math-baseline.json` to take a "
         "snapshot, then `roam algo --since .roam/math-baseline.json` to see "
         "new or changed review sites. Repeated lookups and temporary collections also compare operation evidence."
     ),
@@ -721,10 +888,8 @@ def _review_reuse(ctx, target, callee, input_slots, limit):
     multiple=True,
     default=(),
     help=(
-        "Restrict the scan to these files or directories (repeatable). "
-        "Scoping collapses the whole-project sweep to the named files — "
-        "the dominant cost is the per-file idiom scan, so a scoped run is "
-        "sub-second. Directories match by prefix."
+        "Select indexed files or directories relative to the project root (repeatable). "
+        "Use . for the entire index. Absolute paths and parent components are reported as unmatched."
     ),
 )
 @click.pass_context
@@ -751,6 +916,7 @@ def math_cmd(
     input_slots=None,
     compression_trials=None,
     avoidable_work=(),
+    procedure_frame=None,
 ):
     """Review algorithm choices and the assumptions behind alternatives.
 
@@ -772,6 +938,7 @@ def math_cmd(
       roam algo --task search-sorted
       roam algo --confidence high --max-per-task 3
       roam algo --framework django
+      roam algo --procedure-frame orders.prg:Post
       roam algo --avoidable-work src/report.py
       roam algo --compression-trials trials.json
       roam algo --reuse-calls pack.cpp:pack --callee encode --input-slots 3,4,5
@@ -781,6 +948,8 @@ def math_cmd(
     (implicit ORM N+1 patterns), and ``complexity`` (per-symbol
     cognitive metrics).
     """
+    if procedure_frame is not None:
+        return _review_procedure_frame(ctx, procedure_frame, limit)
     if avoidable_work:
         return _review_work(ctx, avoidable_work, callee, limit)
     if compression_trials is not None:
@@ -798,7 +967,22 @@ def math_cmd(
     if list_frameworks:
         from roam.catalog.detectors import list_framework_profiles
 
-        for name in list_framework_profiles():
+        frameworks = list(list_framework_profiles())
+        if json_mode:
+            click.echo(
+                to_json(
+                    json_envelope(
+                        "algo",
+                        summary={
+                            "verdict": f"{len(frameworks)} bundled framework profiles",
+                            "framework_count": len(frameworks),
+                        },
+                        frameworks=frameworks,
+                    )
+                )
+            )
+            return
+        for name in frameworks:
             click.echo(name)
         return
 
@@ -855,11 +1039,13 @@ def math_cmd(
             )
         return
 
+    from roam.catalog.tasks import REVIEW_EXAMPLES
+
     if list_tasks:
         from collections import Counter
 
         from roam.catalog.detectors import list_detector_surface
-        from roam.catalog.tasks import CATALOG, REVIEW_EXAMPLES, best_way
+        from roam.catalog.tasks import CATALOG, best_way
 
         entries = list_detector_surface()
         if task_filter:
@@ -1014,6 +1200,7 @@ def math_cmd(
     ensure_index()
 
     from roam.catalog.detectors import autodetect_framework_profile, run_detectors
+    from roam.db.freshness import observe_math_signals
 
     # auto-detect when no --framework was passed.
     # Sniffs package.json / composer.json for known stack signals and
@@ -1027,6 +1214,7 @@ def math_cmd(
             framework_autodetected = True
 
     with open_db(readonly=True) as conn:
+        signal_issue = observe_math_signals(conn)
         scope_file_ids = None
         scope_misses: list[str] = []
         if scope_paths:
@@ -1045,11 +1233,7 @@ def math_cmd(
             scope_file_ids=scope_file_ids,
         )
         if scope_misses:
-            msg = f"--path matched no indexed files for: {', '.join(scope_misses)}"
-            if json_mode:
-                _json_mode_warnings.append(msg)
-            else:
-                click.echo(f"NOTE: {msg}", err=True)
+            _json_mode_warnings.append(f"--path matched no indexed files for: {', '.join(scope_misses)}")
 
         if detector_meta.get("framework_unknown"):
             msg = (
@@ -1125,50 +1309,18 @@ def math_cmd(
                 click.echo(f"NOTE: {msg}", err=True)
             _filter_warnings.append(msg)
 
-        # Older baselines identify the first selection on each line.
-        baseline_count = 0
-        since_kept = 0
+        baseline_report = None
         if since_baseline:
-            import json as _json
-
-            try:
-                baseline = _json.loads(open(since_baseline, encoding="utf-8").read())
-                baseline_findings = baseline.get("findings", []) or []
-            except (OSError, _json.JSONDecodeError) as exc:
-                click.echo(f"NOTE: --since baseline could not be loaded: {exc}", err=True)
-                baseline_findings = []
-
-            from roam.output.sarif import algo_review_digest
-
-            def site(f):
-                digest = algo_review_digest(f)
-                if digest is None:
-                    return None
-                evidence = f.get("evidence") or {}
-                selection = evidence.get("selection") or {}
-                use = evidence.get("result_use") or {}
-                return (
-                    f.get("task_id"),
-                    f.get("location"),
-                    f.get("symbol_name"),
-                    selection.get("occurrence", 1),
-                    use.get("column"),
-                    use.get("producer"),
-                    use.get("name"),
-                    digest,
+            findings, baseline_report, warning = _since_review(findings, since_baseline)
+            if warning:
+                _filter_warnings.append(warning)
+            else:
+                click.echo(
+                    f"--since: baseline had {baseline_report['reference']} finding(s); "
+                    f"current run has {baseline_report['current']}; "
+                    f"showing {baseline_report['remaining']} NEW since baseline.",
+                    err=True,
                 )
-
-            baseline_keys = {site(f) for f in baseline_findings}
-            baseline_keys.discard(None)
-            baseline_count = len(baseline_findings)
-            before_n = len(findings)
-            findings = [f for f in findings if site(f) not in baseline_keys]
-            since_kept = len(findings)
-            click.echo(
-                f"--since: baseline had {baseline_count} finding(s); "
-                f"current run has {before_n}; showing {since_kept} NEW since baseline.",
-                err=True,
-            )
 
         # Build symbol_id -> language mapping for language-aware tips
         sym_ids = [f["symbol_id"] for f in findings if f.get("symbol_id")]
@@ -1192,7 +1344,8 @@ def math_cmd(
             if not f.get("tip"):
                 f["tip"] = get_tip(f["task_id"], f["suggested_way"], lang)
             if not f.get("fix"):
-                f["fix"] = get_fix(f["task_id"], lang)
+                example = REVIEW_EXAMPLES.get(f["task_id"], {}).get("example")
+                f["fix"] = (example or "") if f.get("review_only") else get_fix(f["task_id"], lang)
 
         # M7 — suppression: annotate findings (don't drop). Three sources
         # checked in order: per-finding suppressions.json, .roamignore-findings
@@ -1266,7 +1419,11 @@ def math_cmd(
             top_cat, top_n = cat_counts.most_common(1)[0]
             if top_n >= max(3, total // 2):
                 category_hint = f"; mostly: {top_cat}"
-        if total == 0:
+        if total == 0 and baseline_report and baseline_report.get("matched"):
+            verdict = f"No new candidates. {baseline_report['matched']} unchanged since baseline."
+        elif total == 0 and scope_misses:
+            verdict = "No candidates returned for the matched files."
+        elif total == 0:
             # informative zero-state. When 0 findings,
             # tell the user (a) which profile filter was active, (b) how
             # many detectors ran, (c) what to try next.
@@ -1300,7 +1457,7 @@ def math_cmd(
                 continue
             checked, selected = scan["files_checked"], scan["files_selected"]
             unbound = scan["unbound_sites"]
-            if not total:
+            if not total and not (baseline_report or {}).get("matched"):
                 verdict = f"No {empty} returned under the current scope and filters."
             if checked < selected or not selected or unbound:
                 warning = f"Incomplete {label} review ({checked} of {selected} files checked, {unbound} unbound sites)"
@@ -1312,14 +1469,54 @@ def math_cmd(
         use_scan = detector_meta.get("result_use_scan")
         if use_scan is not None:
             checked, selected = use_scan["files_checked"], use_scan["files_selected"]
-            if not total and task_filter == "py-first-result":
+            if not total and task_filter == "py-first-result" and not (baseline_report or {}).get("matched"):
                 verdict = "No first-result candidates returned under current scope and filters. Include both sides."
             if checked < selected or not selected:
                 warning = f"Incomplete first-result review ({checked} of {selected} Python files checked)"
                 _filter_warnings.append(warning)
                 verdict = f"{warning}. {verdict}"
+        loop_scans = detector_meta.get("python_loop_scans", {})
+        symbol_scans = detector_meta.get("python_symbol_scans", {})
+        incomplete = []
+        for task_id, scan in loop_scans.items():
+            selected = scan["files_selected"]
+            if (
+                scan["files_checked"] < selected
+                or scan["unbound_sites"]
+                or (
+                    not selected
+                    and (
+                        task_filter == task_id
+                        or (only_detectors and len(loop_scans) == detector_meta.get("detectors_executed"))
+                    )
+                )
+            ):
+                incomplete.append(task_id)
+        for task_id, scan in symbol_scans.items():
+            if scan["checked"] < scan["selected"]:
+                incomplete.append(task_id)
+        problems = []
+        if incomplete:
+            problems.append(
+                "Some Python source could not be checked for "
+                + ", ".join(sorted(incomplete))
+                + ". Check the source and run roam index"
+            )
+        if failed := detector_meta.get("detectors_failed"):
+            problems.append(f"{failed} detector(s) failed")
+        if problems:
+            warning = "Incomplete scan. " + ". ".join(problems)
+            _filter_warnings.append(warning)
+            verdict = f"{warning}. {verdict}" if total else f"{warning}. No candidates returned."
         if truncated:
             verdict += f". Page contains {total} of {total_before_limit} findings."
+
+        if scope_misses:
+            if not scope_file_ids:
+                verdict = "Incomplete scan. --path matched no indexed files. Use a project-relative path."
+            else:
+                note = f"Incomplete scope. Matched {len(scope_paths) - len(scope_misses)} of {len(scope_paths)} requested paths."
+                verdict = f"{note} {verdict}"
 
         # W-dogfood: LAW 6 (verdict-works-alone) + Pattern 2 (silent
         # fallback). When --only/--exclude contained unknown detector
@@ -1341,6 +1538,26 @@ def math_cmd(
                 parts.append(f"unknown --exclude: {', '.join(exclude_unknown_names)}")
             verdict = f"WARNING ({'; '.join(parts)}) — {verdict}"
 
+        if baseline_report and baseline_report["state"] == "unavailable":
+            verdict = "Baseline unavailable. Showing current results. " + verdict
+
+        if signal_issue:
+            _filter_warnings.append(signal_issue)
+            result = verdict if total else "No candidates returned."
+            verdict = f"Incomplete scan. {signal_issue}. {result}"
+
+        # Link to each curated experiment once per page. Never duplicate its
+        # input table for every occurrence in a large source scan.
+        review_guides = {}
+        for finding in findings:
+            task_id = finding["task_id"]
+            if not finding.get("suppressed") and task_id not in review_guides and task_id in REVIEW_EXAMPLES:
+                review = REVIEW_EXAMPLES[task_id]
+                review_guides[task_id] = {
+                    "question": review["question"],
+                    "example_count": len(review.get("cases", [])),
+                    "command": f"roam --json algo --list-tasks --task {task_id}",
+                }
         # W1331: the three warning buckets used to be folded together
         # inside the ``if json_mode:`` branch alone. A malformed
         # ``.roamignore-findings`` therefore disabled every suppression
@@ -1369,6 +1586,9 @@ def math_cmd(
                 "verdict": verdict,
                 "total": total,
                 "total_before_limit": total_before_limit,
+                **({"baseline": baseline_report} if baseline_report else {}),
+                **({"python_loop_scans": loop_scans} if loop_scans else {}),
+                **({"python_symbol_scans": symbol_scans} if symbol_scans else {}),
                 **({"result_use_scan": use_scan} if use_scan is not None else {}),
                 **({"lookup_scan": lookup_scan} if lookup_scan is not None else {}),
                 **({"operation_scan": operation_scan} if operation_scan is not None else {}),
@@ -1397,6 +1617,7 @@ def math_cmd(
                 # how many indexed files they resolved to (None = unscoped
                 # whole-project sweep, the historical default).
                 "scoped_paths": list(scope_paths) or None,
+                **({"unmatched_paths": scope_misses} if scope_misses else {}),
                 "scope_file_count": (len(scope_file_ids) if scope_file_ids is not None else None),
                 "max_impact_score": max(
                     [float(f.get("impact_score", 0.0) or 0.0) for f in findings],
@@ -1462,6 +1683,8 @@ def math_cmd(
                 # forward-compat with a future --exclude typo run.
                 _math_summary["only_did_you_mean"] = _math_summary.pop("did_you_mean")
             _envelope_extras: dict = {"findings": findings}
+            if review_guides:
+                _envelope_extras["review_guides"] = review_guides
             if _all_warnings_out:
                 # Carry the actionable warning strings on the envelope so the
                 # agent can see WHY suppressions did not load (malformed YAML,
@@ -1533,6 +1756,9 @@ def math_cmd(
             task = get_task(task_id)
             task_name = task["name"] if task else task_id
             click.echo(f"{task_name} ({len(task_findings)}):")
+            if guide := review_guides.get(task_id):
+                click.echo(f"  Review: {guide['question']}")
+                click.echo(f"  Run {guide['command']}")
 
             for f in task_findings:
                 kind_abbr = abbrev_kind(f["kind"])

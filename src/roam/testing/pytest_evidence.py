@@ -312,15 +312,77 @@ def _run_pytest_process(command: list[str], *, cwd: str, timeout: int) -> subpro
     return result
 
 
-def run_pytest_with_report(cmd: list[str], cwd: Path, timeout: int) -> tuple[subprocess.CompletedProcess, dict]:
-    """Use a fresh private report per invocation; clean it up on every outcome."""
+# Run in the selected project interpreter, which need not have Roam installed.
+# JUnit's optional "file" attribute names the definition, not necessarily
+# the collecting file (e.g. inherited tests). Record actual call reports by
+# node ID relative to pytest's own root. This also sees xdist worker reports.
+_PYTEST_RUNNER = """
+import sys
+from pathlib import Path
+import pytest
+
+receipt = Path(sys.argv.pop(1))
+count = int(sys.argv.pop(1))
+targets = [Path(p) for p in sys.argv[1:count + 1]]
+wanted = set(targets)
+passed = set()
+
+class TargetReports:
+    def pytest_sessionstart(self, session):
+        self.root = session.config.rootpath
+
+    def pytest_runtest_logreport(self, report):
+        if report.when == "call" and report.passed:
+            path = self.root / report.nodeid.partition("::")[0]
+            if path in wanted:
+                passed.add(path)
+
+code = pytest.main(plugins=[TargetReports()])
+receipt.write_bytes(bytes(path in passed for path in targets))
+raise SystemExit(code)
+"""
+
+
+def run_pytest_with_report(
+    interpreter: str, targets: list[str], cwd: Path, timeout: int
+) -> tuple[subprocess.CompletedProcess, dict]:
+    """Collect aggregate JUnit outcomes and one pass flag per requested file."""
     with tempfile.TemporaryDirectory(prefix="roam-verify-") as directory:
         report = Path(directory) / "pytest.xml"
-        command = [*cmd, "--junitxml", str(report), "-o", "junit_logging=no", "-o", "junit_log_passing_tests=false"]
+        flags = Path(directory) / "targets.bin"
+        command = [
+            interpreter,
+            "-B",
+            "-c",
+            _PYTEST_RUNNER,
+            str(flags),
+            str(len(targets)),
+            *targets,
+            "--tb=line",
+            "-q",
+            "-p",
+            "no:cacheprovider",
+            "--junitxml",
+            str(report),
+            "-o",
+            "junit_logging=no",
+            "-o",
+            "junit_log_passing_tests=false",
+        ]
         result = _run_pytest_process(command, cwd=str(cwd), timeout=timeout)
         process = result.roam_process
         if process["state"] != "completed" or process["tree_terminated"] is not True:
             # Even a valid report may have been written before capture failed
             # or a descendant escaped. Do not convert it to completed evidence.
             return result, {"state": "process_incomplete", "process": process}
-        return result, {**read_pytest_report(report), "process": process}
+        execution = {**read_pytest_report(report), "process": process}
+        if result.returncode == 0 and execution["state"] == "reported":
+            try:
+                _, receipt = _read_subject(flags, len(targets), keep_bytes=True)
+            except (OSError, ValueError):
+                receipt = b""
+            if len(receipt) != len(targets) or max(receipt, default=0) > 1 or sum(receipt) > execution["passed"]:
+                execution["state"] = "target_evidence_invalid"
+            else:
+                execution["target_passes"] = [bool(value) for value in receipt]
+        return result, execution

@@ -201,6 +201,213 @@ def _membership_document(doc):
     doc["membership"] = {"key": ["tenant", "code"], "group_by": ["tenant"], "population": 4, "rule": "covers"}
 
 
+def _runner_files(tmp_path, doc, *, drop=()):
+    """Export a common input plan and two independently ordered captures."""
+    plan = {**doc, "cases": [{"id": row["id"], "inputs": row["inputs"]} for row in doc["cases"]]}
+    raw = json.dumps(plan)
+    digest = hashlib.sha256(raw.encode()).hexdigest()
+    files = []
+    for side in ("reference", "observed"):
+        rows = [
+            {**case, "output": original[side]}
+            for case, original in zip(plan["cases"], doc["cases"])
+            if (side, case["id"]) not in drop
+        ]
+        if side == "observed":
+            rows.reverse()
+        records = [{"side": side, "plan_sha256": digest}, *rows, {"exit_code": 0, "rows": len(rows)}]
+        path = tmp_path / f"{side}.jsonl"
+        path.write_bytes(("\r\n".join(json.dumps(r, ensure_ascii=False) for r in records) + "\r\n").encode())
+        files.append(str(path))
+    return raw, ["--runner-results", *files]
+
+
+def test_runner_results_join_by_identity_and_keep_typed_contrast(comparison, tmp_path):
+    from pathlib import Path
+
+    doc, run = comparison
+    doc["cases"][1]["inputs"]["label"] = "é\u2028A"
+    raw, args = _runner_files(tmp_path, doc)
+    expected = run("case-table")
+    actual = run("case-table", *args, raw=raw)
+    assert actual["summary"]["differences"] == 1
+    assert actual["summary"]["compared"] == 3
+    assert actual["summary"]["partial_success"] is False
+    for field in ("rows", "fingerprints", "contrast"):
+        assert actual[field] == expected[field]
+    assert actual["runner_results"]["plan_sha256"] == hashlib.sha256(raw.encode()).hexdigest()
+    for side, filename in zip(("reference", "observed"), args[1:]):
+        assert actual["runner_results"][side] == {
+            "rows": 3,
+            "exit_code": 0,
+            "sha256": hashlib.sha256(Path(filename).read_bytes()).hexdigest(),
+        }
+    assert "joined_cases" not in actual
+    assert actual["_meta"]["cacheable"] is False
+    assert run("case-table", *args, "--counts-only", raw=raw) == run("case-table", "--counts-only")
+
+
+def test_runner_results_preserve_both_missing_and_late_differences(comparison, tmp_path):
+    doc, run = comparison
+    raw, args = _runner_files(tmp_path, doc, drop={("reference", "far"), ("observed", "far"), ("observed", "near")})
+    data = run("case-table", *args, "--max-rows", "1", raw=raw)
+    assert data["rows"][0]["id"] == "miss" and data["fingerprints"] is None
+    for report in (data, run("case-table", *args, "--counts-only", raw=raw)):
+        summary = report["summary"]
+        assert summary["partial_success"] and summary["status"] == "incomplete"
+        assert summary["compared"] == 1 and summary["total"] == 3 and summary["differences"] == 1
+        assert summary["missing_references"] == 1 and summary["missing_observations"] == 2
+
+
+def test_runner_results_preserve_checks_when_both_captures_are_empty(comparison, tmp_path):
+    doc, run = comparison
+    _decision_document(doc)
+    doc["checks"] = ["blocked"]
+    skipped = {(side, row["id"]) for side in ("reference", "observed") for row in doc["cases"]}
+    raw, args = _runner_files(tmp_path, doc, drop=skipped)
+    full = run("case-table", *args, raw=raw)
+    counts = run("case-table", *args, "--counts-only", raw=raw)
+    for result in (full, counts):
+        summary = result["summary"]
+        assert summary["status"] == "incomplete" and summary["partial_success"]
+        assert summary["compared"] == summary["differences"] == summary["equal"] == 0
+        assert summary["total"] == summary["missing"] == 4
+        assert summary["missing_references"] == summary["missing_observations"] == 4
+        assert summary["equal_counts_different_members"] is None
+        assert "No direct comparisons" in summary["verdict"]
+    assert full["fingerprints"] is None and full["check_report"]["minimum_extra"] is None
+    assert full["runner_results"]["reference"]["rows"] == full["runner_results"]["observed"]["rows"] == 0
+    assert counts["counts"]["checks"]["direct"] == {"checked": 0, "different": 0, "hidden": 0}
+    assert counts["counts"]["membership"]["unknown"] == 4
+    assert "private-" not in json.dumps(counts) and "blocked" not in json.dumps(counts)
+    assert "regression_test" not in run("case-table", *args, "--emit-test", raw=raw)
+    doc["checks"] = [" "]
+    raw, args = _runner_files(tmp_path, doc, drop=skipped)
+    assert run("case-table", *args, raw=raw)["summary"]["status"] == "invalid_cases"
+
+
+def test_membership_group_decisions_keep_violations_and_unknowns_separate(comparison):
+    doc, run = comparison
+    _decision_document(doc)
+    # First group has two evidence-only violations. Second group has no complete evidence on one row.
+    doc["cases"][2]["observed"] = doc["cases"][2]["reference"]
+    del doc["cases"][3]["observed"]["reason"]
+    doc["membership"]["population"] = 5
+    for result in (run("case-table")["membership_report"], run("fingerprint", "--counts-only")["counts"]["membership"]):
+        assert result["groups_with_differences"] == 0
+        assert result["violations"] == result["same_decision_different_evidence"] == 2
+        assert result["group_count"] == 2 and result["groups_with_violations"] == 1
+        assert result["unknown"] == 2 and result["groups_with_unknown"] == 1
+        assert result["unassigned_population"] == 1
+    _membership_document(doc)
+    report = run("case-table", "--counts-only")["counts"]["membership"]
+    assert report["groups_with_differences"] == 2 and report["groups_with_violations"] == 1
+    assert report["groups_with_unknown"] == report["unassigned_population"] == 0
+    doc["membership"]["rule"] = "equal"
+    assert run("case-table")["membership_report"]["groups_with_violations"] == 2
+
+
+def test_runner_results_bound_the_combined_document(comparison, tmp_path):
+    doc, run = comparison
+    doc["cases"][0].update(reference="a" * 530000, observed="b" * 530000)
+    raw, args = _runner_files(tmp_path, doc)
+    failed = run("case-table", *args, raw=raw)
+    assert failed["summary"]["status"] == "invalid_cases"
+    assert "joined" in failed["summary"]["verdict"]
+
+
+def test_runner_results_membership_replay_and_privacy(comparison, tmp_path):
+    import subprocess
+    import sys
+
+    doc, run = comparison
+    _membership_document(doc)
+    raw, args = _runner_files(tmp_path, doc)
+    data = run("case-table", *args, "--emit-test", raw=raw)
+    assert data["joined_cases"] == doc
+    assert data["summary"]["equal_counts_different_members"]
+    assert data["membership_report"]["different_members"] == 2
+    assert data["regression_test"] == run("case-table", "--emit-test")["regression_test"]
+    check = tmp_path / "test_identity.py"
+    check.write_text(data["regression_test"], encoding="utf-8")
+    capture = tmp_path / "capture.json"
+
+    def replay(code):
+        joined = run("case-table", *args, "--emit-test", raw=raw)["joined_cases"]
+        capture.write_text(json.dumps(joined), encoding="utf-8")
+        p = subprocess.run([sys.executable, "-I", "-B", str(check), str(capture)], capture_output=True)
+        assert p.returncode == code, p.stdout + p.stderr
+
+    replay(1)
+    doc["cases"][0]["observed"] = True
+    raw, args = _runner_files(tmp_path, doc)
+    replay(0)
+    doc["cases"][0]["reference"] = False
+    raw, args = _runner_files(tmp_path, doc)
+    replay(3)
+
+    raw, args = _runner_files(tmp_path, doc, drop={("reference", "private-1")})
+    invalid = run("case-table", *args, "--emit-test", raw=raw)
+    assert invalid["summary"]["partial_success"] and "regression_test" not in invalid
+    assert "joined_cases" not in invalid
+    summary = run("case-table", *args, "--counts-only", raw=raw)
+    assert summary["counts"]["membership"]["unknown"] == 1
+    assert "private-" not in json.dumps(summary) and "sha256" not in json.dumps(summary)
+
+
+def test_runner_results_reject_conflicts_and_unfinished_captures(comparison, tmp_path, cli_runner):
+    from pathlib import Path
+
+    doc, run = comparison
+    raw, args = _runner_files(tmp_path, doc)
+    no_plan = invoke_cli(cli_runner, ["case-table", doc["target"], *args], json_mode=True)
+    assert no_plan.exit_code == 2 and "--cases" in json.loads(no_plan.stdout)["summary"]["verdict"]
+    assert run("case-table", args[0], args[2], args[1], raw=raw)["summary"]["status"] == "invalid_cases"
+    target = Path(args[2])
+    header, a, b, c, end = [json.loads(line) for line in target.read_bytes().splitlines()]
+    assert b["inputs"] == {"net": 4, "side": "B"}
+    invalid = (
+        [header, a, b, b, end],
+        [header, a, b, {**c, "id": []}, end],
+        [header, a, b, {"id": c["id"], "inputs": c["inputs"]}, end],
+        [header, a, b, {**c, "id": "unplanned"}, end],
+        [header, a, {**b, "inputs": {"net": 4.0, "side": "B"}}, c, end],
+        [header, a, b, {**c, "extra": 0}, end],
+        [header, a, b, c, end, end],
+        [header, a, b, c],
+        [header, a, b, c, {"rows": 3, "exit_code": 1}],
+        [header, a, b, c, {"rows": 3, "exit_code": False}],
+        [header, a, b, c, {"rows": 2, "exit_code": 0}],
+        [header, a, b, c, {"rows": 3.0, "exit_code": 0}],
+        [{**header, "side": "reference"}, a, b, c, end],
+        [{**header, "plan_sha256": "0" * 64}, a, b, c, end],
+    )
+    for records in invalid:
+        target.write_bytes(b"\n".join(json.dumps(row).encode() for row in records))
+        failed = run("case-table", *args, raw=raw)
+        assert failed["summary"]["status"] == "invalid_cases", records
+        assert failed["summary"]["partial_success"] and "observed" in failed["summary"]["verdict"]
+        assert failed["rows"] == []
+    good = b"\n".join(json.dumps(row).encode() for row in (header, a, b, c, end))
+    for mutation in (
+        good.replace(b'"output":', b'"output": null, "output":', 1),
+        good.replace(b'"output": false', b'"output": NaN', 1),
+        good.replace(b'"output": false', b'"output": 0e999999999999999999999', 1),
+        good.replace(b'"output": false', b'"output": "\\ud800"', 1),
+        good.replace(b"\n", b"\n\n", 1),
+        good + b"\n\xff",
+        good + b" " * 1048576,
+    ):
+        target.write_bytes(mutation)
+        failed = run("case-table", *args, "--counts-only", raw=raw)
+        assert failed["summary"]["status"] == "invalid_cases" and failed["counts"] == {}
+    target.write_bytes(good)
+    assert run("case-table", *args, raw=raw)["summary"]["compared"] == 3
+    assert run("case-table", *args, raw=raw + " ")["summary"]["status"] == "invalid_cases"
+    assert run("case-table", *args)["summary"]["status"] == "invalid_cases"
+    assert run("case-table", *args, "--pairwise", raw=raw)["summary"]["status"] == "invalid_cases"
+
+
 def test_membership_key_projections_show_hidden_collisions(comparison):
     doc, run = comparison
     _membership_document(doc)
@@ -457,7 +664,7 @@ def test_membership_rejects_bad_keys_or_non_boolean_observations(comparison, kin
     assert reply["summary"]["status"] == "invalid_cases" and reply["counts"] == {}
 
 
-def test_membership_aggregate_checks_last_of_4096(comparison):
+def test_membership_aggregate_checks_last_of_4096(comparison, tmp_path):
     doc, run = comparison
     _membership_document(doc)
     doc["membership"]["population"] = 4096
@@ -468,6 +675,290 @@ def test_membership_aggregate_checks_last_of_4096(comparison):
     report = run("case-table", "--counts-only")
     assert report["summary"]["equal_counts_different_members"]
     assert report["counts"]["membership"]["different_members"] == 2
+    raw, args = _runner_files(tmp_path, doc)
+    assert run("case-table", *args, "--counts-only", raw=raw) == report
+    assert run("case-table", *args, raw=raw)["summary"]["status"] == "invalid_cases"
+
+
+def test_membership_handover_rejects_stale_green(comparison, tmp_path, monkeypatch):
+    import runpy
+    import subprocess
+    import sys
+
+    doc, run = comparison
+    _decision_document(doc)
+    for row in doc["cases"]:
+        row["observed"] = row["reference"].copy()
+    check = tmp_path / "test_handoff.py"
+    path = tmp_path / "private-capture.json"
+    old = json.dumps(doc).encode()
+    path.write_bytes(old)
+    digest = hashlib.sha256(old).hexdigest()
+    monkeypatch.delenv("ROAM_CASES_SHA256", raising=False)
+
+    def verify(exit_code, *args):
+        p = subprocess.run(
+            [sys.executable, "-I", "-S", "-B", str(check), *map(str, args)], capture_output=True, text=True
+        )
+        assert p.returncode == exit_code, (p.stdout, p.stderr)
+        assert not p.stderr and all(s not in p.stdout for s in ("private", "other-rule", "expected-rule", digest))
+        return p.stdout
+
+    # A previous emitter silently ignored trailing options, even on a stale pass.
+    check.write_text(run("case-table", "--emit-test")["regression_test"], encoding="utf-8")
+    verify(3, path, "--expected-sha256", "0" * 64)
+    assert "UNVERIFIED" in verify(0, path)
+    assert "receipt mismatch" in verify(3, "--expected-sha256", "0" * 64, path)
+    reply = run("case-table", "--emit-test", "--require-receipt")
+    assert reply["handover"]["receipt_required"] is True
+    assert reply["handover"]["capture_sha256"] == digest
+    assert reply["summary"]["capture_receipt"] == "unverified"
+    check.write_text(reply["regression_test"], encoding="utf-8")
+    assert "receipt required" in verify(3, path)
+    assert "RECEIPT_MATCH" in verify(0, "--expected-sha256", digest.upper(), path)
+    for value in ("", "x" * 64, digest + " ", digest[:63], doc["sha256"]):
+        verify(3, "--expected-sha256", value, path)
+    verify(3, "--expected-sha256", digest, path, "extra")
+    verify(3, "--expected-sha256", digest)
+    verify(3, "--expected-sha25", digest, path)
+
+    monkeypatch.setenv("ROAM_CASES", str(path))
+    test = runpy.run_path(str(check))["test_membership"]
+    for value in (None, "", "0" * 64):
+        if value is not None:
+            monkeypatch.setenv("ROAM_CASES_SHA256", value)
+        with pytest.raises(AssertionError, match="UNKNOWN"):
+            test()
+    monkeypatch.setenv("ROAM_CASES_SHA256", digest)
+    test()
+    verify(3, "--expected-sha256", "0" * 64, path)
+    assert "RECEIPT_MATCH" in verify(0, path)
+    monkeypatch.delenv("ROAM_CASES_SHA256")
+    path.write_bytes(old + b"\n")
+    verify(3, "--expected-sha256", digest, path)
+    doc["cases"][1]["observed"]["reason"] = "other-rule"
+    current = json.dumps(doc).encode()
+    current_hash = hashlib.sha256(current).hexdigest()
+    path.write_bytes(old)
+    verify(3, "--expected-sha256", current_hash, path)
+    path.write_bytes(current)
+    msg = verify(1, "--expected-sha256", current_hash, path)
+    assert "RECEIPT_MATCH" in msg and "row 2" in msg and "evidence 1" in msg
+    doc["cases"][1]["reference"]["reason"] = "other-rule"
+    path.write_bytes(json.dumps(doc).encode())
+    assert "reference" in verify(3, "--expected-sha256", hashlib.sha256(path.read_bytes()).hexdigest(), path)
+
+
+def test_paired_capture_receipts_before_comparison(comparison, tmp_path):
+    doc, run = comparison
+    _membership_document(doc)
+    digest = hashlib.sha256(json.dumps(doc).encode()).hexdigest()
+    flag = "--expect-capture-sha256"
+    assert run("case-table", flag, digest)["summary"]["capture_receipt"] == "matched"
+    for extra in ("", " ", "0" * 64):
+        rejected = run("case-table", flag, extra, "--emit-test")
+        assert rejected["summary"]["partial_success"] and rejected["summary"]["status"] == "invalid_cases"
+        assert not rejected["rows"] and "regression_test" not in rejected
+        assert rejected["summary"]["capture_receipt"] == ("mismatch" if len(extra) == 64 else "invalid")
+    assert run("case-table", "--require-receipt")["summary"]["partial_success"]
+    mismatch = run("case-table", "--counts-only", flag, "a" * 64)
+    assert mismatch["summary"]["partial_success"] and mismatch["summary"]["capture_receipt"] == "mismatch"
+    assert "private" not in json.dumps(mismatch) and "a" * 64 not in json.dumps(mismatch)
+    counts = run("case-table", "--counts-only", flag, digest)
+    assert counts["summary"]["capture_receipt"] == "matched" and digest not in json.dumps(counts)
+    raw, args = _runner_files(tmp_path, doc)
+    joined = run("case-table", *args, "--emit-test", "--require-receipt", raw=raw)
+    expected = hashlib.sha256(
+        json.dumps(joined["joined_cases"], ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+    assert joined["handover"]["capture_sha256"] == expected
+    assert joined["handover"]["serialization"] == "joined_compact_utf8"
+    assert joined["regression_test"] == run("case-table", "--emit-test", "--require-receipt")["regression_test"]
+    assert run("case-table", *args, flag, expected, raw=raw)["summary"]["capture_receipt"] == "matched"
+    for wrong in (joined["runner_results"]["observed"]["sha256"], joined["runner_results"]["plan_sha256"]):
+        assert run("case-table", *args, flag, wrong, raw=raw)["summary"]["partial_success"]
+
+
+def test_strict_handover_persists_across_runner_refresh(comparison, tmp_path, monkeypatch):
+    import runpy
+
+    doc, run = comparison
+    _decision_document(doc)
+    doc["reference"] = "Agreed Δ"
+    monkeypatch.delenv("ROAM_CASES_SHA256", raising=False)
+    raw, args = _runner_files(tmp_path, doc)
+    reply = run("case-table", *args, "--emit-test", "--require-receipt", raw=raw)
+    script = tmp_path / "test_handoff.py"
+    script.write_text(reply["regression_test"], encoding="utf-8")
+    evaluate = runpy.run_path(str(script))["evaluate"]
+    path = tmp_path / "joined.json"
+
+    def replay(data):
+        path.write_bytes(
+            json.dumps(data["joined_cases"], ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+        )
+        return evaluate(path, data["handover"]["capture_sha256"])
+
+    assert replay(reply) == 3
+    for row in doc["cases"]:
+        row["observed"] = row["reference"].copy()
+    raw, args = _runner_files(tmp_path, doc)
+    newer = run("case-table", *args, "--emit-test", "--require-receipt", raw=raw)
+    assert replay(newer) == 0
+    with pytest.raises(ValueError, match="receipt mismatch"):
+        evaluate(path, reply["handover"]["capture_sha256"])
+    for change, reason in [
+        (lambda: doc["cases"][0]["inputs"].update(extra=99), "changed inputs"),
+        (lambda: doc.update(reference="another rule"), "changed scope"),
+        (lambda: doc["cases"].pop(), "changed population"),
+    ]:
+        change()
+        path.write_bytes(json.dumps(doc).encode())
+        with pytest.raises(ValueError, match=reason):
+            evaluate(path, hashlib.sha256(path.read_bytes()).hexdigest())
+
+
+def test_handover_status_checks_the_reviewed_contract_without_details(comparison, tmp_path, cli_runner):
+    doc, run = comparison
+    _decision_document(doc)
+    for row in doc["cases"]:
+        row["observed"] = row["reference"].copy()
+    baseline = run("case-table", "--emit-test", "--require-receipt")
+    approved = hashlib.sha256(baseline["regression_test"].encode()).hexdigest()
+    assert baseline["handover"]["checker_sha256"] == approved
+    path = tmp_path / "private-case.json"
+
+    def review(decision, *extra, pin=approved, capture=None):
+        raw = json.dumps(doc).encode()
+        path.write_bytes(raw)
+        digest = hashlib.sha256(raw).hexdigest() if capture is None else capture
+        args = ["case-table", doc["target"], "--cases", str(path), "--handover-status", pin]
+        if digest:
+            args.extend(["--expect-capture-sha256", digest])
+        result = invoke_cli(cli_runner, [*args, *extra], json_mode=True)
+        assert result.exit_code == {"satisfied": 0, "different": 5, "unknown": 6}[decision], result.stdout
+        out = json.loads(result.stdout)
+        assert set(out) == {"command", "schema", "schema_version", "_meta", "summary"}
+        assert set(out["_meta"]) == {"cacheable", "cache_ttl_s"}
+        assert not out["_meta"]["cacheable"]
+        summary = out["summary"]
+        assert set(summary) == {"mode", "status", "decision", "next_action", "partial_success", "verdict"}
+        assert summary["mode"] == "handover_status" and summary["decision"] == decision
+        assert summary["partial_success"] is (decision == "unknown")
+        assert (
+            summary["next_action"]
+            == {"satisfied": "record_comparison", "different": "review_locally", "unknown": "recover_evidence"}[
+                decision
+            ]
+        )
+        for marker in (doc["target"], "archive.prg", "private-", "expected-rule", "tenant", approved, digest):
+            if marker:
+                assert marker not in result.stdout + result.stderr
+        return out
+
+    ok = review("satisfied", pin=approved.upper())
+    doc["cases"].reverse()
+    assert review("satisfied") == ok
+    before = hashlib.sha256(json.dumps(doc).encode()).hexdigest()
+    doc["cases"][0]["observed"]["reason"] = "changed"
+    review("different")  # Evidence changed while the Boolean stayed fixed.
+    unknown = review("unknown", capture=before)
+    assert review("unknown", capture="") == unknown
+    assert review("unknown", pin="") == unknown
+    assert review("unknown", pin="a" * 64) == unknown
+    assert review("unknown", "--emit-test") == unknown
+    assert review("unknown", "--counts-only") == unknown
+    doc["cases"][0]["reference"]["reason"] = "changed"
+    assert review("unknown") == unknown  # A newly consistent reference still needs approval.
+    del doc["cases"][0]["observed"]
+    assert review("unknown") == unknown
+
+
+def test_handover_status_respects_covers_and_stale_index(comparison, monkeypatch):
+    from pathlib import Path
+
+    doc, run = comparison
+    _membership_document(doc)
+    doc["cases"][0]["observed"] = True
+    args = (
+        "--handover-status",
+        run("case-table", "--emit-test", "--require-receipt")["handover"]["checker_sha256"],
+        "--expect-capture-sha256",
+        hashlib.sha256(json.dumps(doc).encode()).hexdigest(),
+    )
+    # Extra positives are allowed by covers.
+    assert run("case-table", *args)["summary"]["decision"] == "satisfied"
+    Path("rates.py").write_text("rate = 9\n", encoding="utf-8")
+    for refuse in ("0", "1"):
+        monkeypatch.setenv("ROAM_REFUSE_STALE_INDEX", refuse)
+        reply = run("case-table", *args)
+        assert reply["summary"]["decision"] == "unknown"
+        assert "rates.py" not in json.dumps(reply)
+
+
+def test_handover_status_on_joined_results(comparison, tmp_path):
+    doc, run = comparison
+    _decision_document(doc)
+    raw, args = _runner_files(tmp_path, doc)
+    baseline = run("case-table", *args, "--emit-test", "--require-receipt", raw=raw)["handover"]
+    opts = ("--handover-status", baseline["checker_sha256"], "--expect-capture-sha256", baseline["capture_sha256"])
+    result = run("case-table", *args, *opts, raw=raw)
+    assert result["summary"]["decision"] == "different"
+    assert "joined_cases" not in result and "counts" not in result
+    assert "expected-rule" not in json.dumps(result)
+    raw, args = _runner_files(tmp_path, doc, drop={("observed", doc["cases"][0]["id"])})
+    incomplete = run("case-table", *args, *opts, raw=raw)
+    assert incomplete["summary"]["decision"] == "unknown"
+
+
+def test_mcp_handover_status_uses_current_capture(comparison, tmp_path):
+    from roam import mcp_server
+
+    doc, run = comparison
+    _membership_document(doc)
+    strict = run("case-table", "--emit-test", "--require-receipt")
+    path = tmp_path / "operator-only.json"
+    raw = json.dumps(doc).encode()
+    path.write_bytes(raw)
+    opts = dict(
+        symbol=doc["target"],
+        cases=str(path),
+        handover_status=hashlib.sha256(strict["regression_test"].encode()).hexdigest(),
+        expect_capture_sha256=hashlib.sha256(raw).hexdigest(),
+    )
+    first = mcp_server.case_table_tool(**opts)
+    assert first["summary"]["decision"] == "different"
+    path.write_bytes(raw + b" ")
+    second = mcp_server.case_table_tool(**opts)
+    assert second["summary"]["decision"] == "unknown" and second["summary"]["partial_success"]
+    for result in (first, second):
+        assert not ({"counts", "rows", "cases", "handover", "regression_test"} & result.keys())
+        assert all(value not in json.dumps(result) for value in opts.values())
+
+
+def test_mcp_handover_rechecks_same_path(comparison, tmp_path):
+    from roam import mcp_server
+
+    doc, _ = comparison
+    _membership_document(doc)
+    path = tmp_path / "cases.json"
+    raw = json.dumps(doc).encode()
+    path.write_bytes(raw)
+    kwargs = dict(
+        symbol=doc["target"],
+        cases=str(path),
+        emit_test=True,
+        require_receipt=True,
+        expect_capture_sha256=hashlib.sha256(raw).hexdigest(),
+    )
+    reply = mcp_server.case_table_tool(**kwargs)
+    assert reply["summary"]["capture_receipt"] == "matched"
+    assert reply["handover"]["receipt_required"]
+    assert reply["regression_test"]
+    path.write_bytes(raw + b"\n")
+    stale = mcp_server.case_table_tool(**kwargs)
+    assert stale["summary"]["partial_success"] and "regression_test" not in stale
+    assert stale["isError"] and stale["summary"]["capture_receipt"] == "mismatch"
 
 
 def test_membership_emits_independent_executable_test(comparison, tmp_path):
@@ -494,6 +985,7 @@ def test_membership_emits_independent_executable_test(comparison, tmp_path):
     doc["cases"][-1]["observed"] = True
     replay(0)
     replay(3, raw='{"cases":[], "cases":[]}')
+    replay(3, raw='{"cases":0e999999999999999999999}')
     doc["cases"][0]["reference"] = True
     replay(3)
     doc["cases"][0]["reference"] = False
@@ -570,6 +1062,70 @@ def test_membership_does_not_infer_integer_or_null_flags(comparison):
     assert run("case-table")["membership_report"]["population"] == 4
     doc["cases"][1]["inputs"]["code"] = "1"
     assert run("case-table")["summary"]["status"] == "invalid_cases"
+
+
+def test_sequence_witnesses_keep_order_multiplicity_and_typed_rows_separate(comparison):
+    doc, run = comparison
+    doc["task"] = "groupby"
+    a, b = {"id": 5, "amount": 10}, {"amount": 20, "id": 5}
+    pairs = [
+        ([a, b], [b, a]),  # order only
+        ([a, a, b], [a, b, b]),  # same distinct values and length
+        ([a, b], [a]),  # one conflicting payload disappeared
+        ([a, a], [a]),  # exact duplicate collapsed
+        ([True, 1, None], [1, 1, None]),  # Python equality would conceal the substitution
+        ([], []),
+        ([a], [{"amount": 10, "id": 5}]),
+        ([], None),  # present JSON null is a different output type
+        ("ok", "ok"),  # scalar pairs do not enter the sequence denominator
+    ]
+    doc["cases"] = [
+        {"id": f"private-{i}", "inputs": {"index": i}, "reference": left, "observed": right}
+        for i, (left, right) in enumerate(pairs)
+    ] + [{"id": "missing", "inputs": {"index": 10}, "reference": []}]
+    for command in ("algo", "math", "case-table", "fingerprint"):
+        output = run(command)
+        assert output["summary"]["differences"] == 6 and output["summary"]["missing"] == 1
+        report = output["sequence_report"]
+        expected = {
+            "compared": 7,
+            "equal": 2,
+            "order_only": 1,
+            "multiplicity_only": 2,
+            "different_values": 2,
+            "type_mismatch": 1,
+            "same_length_differences": 3,
+            "missing_occurrences": 4,
+            "extra_occurrences": 2,
+        }
+        assert report["counts"] == expected
+        assert report["witnesses"]["order_only"]["id"] == "private-0"
+        assert report["witnesses"]["multiplicity_only"] == {
+            "id": "private-1",
+            "first_difference": 1,
+            "reference_length": 3,
+            "observed_length": 3,
+            "missing_occurrences": 1,
+            "extra_occurrences": 1,
+        }
+        assert report["witnesses"]["different_values"]["id"] == "private-2"
+        assert "order only" in output["summary"]["verdict"]
+        compact = run(command, "--counts-only")
+        assert compact["counts"]["sequences"] == expected
+        assert compact["summary"]["partial_success"]
+        assert "private-" not in json.dumps(compact) and "amount" not in json.dumps(compact)
+
+
+def test_sequence_counts_include_late_witness_beyond_full_limit(comparison):
+    doc, run = comparison
+    doc["cases"] = [
+        {"id": f"k{i}", "inputs": {"i": i}, "reference": [0, False], "observed": [0, False]} for i in range(4096)
+    ]
+    doc["cases"][-1]["observed"].reverse()
+    result = run("algo", "--counts-only")
+    assert result["counts"]["sequences"]["order_only"] == 1
+    assert result["counts"]["sequences"]["equal"] == 4095
+    assert result["summary"]["differences"] == 1
 
 
 def test_counts_only_discloses_aggregate_evidence_and_no_case_details(comparison):
@@ -746,6 +1302,7 @@ def test_translation_plan_reuses_answers_and_preserves_unknowns(comparison, monk
     assert plan["unresolved"] == [["observed", "twin"]]
     assert plan["challenge_ids"] == ["miss", "near"] and plan["tied_to_observed"] == 1
     assert plan["separable_pairs"] == 5 and plan["tied_pairs"] == 1
+    assert "1 pair still tied" in report["summary"]["verdict"]
     assert plan["status"] == "needs_reference"
     assert report["rows"][0]["id"] == "miss"
     doc["cases"].reverse()
@@ -989,7 +1546,10 @@ def test_translation_plan_challenges_observed_with_one_combined_input(comparison
         "first": {"a": 1, "b": 0, "c": 1},
         "second": {"a": 0, "b": 1, "c": 1},
     }
-    plan = run("fingerprint")["translation_plan"]
+    reply = run("fingerprint")
+    plan = reply["translation_plan"]
+    assert "2 checks separate 3 pairs" in reply["summary"]["verdict"]
+    assert "1 check challenges the current result" in reply["summary"]["verdict"]
     assert plan["minimum"] == 2 and plan["selected_ids"] == ["c", "a"]
     assert plan["challenge_minimum"] == 1 and plan["challenge_ids"] == ["c"]
     assert run("algo", "--counts-only")["counts"]["translations"]["challenge_minimum"] == 1

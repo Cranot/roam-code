@@ -165,6 +165,8 @@ def test_trace_max_hops_explicit(cli_runner, long_chain_project, monkeypatch):
     assert oob_data["summary"]["paths"] == 0
     # max_hops echoed back in the envelope.
     assert oob_data["summary"].get("max_hops") == 3
+    assert oob_data["summary"]["edge_count"] is oob_data["edge_count"] is None
+    assert oob_data["summary"]["hops"] == 0
 
 
 def test_trace_no_path_clean_envelope(cli_runner, disconnected_project, monkeypatch):
@@ -194,3 +196,23 @@ def test_trace_no_path_clean_envelope(cli_runner, disconnected_project, monkeypa
     assert "alpha" in summary["verdict"] and "beta" in summary["verdict"]
     # paths key is present even on failure (empty list, not missing).
     assert data.get("paths") == []
+
+
+@pytest.mark.parametrize(("target", "edges"), [("f1", 1), ("f2", 2)])
+def test_trace_reports_edges_in_budget_units(cli_runner, long_chain_project, monkeypatch, target, edges):
+    monkeypatch.chdir(long_chain_project)
+    args = ["trace", "f0", target, "--max-hops", str(edges)]
+    data = parse_json_output(invoke_cli(cli_runner, args, cwd=long_chain_project, json_mode=True), "trace")
+    summary = data["summary"]
+    unit = f"{edges} edge" + ("s" if edges != 1 else "")
+    assert unit in summary["verdict"]
+    assert summary["edge_count"] == data["edge_count"] == edges
+    assert summary["hops"] == data["hops"] == len(data["path"]) == edges + 1
+    assert summary["hops_definition"] == "path_node_count"
+    assert unit in data["agent_contract"]["facts"]
+    for path in data["paths"]:
+        assert path["edge_count"] == path["hops"] - 1 == len(path["path"]) - 1
+        assert path["edge_count"] <= summary["max_hops"]
+    text = invoke_cli(cli_runner, args, cwd=long_chain_project).stdout
+    assert summary["verdict"] in text
+    assert f"Path ({unit}," in text

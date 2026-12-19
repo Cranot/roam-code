@@ -7,7 +7,7 @@ FROM python:3.12-slim-trixie@sha256:78387bc3881b8273120a12ebe6c1ab22b018ccc2c9ad
 
 # OCI image labels — visible in registries, support tooling, scanners.
 LABEL org.opencontainers.image.title="roam-code" \
-      org.opencontainers.image.description="Architectural sight for AI coding agents — local code graph, MCP server, 28 languages." \
+      org.opencontainers.image.description="Local code intelligence for coding agents. Trace dependencies, explore algorithm choices and review changes with the CLI and MCP server." \
       org.opencontainers.image.source="https://github.com/Cranot/roam-code" \
       org.opencontainers.image.documentation="https://roam-code.com/docs/" \
       org.opencontainers.image.licenses="Apache-2.0" \

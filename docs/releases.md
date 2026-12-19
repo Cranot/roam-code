@@ -181,3 +181,41 @@ under ignored `internal/`, not in public documentation.
 Container publication has its own [hold and opt-in](containers.md).
 A skipped container job means not published. A package upload does not establish
 image security, a public image, website deployment, or every supported transport.
+
+## Check the MCP Registry package
+
+Use the [PyPI ownership instructions](https://modelcontextprotocol.io/registry/package-types)
+and the [GitHub namespace rules](https://modelcontextprotocol.io/registry/authentication).
+Keep the GitHub owner's spelling in `server.json` and the README ownership
+comment. Validate the manifest against its [declared schema](https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json).
+A schema check alone cannot tell whether a client can start the package.
+
+Before release, run the distribution manifest tests. The installed-wheel CI
+job uses the locked MCP extra and test runner in a fresh environment outside
+the checkout. It checks both executables, the built README marker and a real
+stdio initialization and tool listing. The package pin can still point at an
+earlier release during this step.
+
+After the new wheel is on PyPI and install pins have caught up, run these
+from a reviewed checkout in the development environment with uvx on PATH.
+Run each step only after the previous one succeeds.
+
+```bash
+python scripts/check_install_targets.py --network
+python scripts/check_install_targets.py --mcp-metadata --json
+ROAM_TEST_UVX_MCP=pypi python -m pytest -q tests/test_distribution_manifests.py::test_registry_uvx_launch
+```
+
+The metadata check reads GitHub and PyPI. It compares project and package
+versions, ownership, the MCP extra and availability of a wheel. Exit 1 means
+a mismatch and exit 2 means the check could not establish the answer.
+The opt-in test downloads and runs the pinned package in a fresh uv cache.
+It assembles the arguments in [VS Code's order](https://github.com/microsoft/vscode/blob/4689225ffc257761d749d79f21ab11bc201f4a65/src/vs/platform/mcp/common/mcpManagementService.ts#L116-L200).
+For a rehearsal, replace `pypi` with the path to a local simple index
+containing `roam-code/index.html` and the reviewed wheel. Other dependencies
+can still come from PyPI. Record the source of the package with the result.
+
+Before submitting a listing, test in the intended editor. Open an unindexed
+disposable project, check the missing-index message, run the suggested
+command in that project and verify a known symbol and a missing one.
+These checks leave registry authentication and publication separate.

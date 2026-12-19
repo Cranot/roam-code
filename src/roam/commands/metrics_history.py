@@ -61,7 +61,9 @@ from roam.quality.health_score import (
 # Java/C# type owners can change graph-derived metrics on unchanged source.
 # Version 8: plain Python from-imports bind calls and callbacks to their
 # module instead of a different definition with the same spelling.
-SNAPSHOT_METRICS_VERSION = 8
+# Version 9: Python member and callback ownership and workflow job ranges
+# can change graph-derived metrics without a source change.
+SNAPSHOT_METRICS_VERSION = 9
 
 # Rows written before the column existed carry NULL. Every consumer resolves
 # NULL to this value rather than guessing, so "no stamp" is a definite old

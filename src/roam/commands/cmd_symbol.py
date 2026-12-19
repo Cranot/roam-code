@@ -12,7 +12,7 @@ from __future__ import annotations
 import click
 
 from roam.capability import roam_capability
-from roam.commands.resolve import ensure_index, find_symbol, symbol_not_found
+from roam.commands.resolve import ensure_index, find_symbol, symbol_ambiguity, symbol_not_found
 from roam.db.connection import open_db
 from roam.db.queries import (
     CALLEES_OF,
@@ -93,7 +93,10 @@ def symbol(ctx, name, full):
     ensure_index()
 
     with open_db(readonly=True) as conn:
-        s = find_symbol(conn, name)
+        s = find_symbol(conn, name, scoped_candidates=True)
+        if s and "_scoped_candidates" in s:
+            click.echo(symbol_ambiguity("symbol", name, s, json_mode=json_mode))
+            return
 
         if s is None:
             # W1272 — Pattern-2c Convention (c): unresolved exits 0 with a

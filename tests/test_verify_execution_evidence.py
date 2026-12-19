@@ -42,6 +42,76 @@ def test_successful_process_without_executed_tests_is_incomplete(project, monkey
     assert result["available"] is False
 
 
+@pytest.mark.parametrize("exclude", ["-k other", "-m smoke"])
+def test_selected_file_cannot_borrow_a_pass_from_project_addopts(project, exclude):
+    (project / "test_app.py").write_text("def test_app():\n    assert False\n", encoding="utf-8")
+    (project / "test_other.py").write_text(
+        "import pytest\n@pytest.mark.smoke\ndef test_other():\n    assert True\n", encoding="utf-8"
+    )
+    (project / "pytest.ini").write_text(
+        f"[pytest]\naddopts = test_other.py {exclude}\nmarkers = smoke\n", encoding="utf-8"
+    )
+    (project / ".gitignore").write_text(".roam/\n", encoding="utf-8")
+    git_init(project)
+    output, code = index_in_process(project)
+    assert code == 0, output
+    result = invoke_cli(CliRunner(), ["verify", "--checks", "tests", "test_app.py"], cwd=project, json_mode=True)
+    envelope = json.loads(result.stdout)
+    tests = envelope["categories"]["tests"]
+    assert tests["test_execution"]["passed"] == 1
+    assert result.exit_code == 5, result.output
+    assert envelope["summary"]["verification_complete"] is False
+    assert tests["partial_success"] is True
+    assert tests["test_execution"]["targets_without_pass"] == ["test_app.py"]
+
+
+def test_target_files_need_individual_passes_even_with_same_basename(project, monkeypatch):
+    monkeypatch.setenv("PYTEST_ADDOPTS", "--import-mode=importlib")
+    for folder, body in (("a", "assert True"), ("b", "import pytest; pytest.skip()")):
+        (project / folder).mkdir()
+        (project / folder / "test_app.py").write_text(f"def test_app():\n    {body}\n", encoding="utf-8")
+    result = cmd_verify._run_impacted_pytest(["a/test_app.py", "b/test_app.py"], project, 20)
+    assert result["test_execution"]["passed"] == result["test_execution"]["skipped"] == 1
+    assert result["score"] == 0
+    assert result["partial_success"] is True
+    assert result["test_execution"]["targets_without_pass"] == ["b/test_app.py"]
+
+
+def test_nested_pytest_root_binds_parameterized_and_inherited_test_to_collecting_file(project):
+    service = project / "service"
+    service.mkdir()
+    (service / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
+    (service / "base.py").write_text(
+        "import pytest\nclass Base:\n    @pytest.mark.parametrize('n', [1, 2])\n    def test_app(self, n):\n        assert n\n",
+        encoding="utf-8",
+    )
+    (service / "test_app.py").write_text("from base import Base\nclass TestApp(Base): pass\n", encoding="utf-8")
+    result = cmd_verify._run_impacted_pytest(["service/test_app.py"], project, 20)
+    assert result["score"] == 100, result
+    assert result["test_execution"]["passed"] == 2
+    assert result["test_execution"]["targets_without_pass"] == []
+
+
+@pytest.mark.parametrize("data", [None, b"", b"\x02", b"\x01\x01"])
+def test_missing_or_malformed_target_evidence_blocks_a_valid_passing_report(project, monkeypatch, data):
+    def run(argv, **kwargs):
+        report = Path(argv[argv.index("--junitxml") + 1])
+        report.write_text(
+            '<testsuite tests="1" failures="0" errors="0" skipped="0"><testcase/></testsuite>', encoding="utf-8"
+        )
+        if data is not None:
+            report.with_name("targets.bin").write_bytes(data)
+        result = subprocess.CompletedProcess(argv, 0, "1 passed", "")
+        result.roam_process = {"state": "completed", "tree_terminated": True}
+        return result
+
+    monkeypatch.setattr(pytest_evidence, "_run_pytest_process", run)
+    result = cmd_verify._run_impacted_pytest(["test_app.py"], project, 20)
+    assert result["score"] == 0
+    assert result["partial_success"] is True
+    assert result["test_execution"]["state"] == "target_evidence_invalid"
+
+
 def test_actual_passing_execution_remains_complete(project):
     result = cmd_verify._run_impacted_pytest(["test_app.py"], project, 20)
     assert result["score"] == 100, result

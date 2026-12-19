@@ -460,3 +460,64 @@ def test_complexity_persist_no_findings_table_no_crash(tmp_path):
         assert metric_count >= 1, "symbol_metrics read path broke when findings table absent"
     finally:
         os.chdir(old_cwd)
+
+
+def test_suggest_reuses_source_parse_for_fix_hint(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from roam.commands import changed_files
+
+    monkeypatch.chdir(_hotspot_project(tmp_path))
+    runner = CliRunner()
+    assert runner.invoke(cli, ["index"]).exit_code == 0
+    parse = changed_files.parse_source_with_grammar
+    original = (Path("src") / "complex.py").read_bytes()
+    seen = []
+
+    def counted(source, language):
+        # Trial rewrites must still be parsed to check their estimated scores.
+        if source == original:
+            seen.append(language)
+        return parse(source, language)
+
+    monkeypatch.setattr(changed_files, "parse_source_with_grammar", counted)
+    for folder in (Path.cwd(), Path.cwd() / "src"):
+        monkeypatch.chdir(folder)
+        result = runner.invoke(cli, ["--json", "complexity", "--suggest"])
+        assert result.exit_code == 0, result.output
+        values = [entry["value"] for entry in json.loads(result.output)["symbols"]]
+        hotspot = next(value for value in values if value["name"].endswith("messy_dispatcher"))
+        assert hotspot["fix_hint"]["kind"] == "extract"
+        assert hotspot["extraction_hints"]
+        assert len(seen) == 1
+        seen.clear()
+
+
+def test_suggest_failures_preserve_scored_rankings(tmp_path, monkeypatch):
+    from roam.commands import changed_files
+    from roam.index import complexity_extract
+
+    monkeypatch.chdir(_hotspot_project(tmp_path))
+    runner = CliRunner()
+    assert runner.invoke(cli, ["index"]).exit_code == 0
+
+    def broken(*args, **kwargs):
+        raise RuntimeError("unavailable")
+
+    for module, attribute, substitute in (
+        (changed_files, "parse_source_with_grammar", broken),
+        (changed_files, "parse_source_with_grammar", lambda *_: (None, None, None)),
+        (complexity_extract, "suggest_extractions", broken),
+    ):
+        with monkeypatch.context() as patch:
+            patch.setattr(module, attribute, substitute)
+            result = runner.invoke(cli, ["--json", "complexity", "--suggest"])
+        assert result.exit_code == 0, (result.output, result.exception)
+        doc = json.loads(result.output)
+        assert doc["summary"]["partial_success"]
+        assert any(w.startswith("complexity_hint_") for w in doc["warnings_out"])
+        top = doc["symbols"][0]["value"]
+        assert top["name"].endswith("messy_dispatcher")
+        assert top["extraction_hints"] == []
+        if attribute == "suggest_extractions":
+            assert top["fix_hint"]["kind"] == "extract"

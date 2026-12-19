@@ -33,13 +33,16 @@ from __future__ import annotations
 
 import ast
 import hashlib
+import os.path
 import re
 import sqlite3
+from bisect import bisect_left
 from collections import Counter, defaultdict
 from collections import OrderedDict as _OrderedDict
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
+from functools import cached_property
 from pathlib import PurePosixPath
 
 from roam.catalog._shared import is_test_path
@@ -73,6 +76,7 @@ __all__ = [
     "detect_open_without_with",
     "detect_pandas_iterrows",
     "detect_prefix_recount",
+    "detect_window_count",
     "detect_sqlalchemy_lazy",
     "detect_star_import",
     "detect_sync_calls_async_via_graph",
@@ -264,11 +268,9 @@ def _project_root_for_conn(conn: sqlite3.Connection) -> str:
     if not db_path:
         return ""
     # ``.roam/index.db`` → project root is the dir containing ``.roam/``
-    import os.path as _osp
-
-    parent = _osp.dirname(db_path)
-    if _osp.basename(parent) == ".roam":
-        return _osp.dirname(parent)
+    parent = os.path.dirname(db_path)
+    if os.path.basename(parent) == ".roam":
+        return os.path.dirname(parent)
     return parent
 
 
@@ -297,20 +299,22 @@ _SCAN_REPORTS: ContextVar[dict | None] = ContextVar("roam_idiom_scan_reports", d
 def file_text_scan() -> Iterator[dict]:
     """Share raw text across Python and JS idioms until this scan exits."""
     token = _FILE_TEXT_CACHE.set(_OrderedDict())
+    strip_token = _STRIP_CACHE.set(_OrderedDict())
     reports = {}
     report_token = _SCAN_REPORTS.set(reports)
     try:
         yield reports
     finally:
         _SCAN_REPORTS.reset(report_token)
+        _STRIP_CACHE.reset(strip_token)
         _FILE_TEXT_CACHE.reset(token)
 
 
 def _clear_file_text_cache() -> None:
     """Clear the file-text cache. Call from tests that want clean state."""
-    cache = _FILE_TEXT_CACHE.get()
-    if cache is not None:
-        cache.clear()
+    for cache in (_FILE_TEXT_CACHE.get(), _STRIP_CACHE.get()):
+        if cache is not None:
+            cache.clear()
 
 
 class SourceMismatch(ValueError):
@@ -334,13 +338,11 @@ def _file_text(conn: sqlite3.Connection, file_id: int, *, expected_hash: str | N
     path = row[0]
     if not path:
         return None
-    # Resolve project-relative path via the DB's location.
-    root = _project_root_for_conn(conn)
-    if root:
-        import os.path as _osp
+    return _read_source_text(os.path.join(_project_root_for_conn(conn), path), expected_hash)
 
-        if not _osp.isabs(path):
-            path = _osp.join(root, path)
+
+def _read_source_text(path: str, expected_hash: str | None = None) -> str | None:
+    """Share the same path and hash keyed reader for standalone and list-based scans."""
     cache = _FILE_TEXT_CACHE.get()
     key = (path, expected_hash)
     if cache is not None and key in cache:
@@ -379,7 +381,7 @@ _SINGLE_QUOTE_RE = re.compile(r'("(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\')')
 _COMMENT_RE = re.compile(r"#[^\n]*")
 
 
-_STRIP_CACHE: _OrderedDict = _OrderedDict()
+_STRIP_CACHE: ContextVar[_OrderedDict | None] = ContextVar("roam_masked_source", default=None)
 _STRIP_CACHE_MAX = 4096
 
 
@@ -394,18 +396,12 @@ def _strip_strings_and_comments(text: str) -> str:
     """
     if not text:
         return text
-    # Cache key: id() of the original string (CPython gives unique ids
-    # while alive). id() alone is unsafe after GC — a NEW string can be
-    # allocated at a dead string's address (the same aliasing class as
-    # the 2026-07 _FILE_TEXT_CACHE flake) — so the entry stores the
-    # ORIGINAL text object too: holding the reference pins the id while
-    # the entry lives, and the identity check below rejects any entry
-    # that survived from a different (dead) string.
-    key = (id(text), len(text))
-    entry = _STRIP_CACHE.get(key)
-    if entry is not None and entry[0] is text:
-        _STRIP_CACHE.move_to_end(key)
-        return entry[1]
+    # Match the raw reader's lifetime. Long-running hosts must release
+    # both the original and the masked source even when a scan raises.
+    cache = _STRIP_CACHE.get()
+    if cache is not None and text in cache:
+        cache.move_to_end(text)
+        return cache[text]
 
     def _blank_multiline(match: re.Match) -> str:
         # Per-SEGMENT instead of per-character: O(lines) not O(chars).
@@ -420,9 +416,10 @@ def _strip_strings_and_comments(text: str) -> str:
     out = _TRIPLE_QUOTE_RE.sub(_blank_multiline, text)
     out = _SINGLE_QUOTE_RE.sub(_blank_inline, out)
     out = _COMMENT_RE.sub(_blank_inline, out)
-    _STRIP_CACHE[key] = (text, out)
-    if len(_STRIP_CACHE) > _STRIP_CACHE_MAX:
-        _STRIP_CACHE.popitem(last=False)
+    if cache is not None:
+        cache[text] = out
+        if len(cache) > _STRIP_CACHE_MAX:
+            cache.popitem(last=False)
     return out
 
 
@@ -452,14 +449,35 @@ def set_idiom_scope(file_ids) -> None:
     _set_idiom_scope_value(globals(), file_ids)
 
 
+def _idiom_file_rows(conn, languages, scope, *, with_hash=False):
+    """Fetch optional content hashes in the same scoped, batched path query."""
+    placeholders = ",".join("?" for _ in languages)
+    columns = "id, path, hash" if with_hash else "id, path"
+    query = f"SELECT {columns} FROM files WHERE language IN ({placeholders})"
+    if scope is None:
+        return conn.execute(query, languages).fetchall()
+    from roam.db.connection import batched_in
+
+    return batched_in(conn, query + " AND id IN ({ph}) ORDER BY id", sorted(scope), pre=languages)
+
+
+def _idiom_files(conn: sqlite3.Connection, languages: tuple[str, ...], scope: set[int] | None) -> list[tuple[int, str]]:
+    """Restrict the SQL read itself when reviewing a subset of files."""
+    return [(int(row[0]), row[1]) for row in _idiom_file_rows(conn, languages, scope)]
+
+
 def _python_files(conn: sqlite3.Connection) -> list[tuple[int, str]]:
-    """Return ``(file_id, path)`` for every Python file in the index (or only the
-    files in the active ``_SCOPE_FILE_IDS`` when a scope is set)."""
-    rows = conn.execute("SELECT id, path FROM files WHERE language = 'python'").fetchall()
-    out = [(int(r[0]), r[1]) for r in rows]
-    if _SCOPE_FILE_IDS is not None:
-        out = [(fid, p) for fid, p in out if fid in _SCOPE_FILE_IDS]
-    return out
+    return _idiom_files(conn, ("python",), _SCOPE_FILE_IDS)
+
+
+def _python_sources(conn: sqlite3.Connection) -> Iterator[tuple[int, str, str | None]]:
+    """Use paths from this query and resolve the project root once per detector."""
+    files = _python_files(conn)
+    if not files:
+        return
+    root = _project_root_for_conn(conn)
+    for file_id, path in files:
+        yield file_id, path, _read_source_text(os.path.join(root, path)) if path else None
 
 
 def _line_to_symbol(conn: sqlite3.Connection, file_id: int) -> list[tuple[int, int, int, str]]:
@@ -473,6 +491,21 @@ def _line_to_symbol(conn: sqlite3.Connection, file_id: int) -> list[tuple[int, i
             (file_id,),
         ).fetchall()
     ]
+
+
+class _FileSymbols:
+    """Look up owners on the first candidate and reuse even an empty result for that file."""
+
+    def __init__(self, conn: sqlite3.Connection, file_id: int):
+        self.conn = conn
+        self.file_id = file_id
+
+    @cached_property
+    def rows(self) -> list[tuple[int, int, int, str]]:
+        return _line_to_symbol(self.conn, self.file_id)
+
+    def enclosing(self, line: int) -> tuple[int, str] | None:
+        return _enclosing_symbol(line, self.rows)
 
 
 def _enclosing_symbol(line_no: int, sym_index: list[tuple[int, int, int, str]]) -> tuple[int, str] | None:
@@ -523,16 +556,15 @@ def _idiom_finding(
 def detect_mutable_default_arg(conn: sqlite3.Connection) -> list[dict]:
     """Find ``def foo(x=[])`` / ``def foo(d={})`` patterns."""
     findings: list[dict] = []
-    for file_id, path in _python_files(conn):
-        text = _file_text(conn, file_id)
+    for file_id, path, text in _python_sources(conn):
         if text:
             text = _strip_strings_and_comments(text)
         if not text:
             continue
-        sym_index = _line_to_symbol(conn, file_id)
+        sym_index = _FileSymbols(conn, file_id)
         for match in _MUTABLE_DEFAULT_RE.finditer(text):
             line_no = text.count("\n", 0, match.start()) + 1
-            sym = _enclosing_symbol(line_no, sym_index)
+            sym = sym_index.enclosing(line_no)
             if sym is None:
                 continue
             param = match.group(1)
@@ -555,16 +587,14 @@ def detect_mutable_default_arg(conn: sqlite3.Connection) -> list[dict]:
 def detect_bare_except(conn: sqlite3.Connection) -> list[dict]:
     """Find ``except:`` (no exception type)."""
     findings: list[dict] = []
-    for file_id, path in _python_files(conn):
-        text = _file_text(conn, file_id)
-        if text:
-            text = _strip_strings_and_comments(text)
-        if not text:
+    for file_id, path, text in _python_sources(conn):
+        if not text or "except" not in text:
             continue
-        sym_index = _line_to_symbol(conn, file_id)
+        text = _strip_strings_and_comments(text)
+        sym_index = _FileSymbols(conn, file_id)
         for match in _BARE_EXCEPT_RE.finditer(text):
             line_no = text.count("\n", 0, match.start()) + 1
-            sym = _enclosing_symbol(line_no, sym_index)
+            sym = sym_index.enclosing(line_no)
             if sym is None:
                 continue
             findings.append(
@@ -586,16 +616,15 @@ def detect_bare_except(conn: sqlite3.Connection) -> list[dict]:
 def detect_none_eq(conn: sqlite3.Connection) -> list[dict]:
     """Find ``x == None`` / ``x != None``."""
     findings: list[dict] = []
-    for file_id, path in _python_files(conn):
-        text = _file_text(conn, file_id)
+    for file_id, path, text in _python_sources(conn):
         if text:
             text = _strip_strings_and_comments(text)
         if not text:
             continue
-        sym_index = _line_to_symbol(conn, file_id)
+        sym_index = _FileSymbols(conn, file_id)
         for match in _NONE_EQ_RE.finditer(text):
             line_no = text.count("\n", 0, match.start()) + 1
-            sym = _enclosing_symbol(line_no, sym_index)
+            sym = sym_index.enclosing(line_no)
             if sym is None:
                 continue
             op = match.group(1)
@@ -635,7 +664,7 @@ def _logger_fstring_finding(text: str, match, sym_index, path: str) -> dict | No
     if _match_in_doc_or_comment(text, match.start()):
         return None
     line_no = text.count("\n", 0, match.start()) + 1
-    sym = _enclosing_symbol(line_no, sym_index)
+    sym = sym_index.enclosing(line_no)
     if sym is None:
         return None
     return _idiom_finding(
@@ -661,11 +690,10 @@ def detect_logger_fstring(conn: sqlite3.Connection) -> list[dict]:
     documenting ``logger.info(f"...")`` in its own docstring won't self-flag.
     """
     findings: list[dict] = []
-    for file_id, path in _python_files(conn):
-        text = _file_text(conn, file_id)
+    for file_id, path, text in _python_sources(conn):
         if not text:
             continue
-        sym_index = _line_to_symbol(conn, file_id)
+        sym_index = _FileSymbols(conn, file_id)
         for match in _LOGGER_FSTRING_RE.finditer(text):
             f = _logger_fstring_finding(text, match, sym_index, path)
             if f is not None:
@@ -744,23 +772,21 @@ def detect_star_import(conn: sqlite3.Connection) -> list[dict]:
     in ``__init__.py``).
     """
     findings: list[dict] = []
-    for file_id, path in _python_files(conn):
-        text = _file_text(conn, file_id)
-        if text:
-            text = _strip_strings_and_comments(text)
-        if not text:
+    for file_id, path, text in _python_sources(conn):
+        if not text or "*" not in text:
             continue
-        sym_index = _line_to_symbol(conn, file_id)
+        text = _strip_strings_and_comments(text)
+        sym_index = _FileSymbols(conn, file_id)
         for match in _STAR_IMPORT_RE.finditer(text):
             line_no = text.count("\n", 0, match.start()) + 1
-            sym = _enclosing_symbol(line_no, sym_index)
+            sym = sym_index.enclosing(line_no)
             # Star imports are typically at module level — sym may be None
             # (no enclosing fn). Synthesise a module-level handle.
             if sym is None:
                 # Use the first symbol in the file as the anchor
-                if not sym_index:
+                if not sym_index.rows:
                     continue
-                sym = (sym_index[0][0], "<module>")
+                sym = (sym_index.rows[0][0], "<module>")
             findings.append(
                 _idiom_finding(
                     task_id="py-star-import",
@@ -784,16 +810,14 @@ def detect_dict_keys_iter(conn: sqlite3.Connection) -> list[dict]:
     a view and adds a function-call cost on every iteration.
     """
     findings: list[dict] = []
-    for file_id, path in _python_files(conn):
-        text = _file_text(conn, file_id)
-        if text:
-            text = _strip_strings_and_comments(text)
-        if not text:
+    for file_id, path, text in _python_sources(conn):
+        if not text or ".keys(" not in text:
             continue
-        sym_index = _line_to_symbol(conn, file_id)
+        text = _strip_strings_and_comments(text)
+        sym_index = _FileSymbols(conn, file_id)
         for match in _DICT_KEYS_ITER_RE.finditer(text):
             line_no = text.count("\n", 0, match.start()) + 1
-            sym = _enclosing_symbol(line_no, sym_index)
+            sym = sym_index.enclosing(line_no)
             if sym is None:
                 continue
             findings.append(
@@ -825,19 +849,17 @@ def detect_async_with_missing(conn: sqlite3.Connection) -> list[dict]:
         (_ASYNC_OPEN_RE, "aiofiles.open(...)", "async with aiofiles.open(...) as f:"),
         (_HTTPX_CLIENT_RE, "httpx.AsyncClient(...)", "async with httpx.AsyncClient() as client:"),
     ]
-    for file_id, path in _python_files(conn):
-        text = _file_text(conn, file_id)
-        if text:
-            text = _strip_strings_and_comments(text)
-        if not text:
+    for file_id, path, text in _python_sources(conn):
+        if not text or ("aiofiles.open" not in text and "httpx.AsyncClient" not in text):
             continue
-        sym_index = _line_to_symbol(conn, file_id)
+        text = _strip_strings_and_comments(text)
+        sym_index = _FileSymbols(conn, file_id)
         for line_no, line in enumerate(text.splitlines(), 1):
             if "async with " in line:
                 continue
             for pattern, what, fix in patterns:
                 if pattern.search(line):
-                    sym = _enclosing_symbol(line_no, sym_index)
+                    sym = sym_index.enclosing(line_no)
                     if sym is None:
                         continue
                     findings.append(
@@ -863,16 +885,14 @@ def detect_type_eq(conn: sqlite3.Connection) -> list[dict]:
     subclasses. ``isinstance`` is what users almost always want.
     """
     findings: list[dict] = []
-    for file_id, path in _python_files(conn):
-        text = _file_text(conn, file_id)
-        if text:
-            text = _strip_strings_and_comments(text)
-        if not text:
+    for file_id, path, text in _python_sources(conn):
+        if not text or "type(" not in text:
             continue
-        sym_index = _line_to_symbol(conn, file_id)
+        text = _strip_strings_and_comments(text)
+        sym_index = _FileSymbols(conn, file_id)
         for match in _TYPE_EQ_RE.finditer(text):
             line_no = text.count("\n", 0, match.start()) + 1
-            sym = _enclosing_symbol(line_no, sym_index)
+            sym = sym_index.enclosing(line_no)
             if sym is None:
                 continue
             findings.append(
@@ -900,16 +920,15 @@ def detect_pandas_iterrows(conn: sqlite3.Connection) -> list[dict]:
     unavoidable.
     """
     findings: list[dict] = []
-    for file_id, path in _python_files(conn):
-        text = _file_text(conn, file_id)
+    for file_id, path, text in _python_sources(conn):
         if text:
             text = _strip_strings_and_comments(text)
         if not text or "iterrows" not in text:
             continue
-        sym_index = _line_to_symbol(conn, file_id)
+        sym_index = _FileSymbols(conn, file_id)
         for match in _PANDAS_ITERROWS_RE.finditer(text):
             line_no = text.count("\n", 0, match.start()) + 1
-            sym = _enclosing_symbol(line_no, sym_index)
+            sym = sym_index.enclosing(line_no)
             if sym is None:
                 continue
             findings.append(
@@ -959,20 +978,16 @@ def detect_async_not_awaited(conn: sqlite3.Connection) -> list[dict]:
     if not async_names:
         return findings
 
-    # Pre-build a single regex of all async names. For most repos this
-    # is <500 names; well under the regex engine limit.
     if len(async_names) > 1000:
-        # Skip on huge repos — we'd scan every call site of every name.
         return findings
-    # ``(?<![\w.])`` skips dotted attribute access (``rng.sample``,
-    # ``Class.sample``) — those resolve to the attribute owner, not
-    # a roam-indexed bare async function. Only bare ``name(`` calls
-    # are considered. This avoids false positives where a stdlib
-    # method shares a name with a project-internal async function
-    # (caught on ``random.Random.sample`` vs ``_MockContext.sample``).
-    name_pattern = re.compile(
-        r"(?<![\w.])(" + "|".join(re.escape(n) for n in sorted(async_names, key=len, reverse=True)) + r")\s*\(",
-    )
+    # Match each bare call once, independent of how many async names the
+    # index contains. Foreign extractors can supply non-word names. Those
+    # require the original escaped alternatives and boundary semantics.
+    if all(re.fullmatch(r"\w+", name) for name in async_names):
+        name_pattern = re.compile(r"\b(\w+)\s*\(")
+    else:
+        alternatives = "|".join(re.escape(n) for n in sorted(async_names, key=len, reverse=True))
+        name_pattern = re.compile(r"(?<![\w.])(" + alternatives + r")\s*\(")
     safe_prefixes = (
         "await ",
         "asyncio.gather(",
@@ -991,14 +1006,15 @@ def detect_async_not_awaited(conn: sqlite3.Connection) -> list[dict]:
         "def ",
     )
 
-    for file_id, path in _python_files(conn):
-        text = _file_text(conn, file_id)
+    for file_id, path, text in _python_sources(conn):
         if text:
             text = _strip_strings_and_comments(text)
         if not text:
             continue
-        sym_index = _line_to_symbol(conn, file_id)
+        sym_index = _FileSymbols(conn, file_id)
         for match in name_pattern.finditer(text):
+            if match.group(1) not in async_names or (match.start() and text[match.start() - 1] == "."):
+                continue
             # Look at the 80 chars before the match to check for safe prefixes
             # or assignment patterns.
             start = max(0, match.start() - 80)
@@ -1012,7 +1028,7 @@ def detect_async_not_awaited(conn: sqlite3.Connection) -> list[dict]:
             if tail.endswith("="):
                 continue
             line_no = text.count("\n", 0, match.start()) + 1
-            sym = _enclosing_symbol(line_no, sym_index)
+            sym = sym_index.enclosing(line_no)
             if sym is None:
                 continue
             findings.append(
@@ -1041,16 +1057,14 @@ def detect_lambda_in_loop(conn: sqlite3.Connection) -> list[dict]:
     add ``i=i`` default argument or use functools.partial.
     """
     findings: list[dict] = []
-    for file_id, path in _python_files(conn):
-        text = _file_text(conn, file_id)
-        if text:
-            text = _strip_strings_and_comments(text)
-        if not text:
+    for file_id, path, text in _python_sources(conn):
+        if not text or "lambda" not in text:
             continue
-        sym_index = _line_to_symbol(conn, file_id)
+        text = _strip_strings_and_comments(text)
+        sym_index = _FileSymbols(conn, file_id)
         for match in _LAMBDA_IN_LOOP_RE.finditer(text):
             line_no = text.count("\n", 0, match.start()) + 1
-            sym = _enclosing_symbol(line_no, sym_index)
+            sym = sym_index.enclosing(line_no)
             if sym is None:
                 continue
             var = match.group(1)
@@ -1094,8 +1108,7 @@ def detect_django_n1(conn: sqlite3.Connection) -> list[dict]:
       ``.select_related()`` / ``.prefetch_related()``).
     """
     findings: list[dict] = []
-    for file_id, path in _python_files(conn):
-        text = _file_text(conn, file_id)
+    for file_id, path, text in _python_sources(conn):
         if text:
             text = _strip_strings_and_comments(text)
         if not text:
@@ -1107,7 +1120,7 @@ def detect_django_n1(conn: sqlite3.Connection) -> list[dict]:
         has_django_hint = ".objects." in text or "from django" in text or "import django" in text
         if not has_django_hint:
             continue
-        sym_index = _line_to_symbol(conn, file_id)
+        sym_index = _FileSymbols(conn, file_id)
         for match in _DJANGO_ALL_THEN_FOR.finditer(text):
             line_no = text.count("\n", 0, match.start()) + 1
             # Suppress when the queryset chain already eager-loads via
@@ -1119,7 +1132,7 @@ def detect_django_n1(conn: sqlite3.Connection) -> list[dict]:
             chain = text[chain_start : match.start()]
             if "select_related(" in chain or "prefetch_related(" in chain:
                 continue
-            sym = _enclosing_symbol(line_no, sym_index)
+            sym = sym_index.enclosing(line_no)
             if sym is None:
                 continue
             findings.append(
@@ -1154,7 +1167,7 @@ def detect_django_n1(conn: sqlite3.Connection) -> list[dict]:
                     break
             if not in_loop:
                 continue
-            sym = _enclosing_symbol(i, sym_index)
+            sym = sym_index.enclosing(i)
             if sym is None:
                 continue
             findings.append(
@@ -1182,8 +1195,7 @@ def detect_sqlalchemy_lazy(conn: sqlite3.Connection) -> list[dict]:
     is likely a relationship that triggers a lazy SELECT per row.
     """
     findings: list[dict] = []
-    for file_id, path in _python_files(conn):
-        text = _file_text(conn, file_id)
+    for file_id, path, text in _python_sources(conn):
         if text:
             text = _strip_strings_and_comments(text)
         if not text:
@@ -1191,7 +1203,7 @@ def detect_sqlalchemy_lazy(conn: sqlite3.Connection) -> list[dict]:
         # Quick reject: must have at least one relationship() declaration
         if not _SQLALCHEMY_RELATIONSHIP.search(text):
             continue
-        sym_index = _line_to_symbol(conn, file_id)
+        sym_index = _FileSymbols(conn, file_id)
         for match in _SQLALCHEMY_ALL_THEN_DOT.finditer(text):
             line_no = text.count("\n", 0, match.start()) + 1
             # Suppress when the query expression already eager-loads via
@@ -1207,7 +1219,7 @@ def detect_sqlalchemy_lazy(conn: sqlite3.Connection) -> list[dict]:
                 or "subqueryload(" in chain
             ):
                 continue
-            sym = _enclosing_symbol(line_no, sym_index)
+            sym = sym_index.enclosing(line_no)
             if sym is None:
                 continue
             findings.append(
@@ -1236,20 +1248,19 @@ def detect_fastapi_depends(conn: sqlite3.Connection) -> list[dict]:
     agents can discover the dependency graph for FastAPI apps.
     """
     findings: list[dict] = []
-    for file_id, path in _python_files(conn):
-        text = _file_text(conn, file_id)
+    for file_id, path, text in _python_sources(conn):
         if text:
             text = _strip_strings_and_comments(text)
         if not text:
             continue
         if "Depends(" not in text:
             continue
-        sym_index = _line_to_symbol(conn, file_id)
+        sym_index = _FileSymbols(conn, file_id)
         seen: set[tuple[int, str]] = set()
         for match in _FASTAPI_DEPENDS_RE.finditer(text):
             provider = match.group(1)
             line_no = text.count("\n", 0, match.start()) + 1
-            sym = _enclosing_symbol(line_no, sym_index)
+            sym = sym_index.enclosing(line_no)
             if sym is None:
                 continue
             key = (sym[0], provider)
@@ -1291,10 +1302,10 @@ def detect_flask_debug_true(conn: sqlite3.Connection) -> list[dict]:
             continue
         if ".run(" not in text:
             continue
-        sym_index = _line_to_symbol(conn, file_id)
+        sym_index = _FileSymbols(conn, file_id)
         for match in _FLASK_DEBUG_TRUE_RE.finditer(text):
             line_no = text.count("\n", 0, match.start()) + 1
-            sym = _enclosing_symbol(line_no, sym_index)
+            sym = sym_index.enclosing(line_no)
             if sym is None:
                 continue
             findings.append(
@@ -1323,18 +1334,17 @@ def detect_flask_secret_key_literal(conn: sqlite3.Connection) -> list[dict]:
     immediately after ``=``).
     """
     findings: list[dict] = []
-    for file_id, path in _python_files(conn):
-        text = _file_text(conn, file_id)
+    for file_id, path, text in _python_sources(conn):
         if text:
             text = _strip_strings_and_comments(text)
         if not text:
             continue
         if "SECRET_KEY" not in text and "secret_key" not in text:
             continue
-        sym_index = _line_to_symbol(conn, file_id)
+        sym_index = _FileSymbols(conn, file_id)
         for match in _FLASK_SECRET_KEY_LITERAL_RE.finditer(text):
             line_no = text.count("\n", 0, match.start()) + 1
-            sym = _enclosing_symbol(line_no, sym_index)
+            sym = sym_index.enclosing(line_no)
             if sym is None:
                 continue
             findings.append(
@@ -1430,13 +1440,11 @@ def detect_lock_without_with(conn: sqlite3.Connection) -> list[dict]:
     to happen on exception paths.
     """
     findings: list[dict] = []
-    for file_id, path in _python_files(conn):
-        text = _file_text(conn, file_id)
-        if text:
-            text = _strip_strings_and_comments(text)
-        if not text:
+    for file_id, path, text in _python_sources(conn):
+        if not text or ".acquire" not in text:
             continue
-        sym_index = _line_to_symbol(conn, file_id)
+        text = _strip_strings_and_comments(text)
+        sym_index = _FileSymbols(conn, file_id)
         for match in _LOCK_ACQUIRE_RE.finditer(text):
             line_no = text.count("\n", 0, match.start()) + 1
             # Skip if this line is inside a try/with block — heuristic:
@@ -1444,7 +1452,7 @@ def detect_lock_without_with(conn: sqlite3.Connection) -> list[dict]:
             preceding = text[max(0, match.start() - 200) : match.start()]
             if "with " in preceding[-80:] or "try:" in preceding[-200:]:
                 continue
-            sym = _enclosing_symbol(line_no, sym_index)
+            sym = sym_index.enclosing(line_no)
             if sym is None:
                 continue
             var = match.group(1)
@@ -1475,13 +1483,11 @@ def detect_open_without_with(conn: sqlite3.Connection) -> list[dict]:
     need AST parsing. Good enough for the common case.
     """
     findings: list[dict] = []
-    for file_id, path in _python_files(conn):
-        text = _file_text(conn, file_id)
-        if text:
-            text = _strip_strings_and_comments(text)
-        if not text:
+    for file_id, path, text in _python_sources(conn):
+        if not text or "open(" not in text:
             continue
-        sym_index = _line_to_symbol(conn, file_id)
+        text = _strip_strings_and_comments(text)
+        sym_index = _FileSymbols(conn, file_id)
         for ln_no, line in enumerate(text.splitlines(), 1):
             if "open(" not in line:
                 continue
@@ -1494,7 +1500,7 @@ def detect_open_without_with(conn: sqlite3.Connection) -> list[dict]:
                 continue
             if not _OPEN_WITHOUT_WITH_RE.search(stripped):
                 continue
-            sym = _enclosing_symbol(ln_no, sym_index)
+            sym = sym_index.enclosing(ln_no)
             if sym is None:
                 continue
             findings.append(
@@ -1624,11 +1630,10 @@ def detect_regex_alternation_join(conn: sqlite3.Connection) -> list[dict]:
     ``join(["GET","POST"])``-style small constant alternations.
     """
     findings: list[dict] = []
-    for file_id, path in _python_files(conn):
-        text = _file_text(conn, file_id)
+    for file_id, path, text in _python_sources(conn):
         if not text or ('"|"' not in text and "'|'" not in text):
             continue
-        sym_index = None
+        sym_index = _FileSymbols(conn, file_id)
         for m in _PIPE_JOIN_RE.finditer(text):
             start = m.start()
             if "re.compile" not in text[max(0, start - 220) : start]:
@@ -1642,10 +1647,8 @@ def detect_regex_alternation_join(conn: sqlite3.Connection) -> list[dict]:
                 j += 1
             if j >= len(text) or text[j] in "[({\"'":
                 continue  # literal collection / generator-in-parens → not the flaw
-            if sym_index is None:
-                sym_index = _line_to_symbol(conn, file_id)
             line_no = text.count("\n", 0, start) + 1
-            sym = _enclosing_symbol(line_no, sym_index)
+            sym = sym_index.enclosing(line_no)
             if sym is None:
                 continue
             findings.append(
@@ -1676,93 +1679,504 @@ def detect_regex_alternation_join(conn: sqlite3.Connection) -> list[dict]:
 
 # ---- loop-body performance idioms (2026-06-11 wave) -----------------------
 #
-# The regex checks below look for a trigger within a bounded loop body.
-# The queue and prefix scans need loop and receiver evidence from the AST.
-
-_LOOP_PREFIX = r"^(?P<ind>[ \t]*)(?:for|while)\s[^\n]*:\s*\n[\s\S]{0,300}?"
-
-# counts[k] = counts.get(k, 0) + 1  → collections.Counter / defaultdict(int)
-_MANUAL_COUNTER_IN_LOOP_RE = re.compile(
-    _LOOP_PREFIX + r"(?<![\w.])(?P<name>\w+)\[(?P<key>[^\]]+)\]\s*=\s*(?P=name)\.get\((?P=key),\s*0\)\s*\+\s*1",
-    re.MULTILINE,
-)
-# acc = acc + [x]  → acc.append(x) / acc.extend(...)  (quadratic rebuild)
-_LIST_REASSIGN_CONCAT_IN_LOOP_RE = re.compile(
-    _LOOP_PREFIX + r"(?<![\w.])(?P<name>\w+)\s*=\s*(?P=name)\s*\+\s*\[",
-    re.MULTILINE,
-)
-# acc.append(x) ... acc.sort() / sorted(acc) in the SAME loop body
-# (sorting a fresh per-iteration collection is fine; sorting the
-# accumulator every pass is O(n^2 log n) → bisect.insort / one sort after)
-_APPEND_THEN_SORT_IN_LOOP_RE = re.compile(
-    _LOOP_PREFIX
-    + r"(?<![\w.])(?P<name>\w+)\.append\([^\n]*\)[\s\S]{0,200}?(?:(?<![\w.])(?P=name)\.sort\(|sorted\(\s*(?P=name)\b)",
-    re.MULTILINE,
-)
-# copy.deepcopy(...) per iteration — often hoistable or shallow-copyable
-_DEEPCOPY_IN_LOOP_RE = re.compile(
-    _LOOP_PREFIX + r"\bdeepcopy\(",
-    re.MULTILINE,
-)
-# pd.concat / np.concatenate / np.vstack per iteration — quadratic copying;
-# collect parts in a list and concat ONCE after the loop
-_FRAME_CONCAT_IN_LOOP_RE = re.compile(
-    _LOOP_PREFIX + r"\b(?:pd\.concat|np\.concatenate|np\.vstack|np\.hstack)\(",
-    re.MULTILINE,
-)
+# Cheap lexical gates decide which files merit parsing. Only the AST establishes
+# repeated work. No source window or indentation test can establish loop scope.
+_POSSIBLE_INCREMENT = re.compile(r",\s*0\s*\)\s*\+\s*1\b")
+_POSSIBLE_CONCAT = re.compile(r"(?m)^[ \t]*(\w+)\s*=\s*\1\s*\+\s*\[")
+_POSSIBLE_APPEND = re.compile(r"\b(\w+)\s*\.\s*append\b")
+_POSSIBLE_SORT = re.compile(r"\b(\w+)\s*\.\s*sort\b|(?:^|[=;])[\s(]*sorted\s*\(\s*(\w+)")
+_POSSIBLE_COPY_IMPORT = re.compile(r"\b(?:from\s+copy\s+import|import\b[^\n]*\bcopy\b)")
+_POSSIBLE_FRAME_IMPORT = re.compile(r"\b(?:from\s+(?:numpy|pandas)\s+import|import\b[^\n]*\b(?:numpy|pandas)\b)")
 
 
-def _detect_loop_idiom(
-    conn: sqlite3.Connection,
-    regex: "re.Pattern[str]",
-    *,
-    task_id: str,
-    detected_way: str,
-    reason: str,
-    fix: str,
-    confidence: str,
-) -> list[dict]:
-    """Shared scan for the loop-body performance idioms above. The reason/fix
-    strings may reference ``{name}`` — replaced with the first capture group
-    (the accumulator/collection variable) when the regex has one."""
-    findings: list[dict] = []
-    for file_id, path in _python_files(conn):
-        text = _file_text(conn, file_id)
-        if text:
-            text = _strip_strings_and_comments(text)
-        if not text:
-            continue
-        sym_index = _line_to_symbol(conn, file_id)
-        for match in regex.finditer(text):
-            # Indent guard: the trigger must sit INSIDE the loop body. The
-            # window regex alone also matches code AFTER the loop (dogfood
-            # 2026-06-11: 'append in loop, sort once after' — the correct
-            # idiom — accounted for most sort-in-loop hits). Compare the
-            # trigger line's indentation with the loop header's.
-            header_indent = len(match.group("ind") or "")
-            line_start = text.rfind("\n", 0, match.end() - 1) + 1
-            trigger_line = text[line_start : match.end()]
-            trigger_indent = len(trigger_line) - len(trigger_line.lstrip(" \t"))
-            if trigger_indent <= header_indent:
+def _possible_repeated_work(text, task):
+    """Return candidate lines in order. An import can affect any function, represented by line 0."""
+    if "for" not in text and "while" not in text:
+        return []
+    if task == "py-sort-in-loop":
+        if "append" not in text or "sort" not in text:
+            return []
+        numbers = []
+        appended = defaultdict(set)
+        lines = text.split("\n")
+        for i, line in enumerate(lines, 1):
+            stripped = line.lstrip(" \t")
+            indent = len(line) - len(stripped)
+            if appended and stripped.startswith(("for ", "if ", "def ", "class ", "try:", "with ", "else:", "while ")):
+                # A shallower suite boundary separates any deeper direct statements.
+                for depth in tuple(appended):
+                    if depth > indent:
+                        del appended[depth]
+            if "append" not in line and "sort" not in line:
                 continue
-            line_no = text.count("\n", 0, match.end()) + 1
-            sym = _enclosing_symbol(line_no, sym_index)
-            if sym is None:
+            if "append" in line:
+                appended[indent].update(_POSSIBLE_APPEND.findall(line))
+            if "sort" in line and appended.get(indent):
+                if line.rstrip().endswith("sorted(") and i < len(lines):
+                    line += lines[i]
+                if any((name or arg) in appended[indent] for name, arg in _POSSIBLE_SORT.findall(line)):
+                    numbers.append(i)
+        return numbers
+    if task == "py-deepcopy-in-loop":
+        return [0] if "deepcopy" in text and _POSSIBLE_COPY_IMPORT.search(text) else []
+    if task == "py-frame-concat-in-loop":
+        if "numpy" not in text and "pandas" not in text:
+            return []
+        return [0] if ("concat" in text or "stack" in text) and _POSSIBLE_FRAME_IMPORT.search(text) else []
+    if task == "py-window-count":
+        if "sorted" not in text or "<" not in text:
+            return []
+        pattern = re.compile(r"\bsum\s*\(\s*1\s+for\b")
+    elif task == "py-manual-counter":
+        if "get" not in text:
+            return []
+        pattern = _POSSIBLE_INCREMENT
+    else:
+        if "+" not in text or not re.search(r"\+\s*\[", text):
+            return []
+        pattern = _POSSIBLE_CONCAT
+    numbers = []
+    line, previous = 1, 0
+    for hit in pattern.finditer(text):
+        line += text.count("\n", previous, hit.start())
+        numbers.append(line)
+        previous = hit.start()
+    return numbers
+
+
+def _candidate_functions(tree, lines):
+    pending = [tree]
+    while pending:
+        node = pending.pop()
+        if lines[0] and isinstance(node, ast.stmt):
+            pos = bisect_left(lines, node.lineno)
+            if pos == len(lines) or lines[pos] > node.end_lineno:
                 continue
-            name = match.group("name") if "name" in regex.groupindex else ""
-            findings.append(
-                _idiom_finding(
-                    task_id=task_id,
-                    detected_way=detected_way,
-                    symbol_id=sym[0],
-                    symbol_name=sym[1],
-                    file_path=path,
-                    line_no=line_no,
-                    reason=reason.format(name=name),
-                    confidence=confidence,
-                    fix=fix.format(name=name),
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            yield node
+        if not isinstance(node, ast.expr):
+            pending.extend(ast.iter_child_nodes(node))
+
+
+def _simple_assignment(node):
+    if isinstance(node, ast.Assign) and len(node.targets) == 1:
+        return node.targets[0], node.value
+    if isinstance(node, ast.AnnAssign):
+        return node.target, node.value
+    return None, None
+
+
+def _counter_receiver(target, value):
+    """Match the same simple key and exact integer constants, including row['kind']."""
+    if not (isinstance(target, ast.Subscript) and isinstance(target.value, ast.Name)):
+        return None
+    key = target.slice
+    if not (
+        isinstance(key, ast.Name)
+        or (isinstance(key, ast.Subscript) and isinstance(key.value, ast.Name) and isinstance(key.slice, ast.Constant))
+    ):
+        return None
+    if not (isinstance(value, ast.BinOp) and isinstance(value.op, ast.Add)):
+        return None
+    get, step = value.left, value.right
+    if (
+        isinstance(get, ast.Call)
+        and not get.keywords
+        and len(get.args) == 2
+        and isinstance(get.func, ast.Attribute)
+        and get.func.attr == "get"
+        and isinstance(get.func.value, ast.Name)
+        and get.func.value.id == target.value.id
+        and ast.dump(get.args[0]) == ast.dump(key)
+        and isinstance(get.args[1], ast.Constant)
+        and type(get.args[1].value) is int
+        and get.args[1].value == 0
+        and isinstance(step, ast.Constant)
+        and type(step.value) is int
+        and step.value == 1
+    ):
+        return target.value.id
+    return None
+
+
+def _sort_pairs(nodes, shadowed):
+    """Only direct statements in the same suite, in execution order."""
+    for parent in nodes:
+        for _, body in ast.iter_fields(parent):
+            if not (isinstance(body, list) and body and isinstance(body[0], ast.stmt)):
+                continue
+            appended = {}
+            for stmt in body:
+                _, value = _simple_assignment(stmt)
+                if isinstance(stmt, ast.Expr):
+                    value = stmt.value
+                if isinstance(value, ast.Subscript):
+                    value = value.value  # sorted(items)[:k]
+                if not isinstance(value, ast.Call):
+                    continue
+                op = value.func
+                if isinstance(op, ast.Attribute) and isinstance(op.value, ast.Name):
+                    name = op.value.id
+                    if op.attr == "append":
+                        appended[name] = op.lineno
+                    elif op.attr == "sort" and name in appended:
+                        yield stmt, value, name, appended.pop(name)
+                elif (
+                    isinstance(op, ast.Name)
+                    and op.id == "sorted"
+                    and "sorted" not in shadowed
+                    and len(value.args) == 1
+                    and isinstance(value.args[0], ast.Name)
+                    and value.args[0].id in appended
+                ):
+                    name = value.args[0].id
+                    yield stmt, value, name, appended.pop(name)
+
+
+def _library_bindings(body):
+    """Resolve unambiguous direct imports. Ignore third-party lookalikes."""
+    bindings = {}
+    for stmt in body:
+        if isinstance(stmt, ast.Import):
+            for alias in stmt.names:
+                bindings[alias.asname or alias.name] = alias.name
+        elif isinstance(stmt, ast.ImportFrom) and not stmt.level:
+            for alias in stmt.names:
+                bindings[alias.asname or alias.name] = f"{stmt.module}.{alias.name}"
+    return bindings
+
+
+def _library_call(call, imports):
+    op = call.func
+    if isinstance(op, ast.Name):
+        return imports.get(op.id)
+    if isinstance(op, ast.Attribute) and isinstance(op.value, ast.Name) and op.value.id in imports:
+        return f"{imports[op.value.id]}.{op.attr}"
+    return None
+
+
+def _window_count(call, start, items):
+    """Match one filtered generator, keeping the endpoints and both bindings explicit."""
+    match call:
+        case ast.Call(
+            func=ast.Name(id="sum"),
+            args=[
+                ast.GeneratorExp(
+                    elt=ast.Constant(value=unit),
+                    generators=[
+                        ast.comprehension(
+                            target=ast.Name(id=event),
+                            iter=ast.Name(id=source),
+                            ifs=[
+                                ast.Compare(
+                                    left=ast.Name(id=lower),
+                                    ops=[ast.LtE(), upper],
+                                    comparators=[
+                                        ast.Name(id=middle),
+                                        ast.BinOp(left=ast.Name(id=anchor), op=ast.Add(), right=width),
+                                    ],
+                                )
+                            ],
+                            is_async=0,
+                        )
+                    ],
                 )
+            ],
+            keywords=[],
+        ):
+            if (
+                type(unit) is int
+                and unit == 1
+                and source == items
+                and lower == anchor == start
+                and middle == event
+                and len({start, event, items}) == 3
+                and isinstance(upper, (ast.Lt, ast.LtE))
+            ):
+                return width, isinstance(upper, ast.LtE)
+    return None
+
+
+def _window_count_sites(fn, shadowed, writes):
+    """Require a local ascending collection used only for iteration, with stable bounds."""
+    if {"sum", "sorted", "*", "enumerate"} & shadowed:
+        return
+    ordered = {}
+    parameters = {arg.arg for arg in (*fn.args.posonlyargs, *fn.args.args, *fn.args.kwonlyargs)}
+    for loop in fn.body:
+        dest, source = _simple_assignment(loop)
+        if (
+            isinstance(dest, ast.Name)
+            and writes[dest.id] == 1
+            and isinstance(source, ast.Call)
+            and isinstance(source.func, ast.Name)
+            and source.func.id == "sorted"
+            and len(source.args) == 1
+            and not source.keywords
+        ):
+            ordered[dest.id] = loop.lineno
+        if not ordered or not isinstance(loop, ast.For):
+            continue
+        items, start = loop.iter, loop.target
+        if (
+            isinstance(items, ast.Call)
+            and isinstance(items.func, ast.Name)
+            and items.func.id == "enumerate"
+            and len(items.args) == 1
+            and not items.keywords
+            and isinstance(start, (ast.List, ast.Tuple))
+            and len(start.elts) == 2
+        ):
+            items, start = items.args[0], start.elts[1]
+        if not (isinstance(items, ast.Name) and items.id in ordered and isinstance(start, ast.Name)):
+            continue
+        if any(isinstance(stmt, (ast.Break, ast.Return, ast.Raise)) for stmt in loop.body):
+            continue
+        for statement in loop.body:
+            if isinstance(statement, ast.Continue):
+                break
+            _, call = _simple_assignment(statement)
+            bounds = _window_count(call, start.id, items.id)
+            if bounds is None:
+                continue
+            width, inclusive = bounds
+            if isinstance(width, ast.Name):
+                if width.id not in parameters or writes[width.id] != 1:
+                    continue
+            elif not isinstance(width, ast.Constant) or type(width.value) is not int:
+                continue
+            if any(_bound_name(n) == start.id for stmt in loop.body for n in ast.walk(stmt)):
+                continue
+            if not _iteration_only(fn, items.id):
+                continue
+            yield (
+                call.lineno,
+                dict(
+                    line=loop.lineno,
+                    receiver=items.id,
+                    sorted_line=ordered[items.id],
+                    column=call.col_offset + 1,
+                    upper_inclusive=inclusive,
+                    width=width.id if isinstance(width, ast.Name) else width.value,
+                ),
             )
+
+
+def _iteration_only(fn, name):
+    """Decline on escapes, aliases and mutations of the local sorted list."""
+    allowed = set()
+    reads = set()
+    for node in ast.walk(fn):
+        if isinstance(node, ast.Name) and node.id == name and isinstance(node.ctx, ast.Load):
+            reads.add(node)
+        if isinstance(node, (ast.For, ast.comprehension)):
+            source = node.iter
+            if (
+                isinstance(source, ast.Call)
+                and isinstance(source.func, ast.Name)
+                and source.func.id == "enumerate"
+                and len(source.args) == 1
+            ):
+                source = source.args[0]
+            allowed.add(source)
+    return reads <= allowed
+
+
+def _repeated_sites(tree, task, lines):
+    """Require a stable local collection and track the nearest repeating loop."""
+    globals_ = _library_bindings(tree.body)
+    global_writes = Counter(_bound_name(n) for n, _ in _loop_context(tree))
+    global_writes.update(
+        n.name for n in tree.body if isinstance(n, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
+    )
+    frame_calls = {"pandas.concat", "numpy.concatenate", "numpy.vstack", "numpy.hstack"}
+    direct = None
+    if task == "py-window-count":
+        # Nested functions can capture an enclosing override of sum or sorted.
+        # Inspect only module functions and methods on module-level classes.
+        direct = set(tree.body)
+        for obj in tree.body:
+            if isinstance(obj, ast.ClassDef):
+                direct.update(obj.body)
+    for fn in _candidate_functions(tree, lines):
+        if direct is not None and fn not in direct:
+            continue
+        nodes = dict(_loop_context(fn))
+        if not any(nodes.values()):
+            continue
+        writes = Counter(_bound_name(n) for n in nodes)
+        args = (*fn.args.args, *fn.args.posonlyargs, *fn.args.kwonlyargs)
+        writes.update(a.arg for a in (*args, fn.args.vararg, fn.args.kwarg) if a)
+        # _loop_context skips nested scopes. Their definitions still bind a name.
+        for parent in (fn, *nodes):
+            writes.update(
+                n.name
+                for n in ast.iter_child_nodes(parent)
+                if isinstance(n, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
+            )
+        shadowed = writes.keys() | global_writes.keys()
+        if task == "py-window-count":
+            yield from _window_count_sites(fn, shadowed, writes)
+            continue
+        imports = {k: v for k, v in globals_.items() if k not in writes and global_writes[k] == 1}
+        imports.update({k: v for k, v in _library_bindings(fn.body).items() if writes[k] == 1})
+        origins = {}
+        for arg in args:
+            ann = arg.annotation
+            if isinstance(ann, ast.Subscript):
+                ann = ann.value
+            origins[arg.arg] = (ann.id if isinstance(ann, ast.Name) else "", arg.lineno)
+        cleared = set()
+        for node, loop in nodes.items():
+            target, value = _simple_assignment(node)
+            if isinstance(target, ast.Name) and value is not None:
+                if isinstance(value, (ast.List, ast.ListComp)):
+                    kind = "list"
+                elif isinstance(value, (ast.Dict, ast.DictComp)):
+                    kind = "dict"
+                elif isinstance(value, ast.Call) and isinstance(value.func, ast.Name) and value.func.id not in shadowed:
+                    kind = value.func.id
+                else:
+                    kind = ""
+                if target.id not in origins or node.lineno < origins[target.id][1]:
+                    origins[target.id] = (kind, node.lineno)
+            if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.attr == "clear":
+                cleared.add((loop, node.value.id))
+            if (
+                isinstance(node, ast.Subscript)
+                and isinstance(node.ctx, (ast.Store, ast.Del))
+                and isinstance(node.value, ast.Name)
+                and isinstance(node.slice, ast.Slice)
+            ):
+                cleared.add((loop, node.value.id))
+
+        def persistent(name, loop, kind, expected):
+            # One binding for in-place operations. Rebuilding an accumulator
+            # has one additional write, the statement under review.
+            origin, line = origins.get(name, ("", 0))
+            return (
+                loop is not None
+                and 0 < line < loop.lineno
+                and writes[name] == expected
+                and (not kind or origin == kind)
+                and (loop, name) not in cleared
+            )
+
+        if task == "py-sort-in-loop":
+            for stmt, call, name, append_line in _sort_pairs(nodes, shadowed):
+                loop = nodes[stmt]
+                if persistent(name, loop, "list", 1):
+                    yield call.lineno, dict(line=loop.lineno, receiver=name, append_line=append_line)
+            continue
+
+        for node, loop in nodes.items():
+            if loop is None:
+                continue
+            if task == "py-deepcopy-in-loop":
+                if isinstance(node, ast.Call) and node.args and _library_call(node, imports) == "copy.deepcopy":
+                    yield node.lineno, dict(line=loop.lineno, receiver="copy.deepcopy")
+                continue
+            target, value = _simple_assignment(node)
+            if task == "py-manual-counter":
+                name = _counter_receiver(target, value)
+                if name and persistent(name, loop, "dict", 1):
+                    yield node.lineno, dict(line=loop.lineno, receiver=name)
+            elif isinstance(target, ast.Name):
+                name = target.id
+                if task == "py-quadratic-list-concat":
+                    if (
+                        isinstance(value, ast.BinOp)
+                        and isinstance(value.op, ast.Add)
+                        and isinstance(value.left, ast.Name)
+                        and value.left.id == name
+                        and isinstance(value.right, ast.List)
+                        and value.right.elts
+                        and persistent(name, loop, "list", 2)
+                    ):
+                        yield node.lineno, dict(line=loop.lineno, receiver=name)
+                elif (
+                    isinstance(value, ast.Call)
+                    and value.args
+                    and isinstance(value.args[0], (ast.List, ast.Tuple))
+                    and (operation := _library_call(value, imports)) in frame_calls
+                    and persistent(name, loop, "", 2)
+                    and len(value.args[0].elts) > 1
+                    and any(isinstance(v, ast.Name) and v.id == name for v in value.args[0].elts)
+                ):
+                    yield value.lineno, dict(line=loop.lineno, receiver=name, operation=operation)
+
+
+def _loop_sources(conn, report):
+    """Verify bytes before the lexical gate. A changed file can also remove a trigger."""
+    rows = _idiom_file_rows(conn, ("python",), _SCOPE_FILE_IDS, with_hash=True)
+    if not rows:
+        return
+    root = _project_root_for_conn(conn)
+    for file_id, path, digest in rows:
+        report["files_selected"] += 1
+        if not digest:
+            report["missing_hashes"] += 1
+            continue
+        try:
+            text = _read_source_text(os.path.join(root, path), expected_hash=digest) if path else None
+        except SourceMismatch:
+            report["stale_files"] += 1
+            continue
+        yield int(file_id), path, text
+
+
+def _detect_loop_idiom(conn, *, task_id, detected_way, reason, fix):
+    from roam.catalog.versions import detector_version
+
+    report = dict(
+        files_selected=0,
+        candidates=0,
+        files_checked=0,
+        unreadable=0,
+        unparsed=0,
+        unbound_sites=0,
+        missing_hashes=0,
+        stale_files=0,
+    )
+    reports = _SCAN_REPORTS.get()
+    if reports is not None:
+        reports.setdefault("python_loop_scans", {})[task_id] = report
+    findings = []
+    version = detector_version(task_id)
+    for file_id, path, text in _loop_sources(conn, report):
+        if text is None:
+            report["unreadable"] += 1
+            continue
+        lines = _possible_repeated_work(text, task_id)
+        if not lines:
+            report["files_checked"] += 1  # readable lexical negative
+            continue
+        report["candidates"] += 1
+        try:
+            tree = ast.parse(text)
+        except (SyntaxError, ValueError, RecursionError):
+            report["unparsed"] += 1
+            continue
+        report["files_checked"] += 1
+        symbols = _FileSymbols(conn, file_id)
+        for line, evidence in sorted(_repeated_sites(tree, task_id, lines), key=lambda hit: hit[0]):
+            sym = symbols.enclosing(line)
+            if sym is None:
+                report["unbound_sites"] += 1
+                continue
+            finding = _idiom_finding(
+                task_id=task_id,
+                detected_way=detected_way,
+                symbol_id=sym[0],
+                symbol_name=sym[1],
+                file_path=path,
+                line_no=line,
+                reason=reason.format(name=evidence["receiver"]),
+                fix=fix,
+                confidence="medium",
+            )
+            finding.update(review_only=True, evidence={"loop": evidence}, detector_version=version)
+            findings.append(finding)
     return findings
 
 
@@ -1842,22 +2256,32 @@ def _prefix_sites(tree: ast.Module):
             yield from candidates
 
 
+def detect_window_count(conn: sqlite3.Connection) -> list[dict]:
+    """Review repeated full scans of an ordered event series for each window start."""
+    return _detect_loop_idiom(
+        conn,
+        task_id="py-window-count",
+        detected_way="window-rescan",
+        reason="A full count of {name} for every start can require quadratic work after sorting.",
+        fix="Compare moving boundaries on stable numeric values. Preserve duplicate starts and the upper endpoint.",
+    )
+
+
 def detect_prefix_recount(conn: sqlite3.Connection) -> list[dict]:
     """Review line lookups that rescan a growing prefix for every regex match."""
     from roam.catalog.versions import detector_version
 
     findings = []
-    for file_id, path in _python_files(conn):
-        text = _file_text(conn, file_id)
+    for file_id, path, text in _python_sources(conn):
         if not text or "finditer" not in text or "count" not in text:
             continue
         try:
             tree = ast.parse(text)
         except (SyntaxError, ValueError, RecursionError):
             continue
-        symbols = _line_to_symbol(conn, file_id)
+        symbols = _FileSymbols(conn, file_id)
         for line, subject, match, form, offset in _prefix_sites(tree):
-            sym = _enclosing_symbol(line, symbols)
+            sym = symbols.enclosing(line)
             if sym is None:
                 continue
             finding = _idiom_finding(
@@ -1888,54 +2312,47 @@ def detect_prefix_recount(conn: sqlite3.Connection) -> list[dict]:
 
 
 def detect_manual_counter_in_loop(conn: sqlite3.Connection) -> list[dict]:
-    """``counts[k] = counts.get(k, 0) + 1`` inside a loop — hand-rolled
-    Counter. collections.Counter(iterable) is C-speed and clearer."""
+    """Review unit increments on one dictionary and key."""
     return _detect_loop_idiom(
         conn,
-        _MANUAL_COUNTER_IN_LOOP_RE,
         task_id="py-manual-counter",
         detected_way="dict-get-increment",
-        reason="hand-rolled counting via ``{name}[k] = {name}.get(k, 0) + 1`` in a loop",
-        fix="from collections import Counter; {name} = Counter(iterable)  # or defaultdict(int)",
-        confidence="high",
+        reason="{name} counts keys one at a time with get(key, 0) + 1 in a loop.",
+        fix="Compare Counter.update for the same keys. Check seed counts, missing keys and the required return type.",
     )
 
 
 def detect_list_reassign_concat_in_loop(conn: sqlite3.Connection) -> list[dict]:
-    """``acc = acc + [x]`` inside a loop — rebuilds the list every pass
-    (quadratic). ``append``/``extend`` mutate in place at O(1) amortized."""
+    """Review local lists copied by self-concatenation."""
     return _detect_loop_idiom(
         conn,
-        _LIST_REASSIGN_CONCAT_IN_LOOP_RE,
         task_id="py-quadratic-list-concat",
         detected_way="list-reassign-concat",
-        reason="``{name} = {name} + [...]`` in a loop copies the whole list every iteration (O(n^2))",
-        fix="{name}.append(item)  # or {name}.extend(items)",
-        confidence="high",
+        reason="Rebuilding {name} with + copies the list on each update. Growing lists can cost quadratic time.",
+        fix="Compare append or extend for private lists. Check aliases and retained snapshots before mutating in place.",
     )
 
 
 def detect_append_then_sort_in_loop(conn: sqlite3.Connection) -> list[dict]:
-    """``acc.append(...)`` then ``acc.sort()``/``sorted(acc)`` in the same
-    loop body — re-sorts the accumulator every pass (O(n^2 log n)).
-
-    Confidence is MEDIUM, not high: the regex cannot tell a persistent
-    accumulator from a collection rebuilt fresh each outer iteration
-    (e.g. ``for g in graphs: g.inputs.append(...); g.inputs.sort()`` sorts
-    a per-graph list once — legitimate). Dogfooded 2026-06-11: ~half the
-    hits on this repo were the fresh-per-iteration shape."""
+    """Review an append and sort of the same persistent list in one loop suite."""
     return _detect_loop_idiom(
         conn,
-        _APPEND_THEN_SORT_IN_LOOP_RE,
         task_id="py-sort-in-loop",
         detected_way="append-then-sort",
-        reason="``{name}`` is appended to AND re-sorted inside the same loop (O(n^2 log n) if it persists across iterations)",
-        fix="bisect.insort({name}, item)  # keeps it sorted in O(n) per insert; or sort ONCE after the loop",
-        confidence="medium",
+        reason="{name} is appended to and sorted in the same loop. Check whether each step needs the ordered list.",
+        fix="Compare a single final sort if intermediate order is unused. Preserve tie order, key calls and mutation.",
     )
 
 
-def _loop_context(fn):
+def _suite_children(node: ast.AST):
+    """Only suites can contain another try or loop statement. Follow AST field order."""
+    for field in ("body", "handlers", "orelse", "finalbody", "cases"):
+        children = getattr(node, field, None)
+        if isinstance(children, list):
+            yield from children
+
+
+def _loop_context(fn, *, statements_only=False):
     """Pair each node with its nearest repeating loop. Iterables and else use the outer scope."""
     pending = [(node, None) for node in fn.body]
     while pending:
@@ -1944,13 +2361,14 @@ def _loop_context(fn):
             continue
         yield node, repeated
         if isinstance(node, (ast.For, ast.AsyncFor, ast.While)):
-            once = [node.target, node.iter] if isinstance(node, (ast.For, ast.AsyncFor)) else []
+            once = [node.target, node.iter] if not statements_only and isinstance(node, (ast.For, ast.AsyncFor)) else []
             pending.extend((child, repeated) for child in [*once, *node.orelse])
             pending.extend((child, node) for child in node.body)
-            if isinstance(node, ast.While):
+            if not statements_only and isinstance(node, ast.While):
                 pending.append((node.test, node))
         else:
-            pending.extend((child, repeated) for child in ast.iter_child_nodes(node))
+            children = _suite_children(node) if statements_only else ast.iter_child_nodes(node)
+            pending.extend((child, repeated) for child in children)
 
 
 def _queue_sites(tree):
@@ -2777,17 +3195,16 @@ def detect_pop0_in_loop(conn: sqlite3.Connection) -> list[dict]:
     from roam.catalog.versions import detector_version
 
     findings = []
-    for file_id, path in _python_files(conn):
-        text = _file_text(conn, file_id)
+    for file_id, path, text in _python_sources(conn):
         if not text or "pop" not in text or not _POSSIBLE_POP_ZERO.search(text):
             continue
         try:
             tree = ast.parse(text)
         except (SyntaxError, ValueError, RecursionError):
             continue
-        symbols = _line_to_symbol(conn, file_id)
+        symbols = _FileSymbols(conn, file_id)
         for line, queue in sorted(_queue_sites(tree), key=lambda hit: hit[0]):
-            sym = _enclosing_symbol(line, symbols)
+            sym = symbols.enclosing(line)
             if sym is None:
                 continue
             tip = "For a growing FIFO, compare deque.popleft(). Check aliases, indexing and the required result type."
@@ -2814,31 +3231,24 @@ def detect_pop0_in_loop(conn: sqlite3.Connection) -> list[dict]:
 
 
 def detect_deepcopy_in_loop(conn: sqlite3.Connection) -> list[dict]:
-    """``copy.deepcopy(...)`` per iteration — frequently hoistable (template
-    copied from an invariant) or replaceable with a shallow copy."""
+    """Review repeated calls to the standard library copier."""
     return _detect_loop_idiom(
         conn,
-        _DEEPCOPY_IN_LOOP_RE,
         task_id="py-deepcopy-in-loop",
         detected_way="deepcopy-per-iteration",
-        reason="``deepcopy`` inside a loop — full recursive copy every iteration",
-        fix="hoist the deepcopy above the loop if the source is invariant; use dict(x)/list(x)/x.copy() when one level suffices",
-        confidence="medium",
+        reason="The loop calls copy.deepcopy on each visit to this site.",
+        fix="Measure copy cost. Test independent mutations of nested values before sharing a copy or copying less.",
     )
 
 
 def detect_frame_concat_in_loop(conn: sqlite3.Connection) -> list[dict]:
-    """``pd.concat``/``np.concatenate``/``np.vstack`` per iteration — each
-    call copies the whole accumulated frame/array (quadratic). Collect the
-    parts and concatenate once."""
+    """Review an accumulated frame or array passed back to a concatenation."""
     return _detect_loop_idiom(
         conn,
-        _FRAME_CONCAT_IN_LOOP_RE,
         task_id="py-frame-concat-in-loop",
         detected_way="concat-per-iteration",
-        reason="DataFrame/array concatenation inside a loop copies all accumulated rows every iteration",
-        fix="parts.append(chunk) inside the loop; ONE pd.concat(parts) / np.concatenate(parts) after it",
-        confidence="high",
+        reason="Concatenating back into {name} can repeatedly copy earlier rows or array elements.",
+        fix="Compare one concatenation of the seed and parts. Check order, axis, dtype, indexes and intermediate reads.",
     )
 
 
@@ -2870,6 +3280,7 @@ PYTHON_IDIOM_DETECTORS = [
     # loop-body performance idioms (2026-06-11 wave)
     ("py-manual-counter", "dict-get-increment", detect_manual_counter_in_loop),
     ("py-prefix-recount", "count-from-zero", detect_prefix_recount),
+    ("py-window-count", "window-rescan", detect_window_count),
     ("py-quadratic-list-concat", "list-reassign-concat", detect_list_reassign_concat_in_loop),
     ("py-sort-in-loop", "append-then-sort", detect_append_then_sort_in_loop),
     ("py-pop0-queue", "list-as-queue", detect_pop0_in_loop),
@@ -2927,13 +3338,14 @@ _IDIOM_TRIGGERS: dict[str, tuple[str, ...]] = {
     "py-fastapi-depends": ("Depends", "fastapi", "APIRouter"),
     "py-flask-debug-true": ("debug=True", "flask", "Flask"),
     "py-flask-secret-key-literal": ("SECRET_KEY", "secret_key"),
-    "py-manual-counter": (".get(",),
+    "py-manual-counter": ("get",),
     "py-prefix-recount": ("finditer",),
-    "py-quadratic-list-concat": ("+ [",),
-    "py-sort-in-loop": (".sort(", "sorted("),
+    "py-window-count": ("sum",),
+    "py-quadratic-list-concat": ("+",),
+    "py-sort-in-loop": ("sort",),
     "py-pop0-queue": ("pop",),
     "py-deepcopy-in-loop": ("deepcopy",),
-    "py-frame-concat-in-loop": ("pd.concat", "np.concatenate", "np.vstack", "np.hstack"),
+    "py-frame-concat-in-loop": ("numpy", "pandas"),
 }
 
 

@@ -630,7 +630,7 @@ def test_verdict_block_on_high_blast_radius():
         pr_prep_error=False,
     )
     assert verdict == "BLOCK"
-    assert any("blast radius" in r for r in reasons)
+    assert any("pr-risk score 90/100" in r for r in reasons)
 
 
 def test_verdict_block_on_high_ai_plus_high_blast():
@@ -835,8 +835,9 @@ def test_cli_pr_analyze_quiet_mode_one_line(tmp_path, tiny_indexed, cli_runner):
     # Find the VERDICT line — there should be exactly one trailing line of output.
     out_lines = [line for line in result.output.splitlines() if line.startswith("VERDICT:")]
     assert len(out_lines) == 1
-    # The single line should include blast / ai / rules counts inline.
-    assert "blast" in out_lines[0]
+    # External diffs have no repository risk score or graph percentage.
+    assert "pr-risk unavailable" in out_lines[0]
+    assert "blast 0" not in out_lines[0]
     assert "ai" in out_lines[0]
     assert "rules" in out_lines[0]
     # No breakdown headers in quiet mode.
@@ -905,3 +906,27 @@ def test_emit_batch_helper_processes_single_diff_directly(tmp_path):
     assert row["file"] == "x.diff"
     # Either successful parse or "error" key — both are valid contracts.
     assert ("verdict" in row) or ("error" in row)
+
+
+def test_unavailable_risk_has_no_score_or_delta_in_review_comments():
+    from roam.commands.cmd_pr_comment_render import _render_github_markdown, _render_plain
+
+    prior = {"summary": {"blast_radius": 77, "ai_likelihood": 0}}
+    missing = {"summary": {"verdict": "REVIEW", "pr_risk_score": None, "blast_radius": None, "ai_likelihood": 20}}
+    for first, second in [(missing, prior), (prior, missing)]:
+        drift = _compute_drift(first, second)
+        assert drift["blast_radius_delta"] is None
+        assert not drift["improvement"]
+        assert drift["regression"] == (first is missing)
+
+    missing["drift"] = _compute_drift(missing, prior)
+    for text in [_render_github_markdown(missing, False), _render_plain(missing)]:
+        assert "pr-risk unavailable" in text
+        assert "blast-radius" not in text
+        assert "None/100" not in text
+
+    zero = {"summary": {"pr_risk_score": 0, "blast_radius": 0, "blast_radius_pct": 12.5}}
+    assert _compute_drift(zero, prior)["blast_radius_delta"] == -77
+    for text in [_render_github_markdown(zero, False), _render_plain(zero)]:
+        assert "0/100" in text
+        assert "12.5%" in text

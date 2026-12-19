@@ -4289,7 +4289,19 @@ def algo_review_digest(finding: dict) -> str | None:
     task = finding.get("task_id")
     evidence = finding.get("evidence") or {}
     keys: tuple[str, ...]
-    if task == "repeated-lookup":
+    if task == "py-window-count":
+        detail = evidence.get("loop")
+        keys = ("receiver", "upper_inclusive", "width", "column")
+    elif task == "sort-to-select":
+        detail = evidence.get("selection")
+        if not isinstance(detail, dict):
+            return None
+        # Older Python snapshots without the producer identity reopen for review.
+        # Other languages compare the operation fields they actually expose.
+        if finding.get("language") == "python" and not detail.get("expression_digest"):
+            return None
+        keys = tuple(sorted(k for k in detail if k != "candidate"))
+    elif task == "repeated-lookup":
         detail = evidence.get("lookup")
         keys = ("column", "receiver", "field", "demand", "missing", "equality")
     elif task == "avoid-materialization":

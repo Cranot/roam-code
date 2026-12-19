@@ -40,6 +40,7 @@ follow the [private reporting policy](../.github/SECURITY.md#reporting-a-vulnera
 | Recipient | What to provide | What to check first |
 | --- | --- | --- |
 | Local reviewer | Exact versions, inputs, scope, expected outcome and rerun results | The reviewer is authorized to see the underlying material. |
+| Receiver who needs a single decision | Reviewed membership status only | Use [handover status](concepts/detector-evidence.md#share-a-handover-decision-without-counts) locally. Keep the approved checker, job record and both digests separate from the shared result. The host can retain arguments. |
 | CI summary or agent | Reviewed counts of agreements, differences, missing results and pending work | For [paired cases](concepts/detector-evidence.md#limit-a-case-report-to-counts), use `--counts-only`. Small counts and repeated comparisons may still reveal information. |
 | Public issue | A short, sanitized excerpt from a synthetic example | Review paths, identifiers, snippets, free text and metadata. Keep raw logs private. |
 

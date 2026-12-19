@@ -587,16 +587,29 @@ class HypothesisEngine:
     def __init__(self, project_root: Path):
         self._root = project_root
         self._file_cache: dict[str, str] = {}
+        self._table_cache: dict[str, set[str]] = {}
 
     def _read(self, rel_path: str) -> str:
         if rel_path in self._file_cache:
             return self._file_cache[rel_path]
         try:
-            text = (self._root / rel_path).read_text(encoding="utf-8", errors="replace")[:5000]
+            text = (self._root / rel_path).read_text(encoding="utf-8", errors="replace")
         except (OSError, UnicodeDecodeError):
             text = ""
-        self._file_cache[rel_path] = text
-        return text
+        # Parse complete Python literals once per file. Keep the existing
+        # bounded prefix for non-SQL heuristics and pairwise text similarity.
+        if rel_path.endswith((".py", ".pyi")):
+            from roam.languages.sql_lang import python_sql_tables
+
+            try:
+                tables = python_sql_tables(text)
+            except (SyntaxError, ValueError, RecursionError):
+                tables = set()
+        else:
+            tables = _extract_sql_tables(text[:5000])
+        self._table_cache[rel_path] = tables
+        self._file_cache[rel_path] = text[:5000]
+        return self._file_cache[rel_path]
 
     def hypothesize(self, path_a: str, path_b: str) -> dict:
         """Return {category, detail, confidence} for a pair of file paths."""
@@ -607,9 +620,7 @@ class HypothesisEngine:
             return {"category": "UNKNOWN", "detail": "files not readable", "confidence": 0.3}
 
         # SHARED_DB
-        tables_a = _extract_sql_tables(text_a)
-        tables_b = _extract_sql_tables(text_b)
-        shared_tables = tables_a & tables_b
+        shared_tables = self._table_cache[path_a] & self._table_cache[path_b]
         if shared_tables:
             names = ", ".join(sorted(shared_tables)[:3])
             return {

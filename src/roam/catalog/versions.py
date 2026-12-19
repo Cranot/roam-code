@@ -37,12 +37,28 @@ DEFAULT_VERSION: str = "1.0.0"
 # Bumping a value below makes the change visible to the manifest writer
 # and any future ``roam doctor`` drift check.
 DETECTOR_VERSION_OVERRIDES: dict[str, str] = {
+    # Require source-local evidence before recommending a Python loop alternative.
+    "accumulation": "2.0.0",
+    "max-min": "2.0.0",
+    "unique": "2.0.0",
+    "groupby": "2.0.0",
+    "manual-gcd": "2.0.0",
+    "string-reverse": "2.0.0",
+    "sorting": "2.0.0",
+    "string-concat": "2.0.0",
+    "quadratic-string": "2.0.0",
+    "py-manual-counter": "2.0.0",
+    "py-quadratic-list-concat": "2.0.0",
+    "py-sort-in-loop": "2.0.0",
+    "py-deepcopy-in-loop": "2.0.0",
+    "py-frame-concat-in-loop": "2.0.0",
     "list-prepend": "2.0.0",  # Python front insertion reviews use exact loop sites
     "py-pop0-queue": "2.0.0",  # receiver and growth evidence, review only
     "broad-except-swallow": "1.1.0",
     # Review-only findings separate workload priority from confidence.
-    "loop-invariant-call": "3.0.0",  # bind Python calls to their loop and exclude stream reads
-    "sort-to-select": "3.0.0",  # JS-family selections bind to the actual sorted result
+    "busy-wait": "1.1.0",  # check Python sleep sites and clock bounds in their own loops
+    "loop-invariant-call": "3.2.0",  # preserve independent bytearray channels mutated through a list
+    "sort-to-select": "4.0.0",  # Python rankings also identify the producer and subscript
     "io-in-loop": "4.0.0",  # Python loop call locations and explicit symbol_start fallback
     "loop-lookup": "1.1.1",  # apply JS receiver checks to all indexed variants, including .mts and .cts
     # Scope the five JS idioms to executable script blocks in components.
@@ -52,7 +68,7 @@ DETECTOR_VERSION_OVERRIDES: dict[str, str] = {
     "js-json-deepclone": "2.1.0",  # one observed same-file Vue caller when the input binding is established
     "js-delete-in-loop": "1.0.1",
     "branching-recursion": "2.0.0",  # require repeatable states and shareable results
-    "manual-power": "2.0.0",
+    "manual-power": "3.0.0",
     "spread-accumulator": "1.0.1",
     "serial-await-loop": "3.0.0",  # preserve ordering and failure semantics in review guidance
     # nested-lookup tightened in migration 51 (added the
@@ -60,7 +76,7 @@ DETECTOR_VERSION_OVERRIDES: dict[str, str] = {
     # PHP streaming-CSV / matrix-render code). Pre-W21 indexes built
     # with the looser predicate still carry the old findings; consumers
     # comparing manifests can spot the bump and trigger re-detection.
-    "nested-lookup": "2.0.0",  # review multiplicity and output size
+    "nested-lookup": "2.1.0",  # nested equality only, retain combined lookups
     # dangerous-eval tightened (2026-05-20) to suppress the RegExp.exec()
     # union FP: dotted `<receiver>.exec(` is the safe JS/TS regex API (kept
     # firing only for `child_process`/`cp` shell-exec receivers), and

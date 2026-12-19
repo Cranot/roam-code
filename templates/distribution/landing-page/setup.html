@@ -23,10 +23,10 @@
   <meta property="og:image" content="https://roam-code.com/og-code-analysis.png">
   <meta property="og:image:width" content="1731">
   <meta property="og:image:height" content="909">
-  <meta property="og:image:alt" content="Roam — Give your agent a code map.">
+  <meta property="og:image:alt" content="Roam — What changes? What must stay true?">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:image" content="https://roam-code.com/og-code-analysis.png">
-  <meta name="twitter:image:alt" content="Roam — Give your agent a code map.">
+  <meta name="twitter:image:alt" content="Roam — What changes? What must stay true?">
 
   <script type="application/ld+json">
   {
@@ -80,9 +80,9 @@
         <strong>Connect Roam to your coding agent.</strong>
       </h1>
       <p class="hero-subhead">
-        Start with one function you know. Ask your agent to find its callers,
-        then open a source file to check the answer. You can use the CLI
-        directly or connect through MCP.
+        Use the CLI or connect through MCP. Start with one function you
+        know. Ask your agent to show you a caller in source, explain
+        what could change for that caller and propose a test you can run.
       </p>
       <p class="hero-trust-strip">Python 3.11+ · Git · Free local analysis</p>
       </div>
@@ -117,7 +117,7 @@
         <code>pip install roam-code</code> is enough for the CLI.
       </p>
       <p class="install-note">
-        Discover everything: <code>roam --help-all</code> (288 commands
+        Discover everything: <code>roam --help-all</code> (290 commands
         grouped by what an agent asks) or <code>roam tour</code> (a suggested
         reading order for your project, with top symbols and entry points). Full reference at
         <a href="/docs/command-reference">/docs/command-reference</a>.
@@ -159,6 +159,23 @@
           <span>Compare setup steps and check your connection.</span>
         </a>
       </div>
+      <details class="route-check" id="uvx-mcp">
+        <summary>Using uvx in VS Code? Start Roam from the right package</summary>
+        <p>The Python package is <code>roam-code</code>. Its command is <code>roam</code>. If your editor tries to run <code>roam-code</code> as a command, use this setup instead. It requires <code>uvx</code> on your path. The first run downloads the package and its MCP dependencies.</p>
+        <p>From the project root, build the index. This example pins both steps to Roam 14.4.0.</p>
+        <pre><code>uvx --from "roam-code[mcp]==14.4.0" roam index</code></pre>
+        <p>Open the same folder in VS Code. In <code>.vscode/mcp.json</code>, merge the Roam entry into any existing <code>servers</code> object. Keep your other servers.</p>
+        <pre><code>{
+  "servers": {
+    "roam": {
+      "type": "stdio",
+      "command": "uvx",
+      "args": ["--from", "roam-code[mcp]==14.4.0", "roam", "mcp"]
+    }
+  }
+}</code></pre>
+        <p>Start the server. Ask your agent to call <code>roam_search_symbol</code> for a function you know. Check the returned file and line. If you see <code>index_not_built</code>, check the working folder and rerun the index command there.</p>
+      </details>
       <p class="how-it-works-foot">
         Ask your agent to use Roam to find relevant code, check likely impact
         before editing, and review the patch afterward. It should still run
@@ -211,7 +228,7 @@ roam --json impact calculate_total</code></pre>
       </div>
       <div class="trust-cell">
         <strong>Browse the source</strong>
-        <span>288 commands live in <code>src/roam/commands/</code>, registered in <code>cli.py</code>. Apache 2.0.</span>
+        <span>290 commands live in <code>src/roam/commands/</code>, registered in <code>cli.py</code>. Apache 2.0.</span>
       </div>
       <div class="trust-cell">
         <strong>Need help?</strong>

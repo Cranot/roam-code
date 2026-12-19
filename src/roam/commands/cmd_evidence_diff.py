@@ -476,7 +476,7 @@ def _claim_source(path, body):
 class _ClaimGraph:
     """Bounded, per-snapshot call graph without importing working-tree modules."""
 
-    def __init__(self, versions, parse):
+    def __init__(self, versions, parse, automatic=None):
         from collections import defaultdict
 
         from roam.index.relations import resolve_references
@@ -499,6 +499,8 @@ class _ClaimGraph:
             by_name = defaultdict(list)
             for s, digest in owners:
                 name = s["qualified_name"] or s["name"]
+                if automatic and path in automatic and name not in automatic[path]:
+                    continue
                 key = (path, name)
                 self.spans[path].append((s["line_start"], s["line_end"], key))
                 self.digests[key] = None if key in self.digests else digest
@@ -546,7 +548,7 @@ _CLAIM_CONTEXT_BUDGET = 100_000
 _CLAIM_MAX_EDGES = 3
 
 
-def _claim_context(cited, old, new):
+def _claim_context(cited, old, new, needs=None):
     """Propagate claim IDs through each PHP snapshot, counting the missing edge too."""
     # A bit per claim lets many callers share an expansion without materializing
     # every (claim, path) pair. Keep the two graphs separate until reporting.
@@ -563,6 +565,9 @@ def _claim_context(cited, old, new):
     affected = direct
     limited = False
     for graph in (old, new):
+        snapshot = {}
+        if needs is not None:
+            needs.append((graph, snapshot))
         frontier = seeds
         budget = _CLAIM_CONTEXT_BUDGET
         for depth in range(_CLAIM_MAX_EDGES):
@@ -575,6 +580,8 @@ def _claim_context(cited, old, new):
                     limited = True
                     break
                 for target in pending:
+                    if needs is not None:
+                        snapshot[target] = snapshot.get(target, 0) | mask
                     hints[target] = hints.get(target, 0) | mask
                     affected |= mask
                 for dest in calls:
@@ -620,8 +627,125 @@ def _claim_trace(old, new, seed, same_inputs):
     return dict(state="unknown", reason="search_limit" if cut else "outside_owner")
 
 
-def _compare_claims(raw, root):
-    from collections import Counter
+_CHANGED_CONTEXT_MAX_FILES = 128
+
+
+def _changed_php_paths(root, base, head, supplied):
+    """List only changed PHP paths at the validated commits. Ignore the checkout."""
+    import os
+
+    from roam.git_utils import worktree_git_env
+
+    diff = subprocess.run(
+        [
+            "git",
+            "--no-replace-objects",
+            "diff-tree",
+            "-r",
+            "--no-commit-id",
+            "--name-only",
+            "-z",
+            "--no-renames",
+            "--no-ext-diff",
+            "--no-textconv",
+            base,
+            head,
+            "--",
+            ":(icase,glob)**/*.php",
+        ],
+        cwd=root,
+        env={**(worktree_git_env(root) or os.environ), "GIT_NO_LAZY_FETCH": "1"},
+        capture_output=True,
+        timeout=30,
+        check=True,
+    )
+    if diff.stderr.strip() or (diff.stdout and not diff.stdout.endswith(b"\0")):
+        raise ValueError("Incomplete changed path listing")
+    return sorted(set(diff.stdout.decode("utf-8").split("\0")) - {""} - set(supplied))
+
+
+def _rank_helpers(snapshots, needs, parse, plan):
+    """Only import methods uniquely paired at one path across both snapshots."""
+    from collections import defaultdict
+
+    definitions = []
+    unreadable = set()
+    for (graph, _), versions in zip(needs, snapshots, strict=True):
+        indexed = {name: None for path, name in graph.digests if path.lower().endswith(".php")}
+        for path, oid in versions.items():
+            if not oid:
+                continue
+            parsed = parse(path, oid)
+            if parsed is None:
+                unreadable.add(path)
+                continue
+            for symbol, digest in parsed[0]:
+                name = symbol.get("qualified_name")
+                if name and symbol["kind"] == "method":
+                    indexed[name] = None if name in indexed or digest is None else path
+        definitions.append(indexed)
+
+    old, new = definitions
+    left, right = (missing for _, missing in needs)
+    scores = {}
+    allowed = defaultdict(set)
+    ambiguous = unpaired = 0
+    for name in old.keys() | new.keys():
+        # A method may also be reached through another selected method.
+        # Apply the uniqueness check even to names outside the initial hints.
+        mask = left.get(name, 0) | right.get(name, 0)
+        if old.get(name, "") is None or new.get(name, "") is None:
+            ambiguous += bool(mask)
+        elif old.get(name) != new.get(name):
+            unpaired += bool(mask)
+        else:
+            path = old[name]
+            allowed[path].add(name)
+            if mask:
+                scores[path] = scores.get(path, 0) | mask
+
+    plan.update(
+        ambiguous_targets=ambiguous,
+        unpaired_targets=unpaired,
+        unexamined=sorted(unreadable),
+        matching_files=len(scores),
+    )
+    # Cover different claimants first. Break ties by total reach, then by literal path.
+    covered = 0
+    for _ in range(min(plan["limit"], len(scores))):
+        path = min(scores, key=lambda p: (-(scores[p] & ~covered).bit_count(), -scores[p].bit_count(), p))
+        covered |= scores.pop(path)
+        plan["selected"].append(path)
+    plan["omitted"] = len(scores)
+    return {path: allowed[path] for path in plan["selected"]}
+
+
+def _expand_claim_context(root, doc, before, after, blobs, needs, parse, plan):
+    from roam.git_utils import read_revision_blobs
+
+    if not any(targets for _, targets in needs):
+        plan["state"] = "no_targets"
+        return
+    paths = _changed_php_paths(root, doc["base"], doc["head"], before)
+    plan.update(candidates=len(paths), state="scanned")
+    if len(paths) > min(_CHANGED_CONTEXT_MAX_FILES, 512 - len(before)):
+        plan["state"] = "file_limit"
+        return
+    if not paths:
+        return
+    used = sum(len(blobs[oid]) for _, oid in set(before.items()) | set(after.items()) if oid)
+    left, right, more = read_revision_blobs(
+        root, doc["base"], doc["head"], paths, max_work_bytes=32 * 1024 * 1024 - used
+    )
+    blobs.update(more)
+    automatic = _rank_helpers((left, right), needs, parse, plan)
+    for path in plan["selected"]:
+        before[path] = left[path]
+        after[path] = right[path]
+    return automatic
+
+
+def _compare_claims(raw, root, changed_context=None, compact_claims=False):
     from functools import cache
 
     from roam.git_utils import read_revision_blobs
@@ -633,8 +757,69 @@ def _compare_claims(raw, root):
     def parse(path, oid):
         return _claim_source(path, blobs[oid])
 
-    old = _ClaimGraph(before, parse)
-    new = _ClaimGraph(after, parse)
+    needs = [] if changed_context else None
+    data = _claim_report(doc, before, after, parse, needs)
+    if changed_context:
+        plan = dict(
+            limit=changed_context,
+            selected=[],
+            candidates=0,
+            matching_files=0,
+            omitted=0,
+            ambiguous_targets=0,
+            unpaired_targets=0,
+            unexamined=[],
+        )
+        limited = data["summary"]["context_search_limited"]
+        try:
+            automatic = _expand_claim_context(root, doc, before, after, blobs, needs, parse, plan)
+        except (OSError, ValueError, subprocess.SubprocessError, RecursionError):
+            # Keep the original witnesses when the optional scan could not finish.
+            plan["state"] = "unavailable"
+        if plan["selected"]:
+            data = _claim_report(doc, before, after, parse, automatic=automatic)
+        data["changed_context"] = plan
+        summary = data["summary"]
+        state = plan["state"]
+        if state == "unavailable":
+            summary["git_processes"] = None
+        elif state != "no_targets":
+            summary["git_processes"] += 3 if state == "scanned" and plan["candidates"] else 1
+        plan["search_limited"] = limited
+        if (
+            limited
+            or state in ("unavailable", "file_limit")
+            or plan["omitted"]
+            or plan["ambiguous_targets"]
+            or plan["unpaired_targets"]
+            or plan["unexamined"]
+        ):
+            summary["partial_success"] = True
+        summary["verdict"] += (
+            f". Changed PHP context ({state}): {len(plan['selected'])} selected, {plan['omitted']} matching files omitted"
+            f", {plan['ambiguous_targets']} ambiguous targets, {plan['unpaired_targets']} unpaired targets"
+            f", {len(plan['unexamined'])} unexamined candidates"
+        )
+        if limited:
+            summary["verdict"] += ", initial context search limited"
+    data["summary"].update(blobs_read=len(blobs), files_parsed=parse.cache_info().currsize)
+    if compact_claims:
+        data["group_id_format"] = "zero_based_claim_indices"
+        positions = {row["id"]: i for i, row in enumerate(data["claims"])}
+        for group in data["context_hints"] + data["review_groups"]:
+            group["claim_indices"] = [positions[cid] for cid in group.pop("ids")]
+    return json_envelope(
+        "evidence-diff", uncapped=True, allow_cache=False, persist_response=False, include_index_metadata=False, **data
+    )
+
+
+def _claim_report(doc, before, after, parse, needs=None, automatic=None):
+    from collections import Counter
+    from functools import cache
+
+    paths = sorted(before)
+    old = _ClaimGraph(before, parse, automatic)
+    new = _ClaimGraph(after, parse, automatic)
     identical = before == after and not old.unreadable and not new.unreadable
 
     @cache
@@ -669,7 +854,7 @@ def _compare_claims(raw, root):
         counts["citations"] += len(cites)
         counts["unresolved_citations"] += sum(c["state"] == "unknown" for c in cites)
         results.append(dict(id=claim["id"], state=state, citations=cites))
-    contexts, exposure, coverage = _claim_context(cited, old, new)
+    contexts, exposure, coverage = _claim_context(cited, old, new, needs)
     for result in results:
         if result["id"] in exposure:
             result["unresolved_php_context"] = exposure[result["id"]]
@@ -700,19 +885,12 @@ def _compare_claims(raw, root):
         unchanged_inputs=counts["unchanged_inputs"],
         unresolved_citations=unresolved,
         files=len(paths),
-        blobs_read=len(blobs),
         git_processes=2,
         owners_checked=trace.cache_info().currsize,
         review_targets=len(grouped),
-        files_parsed=parse.cache_info().currsize,
     )
-    return json_envelope(
-        "evidence-diff",
+    return dict(
         summary=summary,
-        uncapped=True,
-        allow_cache=False,
-        persist_response=False,
-        include_index_metadata=False,
         mode="claims",
         base=doc["base"],
         head=doc["head"],
@@ -727,7 +905,7 @@ def _compare_claims(raw, root):
     )
 
 
-def _run_claims(filename, json_mode):
+def _run_claims(filename, json_mode, changed_context, compact_claims):
     from roam.db.connection import find_project_root
 
     try:
@@ -736,7 +914,7 @@ def _run_claims(filename, json_mode):
         else:
             with open(filename, "rb") as source:
                 raw = source.read(1024 * 1024 + 1)
-        result = _compare_claims(raw, find_project_root())
+        result = _compare_claims(raw, find_project_root(), changed_context, compact_claims)
     except (OSError, ValueError, TypeError, subprocess.SubprocessError, RecursionError) as exc:
         detail = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
         verdict = f"Claim comparison unavailable ({detail})"
@@ -755,6 +933,8 @@ def _run_claims(filename, json_mode):
         return
     click.echo("VERDICT: " + result["summary"]["verdict"])
     click.echo(result["scope"])
+    for path in result.get("changed_context", {}).get("selected", []):
+        click.echo(f"Added changed PHP context: {path}")
     for hint in result["context_hints"]:
         click.echo(f"Check PHP target {hint['target']} ({len(hint['ids'])} claims)")
     for row in result["claims"]:
@@ -802,8 +982,18 @@ def _run_claims(filename, json_mode):
     metavar="MANIFEST",
     help="Review cited functions at two pinned Git commits. Use - to read JSON from stdin.",
 )
+@click.option(
+    "--changed-context",
+    type=click.IntRange(1, 32),
+    help="With --claims, add up to N changed PHP files matching unresolved methods in a small diff.",
+)
+@click.option(
+    "--compact-claims",
+    is_flag=True,
+    help="With --json and --claims, reference group members by zero-based claim index.",
+)
 @click.pass_context
-def evidence_diff(ctx, old_path, new_path, claims=None):
+def evidence_diff(ctx, old_path, new_path, claims=None, changed_context=None, compact_claims=False):
     """Diff two ``ChangeEvidence`` packets.
 
     Shows hash drift, schema drift, added/removed refs, missing
@@ -825,7 +1015,11 @@ def evidence_diff(ctx, old_path, new_path, claims=None):
     if claims is not None:
         if old_path or new_path:
             raise click.UsageError("Choose a claim manifest or two evidence packets")
-        return _run_claims(claims, json_mode)
+        if compact_claims and not json_mode:
+            raise click.UsageError("Use --compact-claims with --json")
+        return _run_claims(claims, json_mode, changed_context, compact_claims)
+    if changed_context or compact_claims:
+        raise click.UsageError("Supply --claims MANIFEST for claim context or compact output")
     if not old_path or not new_path:
         raise click.UsageError("Supply OLD_PATH and NEW_PATH or --claims MANIFEST")
     token_budget = ctx.obj.get("budget", 0) if ctx.obj else 0
@@ -948,19 +1142,20 @@ def evidence_diff(ctx, old_path, new_path, claims=None):
     new = _run_check_ax("load_packet_new", _load_packet, new_path, default={})
     if new is None:
         new = {}
+    unavailable = any(w.startswith("evidence_diff_load_packet_") for w in _w607ax_warnings_out)
 
     # Hash drift
     old_hash = old.get("content_hash")
     new_hash = new.get("content_hash")
     hash_drift_block: dict[str, Any] | None = None
-    if old_hash != new_hash:
+    if not unavailable and old_hash != new_hash:
         hash_drift_block = {"old": old_hash, "new": new_hash}
 
     # Schema drift
     old_schema = old.get("schema_version")
     new_schema = new.get("schema_version")
     schema_drift_block: dict[str, Any] | None = None
-    if old_schema != new_schema:
+    if not unavailable and old_schema != new_schema:
         schema_drift_block = {"old": old_schema, "new": new_schema}
 
     # Refs (W182)
@@ -1064,6 +1259,11 @@ def evidence_diff(ctx, old_path, new_path, claims=None):
     )
     if timing_drift is None:
         timing_drift = []
+    if unavailable:
+        # Keep the readable side's refs, findings and artifacts for inspection.
+        # Scalar changes and completeness gains require two actual observations.
+        changed_verdicts, timing_drift = [], []
+        changed_completeness, regressions, improvements = [], [], []
 
     # W1262: staleness signal (W1254 producer). Read ``evidence_stale``
     # + ``stale_reasons`` from each packet so the diff surfaces the
@@ -1107,6 +1307,70 @@ def evidence_diff(ctx, old_path, new_path, claims=None):
     if verdict is None:
         verdict = "verdict scorer raised; see warnings_out"
 
+    # Compare declarations only. Commit strings alone cannot establish Git ancestry.
+    def identity_status(key):
+        left, right = old.get(key), new.get(key)
+        if not all(isinstance(value, str) and value.strip() for value in (left, right)):
+            return "unknown"
+        return "same" if left == right else "different"
+
+    def schema_major(value):
+        if isinstance(value, str) and (match := re.fullmatch(r"([0-9]+)(?:\.[0-9]+){0,2}(?:[-+].+)?", value)):
+            return match.group(1)
+        return None
+
+    def has_evidence(packet):
+        return any(
+            packet.get(key)
+            for key in (
+                "content_hash",
+                "diff_hash",
+                "verdict",
+                "risk_level",
+                "findings",
+                "artifacts",
+                "changed_subjects",
+                "context_refs",
+                "actor_refs",
+                "authority_refs",
+                "environment_refs",
+                "approvals",
+                "policy_decisions",
+                "tests_required",
+                "tests_run",
+                "accepted_risks",
+                "context_read_at",
+                "edits_started_at",
+                "edits_completed_at",
+                "evidence_stale",
+                "stale_reasons",
+            )
+        )
+
+    lineage = {key: identity_status(key) for key in ("repo_id", "commit_sha", "git_range")}
+    left_major, right_major = schema_major(old_schema), schema_major(new_schema)
+    limits = {}
+    if unavailable:
+        limits["packet_unavailable"] = (
+            "Could not read one or both packets. Treat any listed items as one-sided evidence"
+        )
+    elif not has_evidence(old) and not has_evidence(new):
+        limits["empty_packets"] = "Empty packets have no evidence to compare"
+    elif not has_evidence(old) or not has_evidence(new):
+        limits["empty_packet"] = "Empty old packet" if not has_evidence(old) else "Empty new packet"
+    if lineage["repo_id"] == "different":
+        limits["repo_id_mismatch"] = "Different repositories declared"
+    if left_major and right_major and left_major != right_major:
+        limits["schema_major_mismatch"] = "Different schema major versions"
+    notices = list(limits.values())
+    for key in ("commit_sha", "git_range"):
+        if lineage[key] == "different":
+            notices.append(f"{key} differs")
+    if notices:
+        if verdict != "no drift between packets":
+            notices.append(verdict)
+        verdict = ". ".join(notices)
+
     # W607-CK -- compute_drift_summary boundary. Builds the drift-totals
     # summary block from the W607-AX substrate signals. Floors to a
     # MINIMAL summary so the envelope still emits with the substrate
@@ -1120,7 +1384,9 @@ def evidence_diff(ctx, old_path, new_path, claims=None):
     def _build_drift_summary() -> dict:
         return {
             "verdict": verdict,
-            "partial_success": False,
+            "partial_success": bool(limits),
+            "state": next(iter(limits), "compared"),
+            "identity_lineage": lineage,
             "hash_drift": hash_drift_block is not None,
             "schema_drift": schema_drift_block is not None,
             "regressions": len(regressions),
@@ -1497,7 +1763,8 @@ def evidence_diff(ctx, old_path, new_path, claims=None):
         click.echo(format_table(["Field", "Old", "New"], rows, budget=0))
 
     if not (
-        schema_drift_block
+        notices
+        or schema_drift_block
         or hash_drift_block
         or changed_verdicts
         or regressions

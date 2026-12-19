@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -375,6 +376,48 @@ class TestFillArgs:
 
 
 class TestRunRecipe:
+    @pytest.mark.parametrize(
+        ("name", "query", "command", "target"),
+        [
+            ("describe-file", "purpose of rank.py", "file", "rank.py"),
+            ("module-deps", "who imports src/lib/rank.py", "deps", "src/lib/rank.py"),
+            ("describe-file", "find rank_items in lib/rank.py", "file", "lib/rank.py"),
+            ("describe-file", "rank.py versus rank.py", "file", "rank.py"),
+            ("describe-file", "compare rank.py and other.py", "file", "compare rank.py and other.py"),
+            ("describe-file", "what is rank_items", "file", "rank_items"),
+            ("trace-task", "trace the login flow", "retrieve", "trace the login flow"),
+        ],
+    )
+    def test_workflow_preview_matches_runner_arguments(self, monkeypatch, tmp_path, name, query, command, target):
+        monkeypatch.chdir(tmp_path)
+        calls = []
+
+        def capture(args, cwd, stdin_text):
+            calls.append(args[4:])
+            return subprocess.CompletedProcess(args, 0, stdout='{"summary":{"verdict":"ok"}}', stderr="")
+
+        monkeypatch.setattr("roam.ask.runner._invoke_roam_command", capture)
+        result = CliRunner().invoke(cli, ["--json", "workflow", name, "--query", query])
+        assert result.exit_code == 0, result.output
+        preview = json.loads(result.output)
+        assert not calls
+        recipe = by_name(name)
+        assert recipe is not None
+        run_recipe(recipe, query)
+        assert calls == [[command, target]]
+        assert [[step["cmd"], *step["args"]] for step in preview["commands"]] == calls
+        if command == "file" and target.endswith(".py") and " " not in target:
+            assert preview["agent_contract"]["next_commands"][0] == f"roam file {target}"
+            assert f"roam deps {target}" in preview["followups"]
+
+    def test_workflow_preview_without_query_keeps_templates(self, monkeypatch, tmp_path):
+        monkeypatch.chdir(tmp_path)
+        result = CliRunner().invoke(cli, ["--json", "workflow", "describe-file"])
+        assert result.exit_code == 0, result.output
+        preview = json.loads(result.output)
+        assert preview["commands"] == [{"cmd": "file", "args": ["{file}"]}]
+        assert "roam deps {file}" in preview["followups"]
+
     def test_verify_patch_feeds_current_diff_to_critique(self, monkeypatch, tmp_path):
         diff_text = "diff --git a/app.py b/app.py\n--- a/app.py\n+++ b/app.py\n@@ -1 +1 @@\n-old\n+new\n"
         critique_inputs: list[str | None] = []

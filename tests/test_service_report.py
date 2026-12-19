@@ -184,7 +184,7 @@ _CANNED: dict[str, dict] = {
     },
     "ai-ratio": {
         "summary": {
-            "verdict": "~59% estimated AI-generated code (confidence: HIGH)",
+            "verdict": "AI-associated pattern score 59/100 (sample strength: HIGH); not an authorship estimate",
             "ai_ratio": 0.59,
             "confidence": "HIGH",
             "commits_analyzed": 406,
@@ -304,8 +304,11 @@ def test_each_type_renders_a_report(stub_primitives, rtype):
     assert f"roam service-report --type {rtype}" in out
     # "What this does not cover" section present
     assert "## What this report does not cover" in out
-    # Paid framing present
-    assert "About this engagement" in out
+    assert "Roam generated this report automatically" in out
+    assert "founder review" not in out.lower()
+    assert "paid engagement" not in out.lower()
+    assert "About this engagement" not in out
+    assert "$" not in out
 
 
 @pytest.mark.parametrize("rtype", ALL_TYPES)
@@ -322,6 +325,7 @@ def test_due_diligence_surfaces_health_verdict(stub_primitives):
     assert code == 0
     assert "Codebase Due Diligence Report" in out
     assert "health 75/100" in out
+    assert "investable" not in out.lower()
     assert "roam health" in out
     assert "roam bus-factor" in out
     # Real numbers from the canned health/clones envelopes land in the report
@@ -347,6 +351,38 @@ def test_ai_readiness_renders_dimension_table(stub_primitives):
     assert "Module coupling" in out
     # Recommendations land
     assert "Break 10 dependency cycles" in out
+    assert "AI-associated pattern score 59/100" in out
+    assert "406 commits" in out
+    assert "Estimated AI-generated share" not in out
+    assert "predict how safely" not in out
+
+
+def test_named_report_does_not_sell_a_review_or_infer_authorship_from_missing_history(stub_primitives, monkeypatch):
+    """The JSON report goes to agents and can still be partial at exit zero."""
+    monkeypatch.setitem(
+        _CANNED,
+        "ai-ratio",
+        {
+            "summary": {
+                "verdict": "History depth unknown.",
+                "partial_success": True,
+                "commits_analyzed": 0,
+                "ai_ratio": 0,
+            }
+        },
+    )
+    code, output = _invoke("--type", "ai-readiness", "--client", "Example", "--no-track-engagement", json_mode=True)
+    assert code == 0
+    data = _json.loads(output[output.find("{") :])
+    assert data["summary"]["partial_success"] is True
+    assert data["summary"]["sections_degraded"] == ["ai_ratio"]
+    md = data["report_markdown"]
+    assert "Example" in md.splitlines()[0]
+    assert "History depth unknown." in md
+    assert "0 commits" in md
+    assert "Estimated AI-generated share" not in md
+    assert "founder review" not in md.lower()
+    assert "Roam generated this report automatically" in md
 
 
 def test_post_incident_replays_the_range(stub_primitives):
@@ -1449,7 +1485,7 @@ def test_report_types_registry_contract():
         "reachability-triage",
         "post-incident",
     }
-    required = {"label", "title", "purpose_line", "engagement_price", "lead_commands"}
+    required = {"label", "title", "purpose_line", "lead_commands"}
     for rtype, meta in _REPORT_TYPES.items():
         missing = required - meta.keys()
         assert not missing, f"type '{rtype}' missing keys: {missing}"

@@ -59,16 +59,19 @@ def _verify(proj, *args):
     return json.loads(res.output[res.output.index("{") :])
 
 
-def test_scope_unit():
+def test_scope_unit(project_factory, monkeypatch):
     """set_idiom_scope restricts _python_files to the given ids (and resets)."""
     from roam.catalog.python_idioms import _python_files, set_idiom_scope
     from roam.db.connection import open_db
 
+    monkeypatch.chdir(project_factory({"target.py": "def target(): return 1\n"}))
     try:
         # Empty scope → no python files visible; None → all.
         set_idiom_scope(set())
         with open_db(readonly=True) as conn:
             assert _python_files(conn) == []
+            set_idiom_scope(None)
+            assert [path for _, path in _python_files(conn)] == ["target.py"]
     finally:
         set_idiom_scope(None)
 

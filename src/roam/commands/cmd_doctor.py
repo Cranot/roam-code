@@ -1251,11 +1251,9 @@ def _check_stale_math_signal_column() -> dict:
     correctly reports zero false-positives but ALSO zero true-positives
     for the new dependent-write predicate.
 
-    The fix is ``roam index --force`` to re-run the signal extractor.
-
-    Advisory only: a stale-but-present column is informational, never
-    blocking — the user is still getting correct (just incomplete)
-    results.
+    When a manifest is available, check the producer version directly.
+    A nonzero sum can hide both false positives and false negatives. The
+    historical all-zero advisory remains for indexes without a manifest.
 
     States:
       no_index   — DB doesn't exist (skipped)
@@ -1263,8 +1261,9 @@ def _check_stale_math_signal_column() -> dict:
       no_column  — column not present (pre-USER_VERSION-13 DB; skipped —
                    migration will add it on next open)
       empty      — math_signals table is empty (fresh project; skipped)
-      stale      — column exists, table non-empty, but all rows are 0
-      populated  — at least one row has a non-zero value (healthy)
+      stale      — outdated generation or an unstamped all-zero legacy column
+      current    — current producer and no outstanding retries
+      populated  — a non-zero value on a legacy index with no manifest
     """
     try:
         from roam.db.connection import db_exists, open_db
@@ -1307,6 +1306,18 @@ def _check_stale_math_signal_column() -> dict:
                         "pre-migration-#51 DB, will populate on next open"
                     ),
                     "_state": "no_column",
+                }
+            from roam.db.freshness import _manifest_notes
+            from roam.index.manifest import latest_manifest, math_signal_issue
+
+            manifest = latest_manifest(conn)
+            if manifest is not None:
+                issue = math_signal_issue(conn, _manifest_notes(manifest["notes"]))
+                return {
+                    "name": "Stale math_signals column",
+                    "passed": issue is None,
+                    "detail": issue or "No pending math signal refresh",
+                    "_state": "stale" if issue else "current",
                 }
             # Is the table populated at all? Use COUNT + SUM in one query.
             row = conn.execute(

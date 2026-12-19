@@ -66,6 +66,62 @@ ROOT = repo_root()
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize(
+    ("case", "expected", "failed"),
+    [
+        ("ok", gate.OK, []),
+        ("old_owner", gate.FAIL, ["pypi_marker"]),
+        ("missing_extra", gate.FAIL, ["mcp_extra"]),
+        ("missing_readme", gate.FAIL, ["readme_marker"]),
+        ("wrong_namespace", gate.FAIL, ["namespace"]),
+        ("lagging_pin", gate.FAIL, ["release_pair"]),
+        ("yanked", gate.FAIL, ["available_wheel"]),
+        ("absent", gate.FAIL, ["published_release"]),
+        ("wrong_answer", gate.UNKNOWN, None),
+        ("malformed", gate.UNKNOWN, None),
+        ("offline", gate.UNKNOWN, None),
+    ],
+)
+def test_mcp_metadata_preflight(tmp_path, monkeypatch, capsys, case, expected, failed):
+    """The publication comparison must not mistake a local repair for a published one."""
+    import json
+
+    marker = "<!-- mcp-name: io.github.Cranot/roam-code -->"
+    manifest = json.loads((ROOT / "server.json").read_text(encoding="utf-8"))
+    version = manifest["version"]
+    manifest["packages"][0]["version"] = "0.0.0" if case == "lagging_pin" else version
+    if case == "wrong_namespace":
+        manifest["name"] = manifest["name"].lower()
+    (tmp_path / "server.json").write_text(json.dumps(manifest), encoding="utf-8")
+    (tmp_path / "README.md").write_text("" if case == "missing_readme" else marker, encoding="utf-8")
+    (tmp_path / "pyproject.toml").write_text(f'[project]\nversion = "{version}"\n', encoding="utf-8")
+    monkeypatch.setattr(sync, "REPO_ROOT", tmp_path)
+
+    def fetch(url, *, what):
+        if url == "https://api.github.com/repos/Cranot/roam-code":
+            return {"full_name": "Cranot/roam-code"}
+        assert url == gate.PYPI_URL.format(version=version)
+        if case == "offline":
+            raise gate.Unknown("timeout")
+        if case == "absent":
+            raise gate._Absent("404")
+        return {
+            "info": {
+                "name": "roam-code",
+                "version": "0.0.1" if case == "wrong_answer" else version,
+                "description": marker.lower() if case == "old_owner" else marker,
+                "provides_extra": [] if case == "missing_extra" else ["mcp"],
+            },
+            "urls": None if case == "malformed" else [{"packagetype": "bdist_wheel", "yanked": case == "yanked"}],
+        }
+
+    monkeypatch.setattr(gate, "_fetch_json", fetch)
+    assert gate.main(["--mcp-metadata", "--json"]) == expected
+    report = json.loads(capsys.readouterr().out)
+    assert report["status"] == {gate.OK: "OK", gate.FAIL: "FAIL", gate.UNKNOWN: "UNKNOWN"}[expected]
+    assert report.get("failed") == failed
+
+
 def test_the_three_outcomes_are_distinct() -> None:
     """OK / FAIL / UNKNOWN must stay three answers, not two.
 

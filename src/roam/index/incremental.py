@@ -8,7 +8,7 @@ from pathlib import Path, PurePosixPath
 
 from roam.db.connection import find_project_root
 from roam.git_utils import git_status_paths, project_relative_git_paths
-from roam.index.manifest import GitSnapshot, latest_manifest
+from roam.index.manifest import MATH_SIGNALS_VERSION, GitSnapshot, latest_manifest
 from roam.index.parser import FOXPRO_MEMO_SUFFIXES, _pack_scx_sct, detect_language, memo_lookup_scope
 from roam.languages.registry import JS_FAMILY_LANGUAGES
 
@@ -226,11 +226,12 @@ def get_index_changed_files(
     family_paths = {row["path"] for row in rows if row["language"] in JS_FAMILY_LANGUAGES}
     has_python = any(row["language"] == "python" for row in rows)
     previous = latest_manifest(conn) if rows else None
+    from roam.db.freshness import _manifest_notes
+
+    notes = _manifest_notes((previous or {}).get("notes"))
     refresh_paths = set()
     if family_paths:
-        from roam.db.freshness import _manifest_notes
-
-        old_scopes = _manifest_notes((previous or {}).get("notes")).get("js_package_scopes")
+        old_scopes = notes.get("js_package_scopes")
         if js_extractor_versions_need_refresh(previous) or not isinstance(old_scopes, dict):
             refresh_paths = family_paths
         else:
@@ -260,6 +261,19 @@ def get_index_changed_files(
         refresh_paths.update(python_extractor_refresh_paths(conn, previous))
 
     if rows:
+        # A previous build can mix old and new bits, even with no change in
+        # their total. Reparse owners of *all* stored signals exactly once.
+        if notes.get("math_signals_version") != MATH_SIGNALS_VERSION:
+            refresh_paths.update(
+                row[0]
+                for row in conn.execute(
+                    "SELECT path FROM files WHERE id IN "
+                    "(SELECT s.file_id FROM math_signals m JOIN symbols s ON s.id=m.symbol_id)"
+                )
+            )
+        retry = notes.get("math_signals_retry")
+        if isinstance(retry, list):
+            refresh_paths.update(path for path in retry if isinstance(path, str))
         stale = extractor_refresh_languages({row["language"] for row in rows}, previous)
         for row in rows:
             # Previously unrecognized extensions may already have file-only rows.

@@ -220,3 +220,48 @@ def test_find_symbol_id_wrapper_returns_only_ids(tier_project):
     assert isinstance(ids, list)
     assert all(isinstance(x, int) for x in ids)
     assert len(ids) >= 1
+
+
+def test_ambiguous_lookup_keeps_all_candidates_with_bounded_sql(tier_project):
+    """The highest-ranked symbol can live beyond a single SQLite bind batch."""
+    import sqlite3
+
+    with open_db(readonly=True) as db, sqlite3.connect(":memory:") as conn:
+        db.backup(conn)
+        conn.row_factory = sqlite3.Row
+        file_id = conn.execute("SELECT id FROM files WHERE path='src/core.py'").fetchone()[0]
+        rows = [(10000 + i, file_id, "same", f"C{i}.same", "method", i) for i in range(1001)]
+        conn.executemany(
+            "INSERT INTO symbols(id, file_id, name, qualified_name, kind, line_start) VALUES(?,?,?,?,?,?)",
+            rows,
+        )
+        conn.execute("INSERT INTO graph_metrics(symbol_id, pagerank) VALUES(11000, 0.9)")
+        conn.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 999)
+        best, alts = find_symbol_with_alternatives(conn, "same")
+        assert best["id"] == 11000
+        assert [row["id"] for row in alts] == list(range(10000, 11000))
+        chosen = find_symbol(conn, "src/core.py:same", scoped_candidates=True)
+        assert chosen["id"] == 11000
+        assert chosen["_alternatives_count"] == 1000
+        assert [r["line"] for r in chosen["_scoped_candidates"]] == list(range(20))
+
+
+def test_single_result_materializes_only_the_winner(tier_project, monkeypatch):
+    from roam.commands import resolve
+
+    stamp = resolve._stamp_tier
+    stamped = []
+
+    def record(row, tier):
+        stamped.append(row["id"])
+        return stamp(row, tier)
+
+    monkeypatch.setattr(resolve, "_stamp_tier", record)
+    with open_db(readonly=True) as conn:
+        chosen = find_symbol(conn, "e")
+        assert chosen["_ambiguous"] and chosen["_resolution_tier"] == "fuzzy"
+        assert stamped == [chosen["id"]]
+        best, alts = find_symbol_with_alternatives(conn, "e")
+        assert best["id"] == chosen["id"]
+        assert len(alts) == chosen["_alternatives_count"]
+        assert sorted(stamped[1:]) == sorted([best["id"], *(row["id"] for row in alts)])

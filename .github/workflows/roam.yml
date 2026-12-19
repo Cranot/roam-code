@@ -1,13 +1,11 @@
-# Example workflow: roam-code analysis on pull requests.
+# Manual example for running roam-code with workflow_dispatch.
 #
-# PURPOSE: This file is a reference template showing users how to set up
-# roam-code analysis in their own repositories. It is NOT active CI for
-# this repo — use roam-ci.yml for that.
+# Review the permissions, package pin, SARIF settings and gate below.
+# Copy to .github/workflows/roam.yml on your default branch, then select
+# Run workflow in the Actions tab. This trigger has no pull request context.
 #
-# TO USE IN YOUR REPO: Copy this file to .github/workflows/roam.yml in
-# your repository. No other changes needed for a basic setup.
-#
-# See docs/ci-integration.md for the full configuration reference.
+# For automatic PR checks, preview "roam ci-setup --platform github".
+# See docs/ci-integration.md for both paths and their output locations.
 
 # All jobs declare timeout-minutes as a teaching example —
 # GitHub's default is 6 hours, which is too long for typical

@@ -17,7 +17,7 @@ from roam.deprecation import set_active_deprecation_notice as _set_active_deprec
 
 # Lazy-loading command group: imports command modules only when invoked.
 # This avoids importing networkx (~500ms) on every CLI call.
-# Total: 288 invokable command names (281 canonical commands + 7 alias names).
+# Total: 290 invokable command names (283 canonical commands + 7 alias names).
 # Guarded against registry drift by scripts/sync_surface_counts.py.
 # Deprecated commands map to a structured record. When a user invokes a
 # deprecated name we still resolve it (no breaking change) and print a
@@ -283,6 +283,8 @@ _COMMANDS = {
     "review-accept": ("roam.commands.cmd_review", "review_accept_cmd"),
     "review-verify": ("roam.commands.cmd_review", "review_verify_cmd"),
     "capsule": ("roam.commands.cmd_capsule", "capsule"),
+    "states": ("roam.commands.cmd_states", "states_cmd"),
+    "cutover": ("roam.commands.cmd_cutover", "cutover_cmd"),
     "case-table": ("roam.commands.cmd_case_table", "case_table"),
     "path-coverage": ("roam.commands.cmd_path_coverage", "path_coverage"),
     "plugins": ("roam.commands.cmd_plugins", "plugins_cmd"),
@@ -739,6 +741,8 @@ _CATEGORIES = {
         "risk",
         "migration-safety",
         "api-drift",
+        "states",
+        "cutover",
         "case-table",
         "path-coverage",
         "capsule",

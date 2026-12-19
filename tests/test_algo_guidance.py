@@ -208,6 +208,239 @@ def review_cases(tmp_path, monkeypatch):
     return get
 
 
+def test_accumulation_examples_expose_rounding_stage_and_cancellation(review_cases):
+    import math
+    from decimal import ROUND_HALF_UP, Decimal
+
+    def nearest(tenths):
+        return int((Decimal(tenths) / 10).to_integral_value(rounding=ROUND_HALF_UP))
+
+    differences, folds = set(), set()
+    for case in review_cases("accumulation"):
+        if case["kind"] == "round":
+            values = case["tenths"]
+            per_term, on_total = sum(map(nearest, values)), nearest(sum(values))
+            assert (per_term, on_total) == (case["per_term"], case["on_total"])
+            differences.add(per_term - on_total)
+        else:
+            assert case["kind"] == "binary64"
+            # sum() can vary across Python versions. The example uses explicit left-to-right additions.
+            running = 0.0
+            for term in case["terms"]:
+                running += float(term)
+            assert running == case["left_fold"]
+            assert math.fsum(map(float, case["terms"])) == case["exact"] == sum(map(int, case["terms"]))
+            folds.add((running, case["exact"]))
+    assert {-1, 0, 1} <= differences and {(0, 1), (1, 1)} <= folds
+
+
+def test_extrema_examples_check_identity_and_empty_inputs(review_cases):
+    tied = empty = sentinel_wrong = False
+    for case in review_cases("max-min"):
+        scores = case["scores"]
+        empty |= not scores
+        for direction, choose in (("min", min), ("max", max)):
+            first = choose(range(len(scores)), key=scores.__getitem__, default=None)
+            last = choose(reversed(range(len(scores))), key=scores.__getitem__, default=None)
+            assert (first, last) == (case[direction + "_first"], case[direction + "_last"])
+            tied |= first != last
+            sentinel_wrong |= bool(scores) and choose([0, *scores]) != choose(scores)
+    assert tied and empty and sentinel_wrong
+
+
+def test_grouping_examples_preserve_non_adjacent_rows_and_zero_groups(review_cases):
+    from itertools import groupby
+
+    splits = loses_zero = merges_keys = False
+    for case in review_cases("groupby"):
+        buckets = {}
+        for i, key in enumerate(case["keys"]):
+            buckets.setdefault((type(key), key), []).append(i)
+        groups = list(buckets.values())
+        totals = [sum(case["amounts"][i] for i in rows) for rows in groups]
+        assert groups == case["groups"] and totals == case["totals"]
+        splits |= len(list(groupby(case["keys"]))) > len(groups)
+        loses_zero |= 0 in totals
+        merges_keys |= len(set(map(str, case["keys"]))) < len(groups)
+    assert splits and loses_zero and merges_keys
+
+
+def test_unique_examples_keep_order_multiplicity_and_payload_conflicts(review_cases):
+    from collections import Counter
+
+    equal = conflict = reordered = merges_types = unhashable = False
+    for case in review_cases("unique"):
+        keys, values = case["keys"], case["payloads"]
+        assert len(keys) == len(values)
+        # Compare by type and value without assuming the keys support hashing.
+        groups = [[j for j, other in enumerate(keys) if type(other) is type(key) and other == key] for key in keys]
+        first = [i for i, group in enumerate(groups) if i == group[0]]
+        last = [i for i, group in enumerate(groups) if i == group[-1]]
+        counts = [len(groups[i]) for i in first]
+        conflicts = [i for i, group in enumerate(groups) if values[i] != values[group[0]]]
+        assert (first, last) == (case["first"], case["last"])
+        assert (counts, conflicts) == (case["counts"], case["conflicts"])
+        assert sum(counts) == len(keys)
+        equal |= any(len(group) > 1 for group in groups) and not conflicts
+        conflict |= bool(conflicts)
+        first_keys, last_keys = ([groups[i][0] for i in positions] for positions in (first, last))
+        reordered |= first_keys != last_keys and Counter(first_keys) == Counter(last_keys)
+        try:
+            merges_types |= len(dict.fromkeys(keys)) != len(first)
+        except TypeError:
+            unhashable = True
+    assert equal and conflict and reordered and merges_types and unhashable
+
+
+def test_power_examples_identify_precision_and_exponent_domain(review_cases):
+    from fractions import Fraction
+
+    loses_precision = reciprocal = zero_exponent = refused = False
+    for case in review_cases("manual-power"):
+        base, exponent = case["base"], case["exponent"]
+        if "error" in case:
+            assert base == 0 and exponent < 0 and case["error"] == "division_by_zero"
+            with pytest.raises(ZeroDivisionError):
+                Fraction(base) ** exponent
+            refused = True
+            continue
+        exact = Fraction(base) ** exponent
+        assert str(exact) == case["exact"]
+        loses_precision |= exponent > 0 and float(base) ** exponent != exact
+        reciprocal |= exponent < 0 and exact.denominator > 1
+        zero_exponent |= exponent == 0 and exact == 1
+    assert loses_precision and reciprocal and zero_exponent and refused
+
+
+def test_gcd_examples_include_zero_and_unrepresentable_magnitude(review_cases):
+    from math import gcd
+
+    both_zero = negative = wider = False
+    for case in review_cases("manual-gcd"):
+        a, b = case["inputs"]
+        result = case["gcd"]
+        assert result == gcd(a, b) == gcd(b, a) == gcd(abs(a), abs(b))
+        both_zero |= a == b == result == 0
+        negative |= min(a, b) < 0 < result
+        wider |= -(2**31) <= min(a, b) and max(a, b) < 2**31 <= result
+    assert both_zero and negative and wider
+
+
+def test_reverse_examples_separate_encoding_damage_from_combining_marks(review_cases):
+    invalid_utf8 = invalid_utf16 = split_cluster = ascii_control = False
+    for case in review_cases("string-reverse"):
+        clusters = ["".join(map(chr, group)) for group in case["clusters"]]
+        text = "".join(clusters)
+        reversed_points, reversed_clusters = text[::-1], "".join(reversed(clusters))
+        assert list(map(ord, reversed_points)) == case["by_point"]
+        assert list(map(ord, reversed_clusters)) == case["by_cluster"]
+        for encoding, width, field in (("utf-8", 1, "utf8_valid"), ("utf-16-le", 2, "utf16_valid")):
+            raw = text.encode(encoding)
+            units = [raw[i : i + width] for i in range(0, len(raw), width)]
+            try:
+                decoded = b"".join(reversed(units)).decode(encoding)
+            except UnicodeDecodeError:
+                assert not case[field]
+            else:
+                assert case[field] and decoded == reversed_points
+        invalid_utf8 |= not case["utf8_valid"]
+        invalid_utf16 |= not case["utf16_valid"]
+        split_cluster |= case["utf16_valid"] and reversed_points != reversed_clusters
+        ascii_control |= text.isascii() and reversed_points == reversed_clusters
+    assert invalid_utf8 and invalid_utf16 and split_cluster and ascii_control
+
+
+def test_sorting_examples_distinguish_ties_comparators_and_mutation(review_cases):
+    lexical_changes = tie_changes = mutates_alias = False
+    for case in review_cases("sorting"):
+        keys = case["keys"]
+        rows = list(range(len(keys)))
+        alias = rows
+
+        def numeric(i):
+            return int(keys[i])
+
+        ordered = sorted(rows, key=numeric)
+        assert ordered == case["numeric"]
+        assert sorted(rows, key=keys.__getitem__) == case["lexical"]
+        assert alias == list(range(len(keys)))
+        lexical_changes |= ordered != case["lexical"]
+        tie_changes |= ordered != sorted(reversed(rows), key=numeric)
+        rows.sort(key=numeric)
+        assert alias == ordered
+        mutates_alias |= alias != list(range(len(keys)))
+    assert lexical_changes and tie_changes and mutates_alias
+
+
+@pytest.mark.parametrize("task", ["string-concat", "quadratic-string"])
+def test_string_building_examples_expose_prefixes_and_late_errors(task, review_cases):
+    final_only = hides_prefixes = extra_reads = loses_seed = False
+    for case in review_cases(task):
+        seed, parts = case["seed"], case["parts"]
+        visits, prefixes = [], []
+
+        def source():
+            for i, part in enumerate(parts):
+                visits.append(i)
+                yield part
+
+        current = seed
+        try:
+            for part in source():
+                current += part
+                if "prefixes" in case:
+                    prefixes.append(current)
+        except TypeError:
+            assert visits[-1] == case["error_at"]
+        else:
+            assert current == case["result"]
+        assert visits == case["visits"] and prefixes == case.get("prefixes", [])
+
+        visits.clear()
+        if "error_at" in case:
+            with pytest.raises(TypeError):
+                "".join([seed, *source()])
+            extra_reads |= len(visits) > len(case["visits"])
+        else:
+            assert "".join([seed, *source()]) == current
+            final_only |= bool(parts) and "prefixes" not in case
+            hides_prefixes |= len(prefixes) > 1 and prefixes[-1] == current
+            loses_seed |= not parts and "".join(parts) != current
+    assert final_only and hides_prefixes and extra_reads and loses_seed
+
+
+@pytest.mark.parametrize(
+    ("task", "original", "language", "condition"),
+    [
+        ("string-concat", "loop-concat", "python", "prefix"),
+        ("quadratic-string", "augment-concat", "go", "seed"),
+        ("manual-power", "loop-multiply", "python", "negative"),
+        ("manual-gcd", "manual-gcd", "c", "unsigned"),
+        ("string-reverse", "manual-reverse", "js", "grapheme"),
+        ("sorting", "manual-sort", "python", "stable"),
+        ("accumulation", "manual-sum", "cpp", "initial"),
+        ("max-min", "manual-loop", "ts", "empty"),
+        ("groupby", "manual-check", "python", "adjacent"),
+        ("unique", "nested-dedup", "python", "hashable"),
+    ],
+)
+def test_conditional_rewrites_reach_sarif_as_review_only(task, original, language, condition):
+    from roam.catalog.tasks import best_way, get_tip
+    from roam.output.sarif import algo_to_sarif
+
+    option = best_way(task)["id"]
+    tip = get_tip(task, option, language)
+    assert condition in tip.lower() and tip == get_tip(task, original, language)
+    if task == "manual-gcd":
+        assert "__gcd" not in tip and "__gcd" not in best_way(task)["tip"]
+    finding = dict(
+        task_id=task, detected_way=original, suggested_way=option, tip=tip, location="sample.py:2", fix="return 0"
+    )
+    (result,) = algo_to_sarif([finding])["runs"][0]["results"]
+    assert result["properties"]["review_only"] is True
+    assert "fixes" not in result
+
+
 def test_materialization_cases_preserve_counts_and_fields(review_cases):
     seen = set()
     for case in review_cases("avoid-materialization"):

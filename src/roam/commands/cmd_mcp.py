@@ -128,7 +128,7 @@ def mcp(transport, host, port, no_auto_index, list_tools, list_tools_json, compa
 
     \b
     requires:
-      pip install roam-code[mcp]
+      python -m pip install "roam-code[mcp]"
     """
     # Pure info modes: delegate verbatim. The underlying mcp_cmd returns
     # before any freshness check in these branches, so there's no extra

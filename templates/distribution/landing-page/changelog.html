@@ -22,10 +22,10 @@
   <meta property="og:url" content="https://roam-code.com/changelog">
   <meta property="og:image" content="https://roam-code.com/og-code-analysis.png">
   <meta name="twitter:image" content="https://roam-code.com/og-code-analysis.png">
-  <meta name="twitter:image:alt" content="Roam — Give your agent a code map.">
+  <meta name="twitter:image:alt" content="Roam — What changes? What must stay true?">
   <meta property="og:image:width" content="1731">
   <meta property="og:image:height" content="909">
-  <meta property="og:image:alt" content="Roam — Give your agent a code map.">
+  <meta property="og:image:alt" content="Roam — What changes? What must stay true?">
 
   <script type="application/ld+json">
   {
@@ -88,6 +88,29 @@
 <p>All notable changes to <a href="https://github.com/Cranot/roam-code">roam-code</a> will be documented in this file.</p>
 <p>The format is based on <a href="https://keepachangelog.com/">Keep a Changelog</a>, and this project adheres to <a href="https://semver.org/">Semantic Versioning</a>.</p>
 <h2>[Unreleased]</h2>
+<h3>Added</h3>
+<ul>
+<li><code>states</code> finds a minimum set of checks distinguishing observed state pairs. <code>cutover</code> looks for a tested return from every rollout step. Both read the same <a href="https://github.com/Cranot/roam-code/blob/main/docs/concepts/detector-evidence.md#check-a-rollout-and-its-return-paths">local model</a> and are available through the full MCP preset.</li>
+<li><code>fingerprint --counterparts PLAN</code> and <code>roam_fingerprint(counterparts=...)</code> shortlist possible matches across two source trees before indexing. Inspect term locations, source references, weak overlaps and missing coverage in the <a href="https://github.com/Cranot/roam-code/blob/main/docs/concepts/detector-evidence.md#find-possible-counterparts-across-source-trees">review guide</a>.</li>
+</ul>
+<ul>
+<li><code>evidence-diff --claims</code> can find changed PHP helpers with <code>--changed-context N</code> and encode repeated group members as indices with <code>--compact-claims</code>. <code>roam_evidence_diff</code> now accepts claim manifests and can run before indexing.</li>
+<li><code>case-table --runner-results</code> joins separate reference and observed JSONL captures against a common input plan. Missing outputs remain unknown. For a complete membership comparison, <code>--emit-test</code> also returns the paired document for replay.</li>
+<li><code>algo --procedure-frame</code> and its <code>math</code> alias list inputs, calls, work areas, writes and unresolved statements in a FoxPro procedure or memo method.</li>
+<li><code>affected-tests --first N</code> suggests a limited first run, explains each selected test file and counts the matches left out. It also checks JS and TS module imports when the index lacks a matching symbol edge.</li>
+</ul>
+<p>See <a href="https://github.com/Cranot/roam-code/blob/main/docs/concepts/verification-evidence.md#find-changed-helpers-with-a-small-review-budget">reviewing citations</a> and <a href="https://github.com/Cranot/roam-code/blob/main/docs/concepts/detector-evidence.md#compare-separate-program-runs">comparing separate runs</a> for examples and limits.</p>
+<h3>Fixed</h3>
+<ul>
+<li>Python call tracing now follows a local alias assigned once from a same-file helper that imports and returns one module. Conditional imports and ambiguous assignments can still leave gaps.</li>
+<li>For supported rollouts, <code>cutover</code> lists the states from the goal back to the start in <code>goal_return_path</code>. The shared <code>return_steps</code> graph also covers returns from intermediate states.</li>
+<li><code>workflow</code> previews use the same argument binding as the recipe runner.</li>
+<li><code>roam index</code> refreshes files with outdated stored math signals. Before refresh, affected scans disclose incomplete evidence. When switching to an older release, rebuild its index with <code>roam index --force</code> before comparing detector output.</li>
+<li><code>trace</code> now reports <code>edge_count</code> in the same units as <code>--max-hops</code>. The legacy JSON <code>hops</code> count still includes both endpoints.</li>
+<li><code>affected-tests</code> respects a custom Node test launcher even when a Vitest include matches. Inspect direct local imports in <code>runner_reviews</code> before choosing a command.</li>
+<li>Packet comparisons disclose empty inputs, incompatible repository or schema declarations and differences in declared revisions.</li>
+<li>When a JavaScript test runner is unknown, <code>affected-tests</code> can point to a local Node test entry for review while withholding the command.</li>
+</ul>
 <h2>[14.4.0] — 2026-12-18</h2>
 <p>A rewrite can issue the right number of refunds to the wrong accounts. Roam can compare the actual recipients, find a change behind a cited function and generate a regression test for the cases you reviewed.</p>
 <p><strong>After upgrading</strong>, run <code>roam index --force</code> once per existing project to refresh language mappings and graph edges.</p>

@@ -103,6 +103,17 @@ the selected source printed. The MCP diff tool still requires actual diff text.
 
 ## Selected checks, applicable inputs, and completed checks
 
+Choose checks explicitly with `roam --json verify --checks syntax,tests src/jobs.py`.
+Repeating `--checks` combines the requested names. Each check runs at
+most once in the normal check order. Use `--checks all` on its own.
+An unknown name such as `test`, an empty entry or mixing `all` with
+individual checks stops the command before indexing or changing configuration.
+The CLI exits 2. JSON reports `error_code: INVALID_OPTIONS`,
+`summary.state: invalid_checks` and an empty `summary.checks_run`.
+Correct the selection and run it again. A valid selection still needs
+applicable inputs and completed checks. This validation applies to the
+explicit CLI option. Configuration file selection follows its own rules.
+
 ### Historical replay with no scanned commits
 
 `postmortem` distinguishes a Git enumeration failure (`range_unavailable`)
@@ -460,7 +471,15 @@ For a trusted checkout, try `roam --json verify --checks tests billing/current.p
 Verify starts from the file and keeps its broader set of candidates. A
 file-level request can include tests that read a literal path through
 supported file operations, even when they never import the changed code.
-Some input paths are computed at runtime and remain invisible.
+Python tests that loop over a known directory and call `read_text()` or
+`read_bytes()` on the loop variable can also appear as `FILE_INPUT`. This
+covers literal basename patterns in `glob`, `rglob` and `glob("**/*.py")`,
+including a surrounding `sorted()`. Roam compares the changed paths with
+the pattern without walking the directory. Conditions may skip a matched
+file. Dynamic paths, indirect readers and comprehensions can remain
+invisible. A possible file read takes precedence over a possible CLI
+launch or a naming convention. Inspect the reason before assuming that
+an early list includes every relevant check.
 
 When more than 25 pytest files qualify, changed test files keep first
 priority. Verify then promotes direct calls or references to functions
@@ -489,11 +508,14 @@ A zero pytest exit code is not enough. Roam requests a fresh temporary JUnit
 report and checks its testcase outcomes against the reported counters.
 Collect-only, setup-only, entirely skipped/expected-failure runs, missing or
 inconsistent reports, and reports over 16 MiB cannot establish passing test
-execution. Successful verification requires at least one reported passing test
-and no failures or errors. A mixed passing/skipped run exposes both counts;
-it does not mean the skipped tests executed. The report is removed afterward.
-Project selection settings remain in effect: these results do not establish
-that every test in each targeted file was selected or that coverage is complete.
+execution. Successful verification requires zero failures or errors and at
+least one passing pytest call in **each targeted file**. Roam checks the
+collected node paths relative to pytest's root. If project filters select
+only unrelated tests, inspect `categories.tests.test_execution.targets_without_pass`.
+Missing or inconsistent path evidence keeps verification incomplete.
+Plugins that rewrite node IDs can prevent a match. A passing file can still
+contain skipped and deselected cases. Project filters remain in effect.
+Roam removes both temporary reports after the run.
 
 Pytest's combined stdout/stderr capture is limited to 8 MiB. Overflow, capture
 failure, timeout, or unverified process cleanup keeps the selected check
@@ -785,6 +807,24 @@ Historical prompt-design observations can motivate interface conventions.
 They are not universal laws across current models, carriers, or tasks, and
 they do not by themselves qualify an automatic routing or promotion policy.
 
+## Check the scope of two evidence packets
+
+Run `roam --json evidence-diff old.json new.json` on two local packet files.
+Read `summary.state` before using the field deltas. An empty packet,
+unavailable packet, conflicting declared repositories or different schema
+major versions make the comparison partial. If a packet cannot be read,
+`packet_unavailable` means scalar changes cannot be assessed. Treat any
+listed references, findings and artifacts as inventory from the readable
+side. Confirm additions and removals using two readable packets. A minor
+schema version change can appear as schema drift without making the
+comparison partial.
+
+`summary.identity_lineage` compares the declared `repo_id`, `commit_sha`
+and `git_range` strings. Each can be `same`, `different` or `unknown`.
+Different commits or ranges are expected when reviewing a change. These
+labels cannot establish ancestry, verify repository identity or recover a
+missing declaration. For source citations, use the pinned Git mode below.
+
 ## Review many source citations across two commits
 
 Use `roam --json evidence-diff --claims claims.json` in the repository
@@ -866,6 +906,50 @@ across unique path and blob pairs. Use separate batches per repository
 and commit pair. Keep the same relevant context in each batch. Exit code
 2 indicates an unavailable comparison or invalid invocation. A successful
 comparison can still leave evidence incomplete.
+
+### Find changed helpers with a small review budget
+
+When a caller has unchanged inputs and missing PHP context, try one extra file.
+
+```bash
+roam --json --budget 0 evidence-diff --claims claims.json --changed-context 1
+```
+
+Roam checks changed PHP paths outside the manifest at both commits. It
+looks for unresolved qualified methods, including names below the 20 shown
+in the hints. A method must have one matching declaration at the same
+path in both snapshots. The search covers only supplied files and readable
+candidates in the diff. Check other definitions, including unchanged helpers,
+separately. A moved or one-sided method stays unresolved.
+
+The first file reaches the most distinct claim IDs. Each further choice
+prefers IDs still uncovered, then total IDs, then path order. Repetition
+within a claim adds no weight. Roam adds up to the requested 1–32 files and
+repeats the review once. Check `changed_context.selected`, `omitted`,
+`ambiguous_targets`, `unpaired_targets` and `unexamined`. A new hint may
+require another pass with explicit paths. A different file set can turn
+`unchanged_inputs` into `unknown` even for an unrelated edit.
+
+The limit controls files added to the review. The initial scan can read
+up to 128 extra PHP paths within the shared file and byte limits. If the
+scan exceeds the path limit (`file_limit`) or fails (`unavailable`), the
+original comparison remains available with `partial_success`. Prefer
+explicit `context` when you already know the helper. It uses fewer Git
+processes and also includes unchanged files.
+
+For long IDs repeated across many groups, add `--compact-claims` in JSON
+mode. With `group_id_format=zero_based_claim_indices`, each `review_groups`
+or `context_hints` entry carries `claim_indices` in place of `ids`.
+Recover each group's original IDs in order before filtering or reordering
+the claims.
+
+```python
+ids = [report["claims"][i]["id"] for i in group["claim_indices"]]
+```
+
+The MCP tool `roam_evidence_diff` accepts a local `claims` file with
+optional `changed_context` and `compact_claims`. Both file-based modes
+work before indexing. Use the CLI for stdin.
 
 ## Maintaining documentation claims
 

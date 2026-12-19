@@ -11,7 +11,7 @@ import sys
 import time
 from contextlib import closing, contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import click
@@ -776,6 +776,27 @@ def _record_query_index(ctx: click.Context, root: Path, freshness: QueryIndexFre
             if freshness_priority(previous.state, skipped=previous.skipped) >= rank:
                 continue
         observations.by_root[root] = freshness
+
+
+def observe_math_signals(conn: sqlite3.Connection) -> str | None:
+    """Disclose derived-row drift only for scans that use the detector catalog."""
+    from roam.index.manifest import math_signal_issue
+
+    try:
+        row = _latest_index_manifest(conn)
+        issue = math_signal_issue(conn, _manifest_notes(row[3] if row else None))
+    except sqlite3.Error as exc:
+        log_swallowed("index_freshness:math_signals", exc)
+        issue = "Could not read the indexed math signals. Run `roam index`"
+    if issue:
+        ctx = click.get_current_context(silent=True)
+        current = query_index_freshness()
+        # Never mask actual edits or bypass strict refusal. With matching bytes
+        # and unverified signals, disclose uncertainty without inventing edits.
+        if ctx is not None and current is not None and not current.degraded:
+            degraded = replace(current, changed_files=None, reason=issue, skipped=False)
+            _record_query_index(ctx, _query_index_observations(ctx).root, degraded)
+    return issue
 
 
 def check_query_index_policy(ctx: click.Context, freshness: QueryIndexFreshness, *, warn: bool) -> None:

@@ -28,7 +28,6 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
-from unittest.mock import patch
 
 EDGE_KINDS = ("file_imports", "calls", "uses", "test_map_direct")
 
@@ -180,11 +179,20 @@ def measure(fixture_dir: Path | None = None, workdir: Path | None = None) -> dic
     try:
         shutil.copytree(fixture_dir / "project", project)
         _git_init(project)
-        with patch.dict(os.environ, {"ROAM_DB_DIR": str(base / "index")}):
+        # Restoring the entire environment can drop inherited empty Git
+        # configuration values from later Windows child processes.
+        previous = os.environ.get("ROAM_DB_DIR")
+        os.environ["ROAM_DB_DIR"] = str(base / "index")
+        try:
             output, code = _invoke(["index"], project)
             if code != 0:
                 raise RuntimeError(f"roam index failed on the gauge fixture:\n{output}")
             return measure_indexed(project, truth)
+        finally:
+            if previous is None:
+                os.environ.pop("ROAM_DB_DIR", None)
+            else:
+                os.environ["ROAM_DB_DIR"] = previous
     finally:
         if owned:
             shutil.rmtree(base, ignore_errors=True)

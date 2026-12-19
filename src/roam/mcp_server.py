@@ -92,17 +92,19 @@ except Exception as exc:  # noqa: BLE001 — optional-feature import; degrades g
 
 def _fastmcp_unavailable_message() -> str:
     """Return the operator-facing message for an unavailable MCP transport."""
+    from roam.mcp_extras.preflight import uvx_mcp_command
+
     if _FASTMCP_IMPORT_ERROR and "No module named 'fastmcp'" not in _FASTMCP_IMPORT_ERROR:
-        return (
-            "fastmcp transport unavailable for the MCP server.\n"
-            f"import error: {_FASTMCP_IMPORT_ERROR}\n"
-            "repair it with:  pip install roam-code[mcp]\n"
-            "if this looks unexpected, run `roam doctor` to diagnose your install."
-        )
+        issue = f"fastmcp transport unavailable for the MCP server.\nimport error: {_FASTMCP_IMPORT_ERROR}"
+    else:
+        issue = "fastmcp is required for the MCP server."
+    launch = uvx_mcp_command("mcp")
+    isolated = f"With uvx, run {launch}\n" if launch else ""
     return (
-        "fastmcp is required for the MCP server.\n"
-        "install it with:  pip install roam-code[mcp]\n"
-        "if this looks unexpected, run `roam doctor` to diagnose your install."
+        f"{issue}\n"
+        'In the active environment, run python -m pip install "roam-code[mcp]"\n'
+        f"{isolated}"
+        "If this looks unexpected, run `roam doctor` to diagnose your install."
     )
 
 
@@ -5029,6 +5031,8 @@ def _check_cold_start(name: str, kwargs: dict):
     tool should proceed to its real body.
     """
     root = kwargs.get("root", ".")
+    if name == "roam_fingerprint" and kwargs.get("counterparts"):
+        return None  # The manifest reads both panels directly, before indexing.
     return _mcp_preflight.maybe_cold_start_envelope(name, root)
 
 
@@ -6338,7 +6342,7 @@ def _run_roam(args: list[str], root: str = ".") -> dict:
     from roam.db.freshness import refuse_stale_index, valid_index_freshness_metadata
 
     # Cache lookup — only for read-only commands.
-    if args and args[0] in _CACHEABLE_COMMANDS and not refuse_stale_index():
+    if args and args[0] in _CACHEABLE_COMMANDS and "--counterparts" not in args and not refuse_stale_index():
         cache_key = (Path.cwd(), *args)
         identity = _cache_index_identity()
         cached = _ROAM_RESULT_CACHE.get(cache_key) if identity is not None else None
@@ -7054,7 +7058,18 @@ def _compound_envelope(
     # A change review needs an actual diff. Other compounds can legitimately
     # include a clean diff alongside symbol-specific assessments.
     if command == "review-change":
-        _CHILD_DEGRADED_STATES.update({"no_changes", "empty_diff"})
+        _CHILD_DEGRADED_STATES.update(
+            {
+                "no_changes",
+                "empty_diff",
+                "index_stale",
+                "partial_index",
+                "git_error",
+                "git_timeout",
+                "git_not_available",
+                "unsupported_staged",
+            }
+        )
     _CHILD_DEGRADED_RESOLUTIONS = {"unresolved", "fuzzy"}
     workflow_recipe = meta.pop("workflow_recipe", None) or _COMPOUND_WORKFLOW_RECIPES.get(command)
     # Round 4 #9: replace the static recipe pick with a signal-based
@@ -7094,16 +7109,14 @@ def _compound_envelope(
             # W805-OOO: child reached sections but discloses degraded
             # execution via state/resolution signals. Track for
             # failed_subcommands propagation (Pattern-2 + Pattern-1-V-D).
-            # NOTE: partial_success=True alone is intentionally NOT checked
-            # here — a resolved child may set partial_success=True for
-            # data-quality reasons (no tests, no complexity rows, etc.)
-            # that do NOT indicate symbol resolution failure. Using only
-            # state and resolution avoids false positives on clean corpora
-            # where the symbol resolves but the project is minimal.
+            # A change review needs all three comparisons to cover the
+            # requested scope. Other recipes may resolve a symbol fully
+            # despite a child disclosing missing optional data.
             _csummary = data.get("summary") or {}
             if (
                 _csummary.get("state") in _CHILD_DEGRADED_STATES
                 or _csummary.get("resolution") in _CHILD_DEGRADED_RESOLUTIONS
+                or (command == "review-change" and _csummary.get("partial_success") is True)
             ):
                 _degraded_sections.append(name)
 
@@ -7141,7 +7154,7 @@ def _compound_envelope(
             if _cr in _CHILD_DEGRADED_RESOLUTIONS and _compound_state is None:
                 _compound_state = _cr
         if _compound_state is None:
-            _compound_state = "unresolved"
+            _compound_state = "partial_review" if command == "review-change" and _degraded_sections else "unresolved"
     all_failed = bool(failed_subcommands) and not bool(sections)
     # Default verdict pick: aggregate sub-verdicts; fall back to a
     # diagnostic string that names the count instead of the silent
@@ -7404,29 +7417,45 @@ def review_change(staged: bool = False, commit_range: str = "", budget: int = 0,
     Parameters
     ----------
     staged:
-        If True, analyze staged changes only.
+        Analyze staged changes only. Breaking changes require a committed
+        range and are marked unavailable for a staged-only request.
     commit_range:
-        Git range like ``main..HEAD`` for branch comparison.
+        Git range like ``main..HEAD`` for branch comparison. Takes precedence
+        over ``staged`` for all three checks.
     budget:
         Max output tokens (0 = unlimited). Truncates intelligently.
 
     Returns: risk score, breaking changes, and structural delta.
-    Each section includes its own verdict.
+    Each section includes its own verdict. With no arguments, risk and
+    structural diff cover unstaged changes. Breaking uses a separate
+    Git target, identified in summary.comparison_basis.
     """
     budget_args = ["--budget", str(budget)] if budget else []
     risk_args = budget_args + ["pr-risk"]
     breaking_args = budget_args + ["breaking"]
     diff_args = budget_args + ["pr-diff"]
 
-    if staged:
-        risk_args.append("--staged")
-        diff_args.append("--staged")
     if commit_range:
+        risk_args.append(commit_range)
         breaking_args.append(commit_range)
         diff_args.extend(["--range", commit_range])
+    elif staged:
+        risk_args.append("--staged")
+        diff_args.append("--staged")
 
     risk_data = _run_roam(risk_args, root)
-    breaking_data = _run_roam(breaking_args, root)
+    if staged and not commit_range:
+        # The breaking CLI accepts only a Git target. Its default compares
+        # against HEAD~1 and could report an unrelated committed change.
+        breaking_data = {
+            "summary": {
+                "state": "unsupported_staged",
+                "partial_success": True,
+                "verdict": "Staged breaking changes unavailable. Supply commit_range after committing.",
+            }
+        }
+    else:
+        breaking_data = _run_roam(breaking_args, root)
     diff_data = _run_roam(diff_args, root)
 
     result = _compound_envelope(
@@ -7437,6 +7466,13 @@ def review_change(staged: bool = False, commit_range: str = "", budget: int = 0,
             ("pr_diff", diff_data),
         ],
     )
+    if not staged and not commit_range and "breaking_changes" in result:
+        # Keep the default CLI calls, including breaking's first-commit
+        # fallback to HEAD. Disclose the comparison even to verdict readers.
+        target = breaking_data.get("target")
+        summary = result["summary"]
+        summary["comparison_basis"] = {"pr_risk": "unstaged", "breaking_changes": target, "pr_diff": "unstaged"}
+        summary["verdict"] += f" | Risk and structure cover unstaged changes. Breaking target: {target or 'unknown'}."
     return _apply_budget(result, budget)
 
 
@@ -11436,13 +11472,12 @@ def changelog(since: str = "", suggest: bool = False, root: str = ".") -> dict:
     description=(
         "List test candidates after editing a symbol or file. Runtime inputs may affect other tests. "
         "Run broader checks for unverified configuration paths. "
-        "Use when user asks 'which tests do I run?', 'what tests cover X?', or "
-        "after Edit/Write. Walks reverse-dependencies with hop distance — closer "
-        "hops run first. For a full pre-commit check (blast radius + fitness + "
+        "Use first for a limited first run with a reason per file. Check omitted matches. "
+        "For a full pre-commit check (blast radius + fitness + "
         "tests), use roam_prepare_change."
     ),
 )
-def affected_tests(symbol: str = "", staged: bool = False, root: str = ".") -> dict:
+def affected_tests(symbol: str = "", staged: bool = False, root: str = ".", first: int | None = None) -> dict:
     """Find test files that exercise changed code.
 
     Call this to know which tests to run after making changes. Walks
@@ -11458,12 +11493,16 @@ def affected_tests(symbol: str = "", staged: bool = False, root: str = ".") -> d
         ``_PARAM_ALIASES`` with a deprecation warning.
     staged:
         If True, analyze staged changes only.
+    first:
+        Suggest up to this many test files. Inspect omissions before choosing a wider run.
     """
     args = ["affected-tests"]
     if symbol:
         args.append(symbol)
     if staged:
         args.append("--staged")
+    if first is not None:
+        args.extend(["--first", str(first)])
     return _run_roam(args, root)
 
 
@@ -11499,9 +11538,14 @@ def test_gaps(changed: bool = True, severity: str = "medium", files: str = "", r
 
 @_tool(
     name="roam_algo",
-    description="Review algorithm choices. Use task='repeated-lookup' for first matches and ordered groups.",
+    description=(
+        "Review algorithm choices. Use task='repeated-lookup' for first matches and ordered groups. "
+        "Use procedure_frame='orders.prg:Post' to inspect one FoxPro procedure."
+    ),
 )
-def algo(task: str = "", confidence: str = "", root: str = ".", limit: int | None = None) -> dict:
+def algo(
+    task: str = "", confidence: str = "", root: str = ".", limit: int | None = None, procedure_frame: str = ""
+) -> dict:
     """Review candidates for algorithm changes and their behavioral constraints.
 
     WHEN TO USE: Call this to find code that uses naive algorithms when
@@ -11521,10 +11565,15 @@ def algo(task: str = "", confidence: str = "", root: str = ".", limit: int | Non
         Maximum findings. Omit for the CLI default. If summary.truncated
         is true, use 0 to request all sites. Large results can be paged by handle.
 
+    procedure_frame:
+        Review a FoxPro procedure and its runtime dependencies by path:qualified_name.
+
     Returns: review findings and guidance. Check summary.partial_success
     and inspect the workload before treating a candidate as an improvement.
     """
     args = ["algo"]
+    if procedure_frame:
+        args.extend(["--procedure-frame", procedure_frame])
     if task:
         args.extend(["--task", task])
     if confidence:
@@ -13387,13 +13436,15 @@ def doc_intent(
 
 @_tool(
     name="roam_fingerprint",
-    description="Topology fingerprint for cross-repo comparison or structural drift tracking.",
+    description="Compare graph topology or find matching procedure leads before indexing with counterparts=plan_path.",
     version="1.1.0",
     read_only=False,
     destructive=False,
     idempotent=True,
 )
-def mcp_fingerprint(compact: bool = False, export_path: str = "", compare_path: str = "", root: str = ".") -> dict:
+def mcp_fingerprint(
+    compact: bool = False, export_path: str = "", compare_path: str = "", root: str = ".", counterparts: str = ""
+) -> dict:
     """Extract a topology fingerprint for cross-repo comparison.
 
     WHEN TO USE: Call this to get the structural signature of a codebase
@@ -13410,11 +13461,19 @@ def mcp_fingerprint(compact: bool = False, export_path: str = "", compare_path: 
         If provided, save fingerprint JSON to this file path.
     compare_path:
         If provided, compare with a previously saved fingerprint JSON.
+    counterparts:
+        Local JSON file listing sources and targets relative to the plan directory.
 
     Returns: topology metrics, cluster summaries, hub/bridge ratio,
     PageRank Gini, dependency direction, and anti-patterns.
     """
     args = ["fingerprint"]
+    if counterparts == "-":
+        return _structured_error(
+            dict(error="Supply a local plan file", error_code="USAGE_ERROR", command="roam_fingerprint")
+        )
+    if counterparts:
+        args.extend(["--counterparts", counterparts])
     if compact:
         args.append("--compact")
     if export_path:
@@ -19118,19 +19177,19 @@ def roam_compare(
 @_tool(
     name="roam_evidence_diff",
     description=(
-        "Diff two ``ChangeEvidence`` packets: shows hash drift, "
-        "schema drift, added/removed refs, missing evidence, and "
-        "changed verdicts. Useful for reviewing PR re-runs, comparing "
-        "replay windows, or auditing whether a fresh evidence packet "
-        "has improved or regressed against a stored baseline. "
-        "Different from ``roam_compare`` (two-index structural delta) "
-        "-- this is the two-packet evidence delta."
+        "Compare citations at two pinned Git commits with claims=manifest_path. "
+        "Set changed_context to look for missing PHP helpers in a small diff. "
+        "Alternatively, compare two evidence packets for hash drift, schema changes, "
+        "added or removed references, missing evidence and changed verdicts."
     ),
 )
 def roam_evidence_diff(
-    old_path: str,
-    new_path: str,
+    old_path: str = "",
+    new_path: str = "",
     root: str = ".",
+    claims: str = "",
+    changed_context: int | None = None,
+    compact_claims: bool = False,
 ) -> dict:
     """Diff two ``ChangeEvidence`` packets on disk.
 
@@ -19145,13 +19204,35 @@ def roam_evidence_diff(
         Path to the OLD ``ChangeEvidence`` JSON packet on disk.
     new_path:
         Path to the NEW ``ChangeEvidence`` JSON packet on disk.
+    claims:
+        Supply a local manifest file in place of both packet paths to review citations.
+    changed_context:
+        Add at most this many changed PHP files matching unresolved methods (1 to 32).
+    compact_claims:
+        Address members by zero-based claim index in both review groups and hints.
     root:
         Repo root (default current directory).
 
     Returns: ``{summary: {verdict, hash_drift, schema_drift, ...},
     deltas: {added_refs, removed_refs, missing_evidence, ...}}``.
     """
-    return _run_roam(["evidence-diff", old_path, new_path], root)
+    if claims and not old_path and not new_path and claims != "-":
+        args = ["evidence-diff", "--claims", claims]
+        if changed_context is not None:
+            args.extend(["--changed-context", str(changed_context)])
+        if compact_claims:
+            args.append("--compact-claims")
+        return _run_roam(args, root)
+    if old_path and new_path and not claims and changed_context is None and not compact_claims:
+        return _run_roam(["evidence-diff", old_path, new_path], root)
+    return _structured_error(
+        {
+            "error": "Choose a claim manifest file or two evidence packet paths",
+            "error_code": "USAGE_ERROR",
+            "hint": "Supply claims as a file path for changed_context or compact_claims.",
+            "command": "roam_evidence_diff",
+        }
+    )
 
 
 # W305: roam_oracle_symbol_exists
@@ -20484,7 +20565,7 @@ def mcp_cmd(transport, host, port, no_auto_index, list_tools, list_tools_json, c
 
     \b
     requires:
-      pip install roam-code[mcp]
+      python -m pip install "roam-code[mcp]"
     """
     if compat_profile:
         payload = _compat_profile_payload(compat_profile, ".")
@@ -21039,19 +21120,71 @@ def roam_vue_emits(root: str = ".") -> dict:
 
 
 @_tool(
+    name="roam_states",
+    description="Find a minimum set of checks distinguishing observed states in a roam-transition-v1 JSON file.",
+    task_mode="optional",
+)
+def roam_states(path: str, using: list[str] | None = None, root: str = ".") -> dict:
+    """Compare supplied observations and expose pairs missed by the given checks."""
+    args = ["states", *(f"--using={check}" for check in (using or [])), "--", path]
+    return _run_roam(args, root)
+
+
+@_tool(
+    name="roam_cutover",
+    description="Review a roam-transition-v1 JSON file for a rollout with a tested return from each step.",
+    task_mode="optional",
+)
+def roam_cutover(path: str, root: str = ".") -> dict:
+    """Review supplied state and transition evidence without running the plan."""
+    return _run_roam(["cutover", "--", path], root)
+
+
+@_tool(
     name="roam_case_table",
-    description="Run a pre-change case table with input partitions and observed test calls.",
+    description=(
+        "Run a pre-change case table with input partitions and observed test calls. "
+        "Compare two local captures with cases=plan_path and runner_results=[reference_path, observed_path]. "
+        "Use emit_test and require_receipt to generate a checker that requires an independent file digest. "
+        "Set expect_capture_sha256 to check the paired capture now. "
+        "Add handover_status with the approved strict checker SHA-256 to return only the rule decision without counts."
+    ),
     task_mode="optional",
 )
 def case_table_tool(
-    symbol: str, max_rows: int = 64, pairwise: bool = False, call_sites: bool = False, root: str = "."
+    symbol: str,
+    max_rows: int = 64,
+    pairwise: bool = False,
+    call_sites: bool = False,
+    root: str = ".",
+    cases: str = "",
+    runner_results: tuple[str, str] | None = None,
+    counts_only: bool = False,
+    emit_test: bool = False,
+    require_receipt: bool = False,
+    expect_capture_sha256: str | None = None,
+    handover_status: str | None = None,
 ) -> dict:
-    """Propose input cases; review expected answers before changing a classifier or helper."""
+    """Compare local cases. Require a separate receipt at replay or verify the paired capture SHA-256 now."""
     args = ["case-table", symbol, "--max-rows", str(max_rows)]
     if pairwise:
         args.append("--pairwise")
     if call_sites:
         args.append("--call-sites")
+    if cases:
+        args.extend(["--cases", cases])
+    if runner_results is not None:
+        args.extend(["--runner-results", *runner_results])
+    if counts_only:
+        args.append("--counts-only")
+    if emit_test:
+        args.append("--emit-test")
+    if require_receipt:
+        args.append("--require-receipt")
+    if expect_capture_sha256 is not None:
+        args.extend(["--expect-capture-sha256", expect_capture_sha256])
+    if handover_status is not None:
+        args.extend(["--handover-status", handover_status])
     return _run_roam(args, root)
 
 

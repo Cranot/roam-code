@@ -910,7 +910,7 @@ def test_verify_ranks_cli_invoke_with_direct():
         "tests/test_i.py": 1,
         "tests/test_c.py": 2,
         "tests/test_m.py": 3,
-        "tests/test_p.py": 3,
+        "tests/test_p.py": 5,
     }
 
 
@@ -925,8 +925,109 @@ def test_attest_evidence_counts_file_level_kinds(monkeypatch, tmp_path):
         {"file": "tests/test_m.py", "symbol": None, "kind": "MODULE_IMPORT", "hops": None},
         {"file": "tests/test_p.py", "symbol": None, "kind": "CLI_POSSIBLE", "hops": None},
     ]
-    monkeypatch.setattr(cmd_affected_tests, "_gather_affected_tests", lambda conn, ids, paths: entries)
+    monkeypatch.setattr(
+        cmd_affected_tests, "_gather_affected_tests", lambda conn, ids, paths, *, uninspected, sources: entries
+    )
+    monkeypatch.setattr(
+        cmd_affected_tests,
+        "_test_file_inputs",
+        lambda conn, root, targets, selected, sources: ({"tests/test_reader.py": "app.py"}, []),
+    )
     evidence = cmd_attest._collect_affected_tests_evidence(None, {"app.py": [{"id": 1}]})
     counts = (evidence["cli_invoke"], evidence["module_import"], evidence["cli_possible"])
-    assert (evidence["selected"], *counts) == (3, 1, 1, 1)
-    assert evidence["command"] == "pytest tests/test_i.py tests/test_m.py tests/test_p.py"
+    assert (evidence["selected"], *counts, evidence["file_input"]) == (4, 1, 1, 1, 1)
+    assert evidence["tests"][2]["via"] == "app.py"
+    assert evidence["command"] == "pytest tests/test_i.py tests/test_m.py tests/test_reader.py tests/test_p.py"
+
+
+def test_verify_prefers_import_and_named_dispatch_to_wildcard(tmp_path):
+    from roam.commands.cmd_verify import _existing_ranked_paths, _rank_affected_test_entries
+
+    entries = [
+        {"file": "a.py", "kind": "CLI_POSSIBLE", "via": "R[*]"},
+        {"file": "b.py", "kind": "CLI_POSSIBLE", "via": "alpha"},
+        {"file": "z.py", "kind": "MODULE_IMPORT", "via": "pkg.mod"},
+        {"file": "x.py", "kind": "TRANSITIVE", "hops": 2},
+    ]
+    for row in entries:
+        (tmp_path / row["file"]).touch()
+    ranked = _rank_affected_test_entries(entries)
+    assert _existing_ranked_paths(ranked, tmp_path) == ["x.py", "z.py", "b.py", "a.py"]
+
+
+def test_nested_group_invocations_remain_possible_without_flooding_siblings(tmp_path, monkeypatch):
+    from tests.conftest import git_init, index_in_process
+
+    project = tmp_path / "nested"
+    files = _files()
+    cli_path = "src/roam/cli.py"
+    modules = {
+        "parent": "CliRunner().invoke(cli, ['--json', 'alpha'])",
+        "grandparent": "CliRunner().invoke(cli, ['parent'])",
+        "opaque": "CliRunner().invoke(cli, make_args())",
+        "sibling": "CliRunner().invoke(cli, ['cmd05'])",
+        "unrelated": "fake.invoke(other_group, ['alpha'])",
+    }
+    for key, call in modules.items():
+        files[cli_path] = files[cli_path].replace(
+            "_COMMANDS = {", f'_COMMANDS = {{\n    "{key}": ("roam.commands.cmd_{key}", "{key}_cmd"),'
+        )
+        files[f"src/roam/commands/cmd_{key}.py"] = (
+            f"from roam.cli import cli\nfrom click.testing import CliRunner\ndef {key}_cmd(): {call}\n"
+        )
+        files[f"tests/test_nested_{key}.py"] = (
+            "from roam.cli import cli\nfrom click.testing import CliRunner\n"
+            f"def test_run(): CliRunner().invoke(cli, ['{key}'])\n"
+        )
+    files["tests/conftest.py"] = "from roam.cli import cli\ndef wrap(runner, args): return runner.invoke(cli, args)\n"
+    files["tests/test_bare.py"] = "from conftest import wrap as run\ndef test_run(): run(runner, ['grandparent'])\n"
+    files["tests/test_qualified.py"] = "import conftest as helpers\ndef test_run(): helpers.wrap(runner, ['alpha'])\n"
+    files["tests/test_other.py"] = "from conftest import wrap\ndef test_run(): wrap(runner, ['cmd05'])\n"
+    files["elsewhere/conftest.py"] = (
+        "from roam.cli import cli\ndef wrap(runner, args): return runner.invoke(cli, ['alpha'])\n"
+    )
+    for name, body in files.items():
+        file = project / name
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text(body, encoding="utf-8")
+    git_init(project)
+    out, rc = index_in_process(project)
+    assert rc == 0, out
+    from roam.commands import cmd_affected_tests as affected
+
+    original = affected._index_handler_keys
+    calls = []
+
+    def counted(registry):
+        calls.append(len(registry.keys))
+        return original(registry)
+
+    monkeypatch.setattr(affected, "_index_handler_keys", counted)
+    for i in range(2):
+        calls.clear()
+        data = _affected(project, monkeypatch, "alpha_cmd")
+        if i:
+            assert data["dispatch_cache"]["state"] == "hit"
+            # One normal registry lookup, no second scan for nested commands.
+            assert len(calls) == 1
+        rows = {r["file"]: r for r in data["tests"] if r["file"].startswith("tests/test_nested_")}
+        assert set(rows) == {f"tests/test_nested_{key}.py" for key in ("parent", "grandparent", "opaque")}
+        assert all(r["kind"] == "CLI_POSSIBLE" for r in rows.values())
+        assert rows["tests/test_nested_parent.py"]["via"] == "parent -> alpha"
+        assert rows["tests/test_nested_grandparent.py"]["via"] == "grandparent -> parent -> alpha"
+        assert rows["tests/test_nested_opaque.py"]["via"] == "opaque -> _COMMANDS[*]"
+        helpers = {r["file"]: (r["kind"], r.get("via")) for r in data["tests"]}
+        assert helpers.get("tests/test_bare.py") == ("CLI_POSSIBLE", "grandparent -> parent -> alpha")
+        assert helpers.get("tests/test_qualified.py") == ("CLI_POSSIBLE", "alpha")
+        assert "tests/test_other.py" not in helpers
+    # A hit must recompute routes for the new target from shared edges.
+    sibling = _affected(project, monkeypatch, "cmd05_cmd")
+    assert sibling["dispatch_cache"]["state"] == "hit"
+    assert "tests/test_nested_sibling.py" in sibling["test_files"]
+    assert "tests/test_nested_parent.py" not in sibling["test_files"]
+    # A live edit to production dispatch can invalidate test discovery too.
+    (project / "src/roam/commands/cmd_parent.py").write_text("def parent_cmd(): pass\n")
+    fresh = _affected(project, monkeypatch, "alpha_cmd")
+    assert fresh["dispatch_cache"]["state"] == "miss"
+    assert "tests/test_nested_parent.py" not in fresh["test_files"]
+    assert "tests/test_nested_grandparent.py" not in fresh["test_files"]

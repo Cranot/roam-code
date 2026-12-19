@@ -238,3 +238,32 @@ class TestRankBlameReviewers:
         data = json.loads(result.output)
         # Only a test file changed -> no blame authors from non-test files.
         assert data["reviewers"] == []
+
+
+def test_reviewer_batches_preserve_first_seen_ties_and_aliases():
+    import sqlite3
+    from contextlib import closing
+
+    from roam.commands.cmd_pr_risk import rank_blame_reviewers
+
+    with closing(sqlite3.connect(":memory:")) as conn:
+        conn.row_factory = sqlite3.Row
+        conn.executescript("""
+            CREATE TABLE git_commits (id INTEGER PRIMARY KEY, author TEXT);
+            CREATE TABLE git_file_changes (id INTEGER PRIMARY KEY, commit_id INTEGER, file_id INTEGER, lines_added INTEGER);
+            INSERT INTO git_commits VALUES (1, 'Zoe'), (2, 'Ada'), (3, 'Bob'), (4, 'Test'), (5, 'New');
+            INSERT INTO git_file_changes (commit_id, file_id, lines_added) VALUES
+                (2, 1, 8), (1, 401, 3), (3, 401, 4), (1, 401, 1), (4, 402, 1000), (5, 400, NULL);
+        """)
+        files = {f"src/mod_{i}.py": i for i in range(401, 0, -1)}
+        files["src/alias.py"] = 401
+        files["tests/test_only.py"] = 402
+        statements = []
+        conn.set_trace_callback(statements.append)
+        # Input order wins ties across files. The first contribution wins within a file.
+        assert rank_blame_reviewers(conn, files) == [("Zoe", 8), ("Bob", 8), ("Ada", 8), ("New", 0)]
+        assert len(statements) <= 2
+        assert rank_blame_reviewers(conn, files, limit=1) == [("Zoe", 8)]
+        statements.clear()
+        assert rank_blame_reviewers(conn, {"tests/test_only.py": 402}) == []
+        assert not statements

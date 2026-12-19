@@ -198,11 +198,16 @@ def _upsert_runtime_stat(
 # ---------------------------------------------------------------------------
 
 
-def _percentile(values: list[float], pct: float) -> float:
-    """Compute a percentile from a sorted list of values."""
-    if not values:
-        return 0.0
-    values = sorted(values)
+def _latency_percentiles(durations: list[float]) -> tuple[float | None, float | None]:
+    """Interpolate both ranks on the same ordered sample."""
+    if not durations:
+        return None, None
+    ordered = sorted(durations)
+    return _ordered_percentile(ordered, 50), _ordered_percentile(ordered, 99)
+
+
+def _ordered_percentile(values: list[float], pct: float) -> float:
+    """Interpolate a rank on a nonempty ascending sample."""
     n = len(values)
     if n == 1:
         return values[0]
@@ -324,14 +329,15 @@ def _summarize_otel_group_for_stable_upsert(spans: list[dict]) -> _OtelSpanRollu
             _fold_otel_attr_for_stable_rollup(attr, db_systems, db_operations, db_stmt_types)
 
     call_count = len(spans)
-    db_statement_type = sorted(db_stmt_types)[0] if db_stmt_types else None
+    db_statement_type = min(db_stmt_types) if db_stmt_types else None
+    p50, p99 = _latency_percentiles(durations_ms)
     return _OtelSpanRollup(
         call_count=call_count,
-        p50_latency_ms=_percentile(durations_ms, 50) if durations_ms else None,
-        p99_latency_ms=_percentile(durations_ms, 99) if durations_ms else None,
+        p50_latency_ms=p50,
+        p99_latency_ms=p99,
         error_rate=error_count / call_count if call_count > 0 else 0.0,
-        db_system=sorted(db_systems)[0] if db_systems else None,
-        db_operation=sorted(db_operations)[0] if db_operations else db_statement_type,
+        db_system=min(db_systems) if db_systems else None,
+        db_operation=min(db_operations) if db_operations else db_statement_type,
         db_statement_type=db_statement_type,
     )
 
@@ -353,10 +359,11 @@ def _summarize_zipkin_group_for_stable_upsert(spans: list[dict]) -> _ZipkinSpanR
             error_count += 1
 
     call_count = len(spans)
+    p50, p99 = _latency_percentiles(durations_ms)
     return _ZipkinSpanRollup(
         call_count=call_count,
-        p50_latency_ms=_percentile(durations_ms, 50) if durations_ms else None,
-        p99_latency_ms=_percentile(durations_ms, 99) if durations_ms else None,
+        p50_latency_ms=p50,
+        p99_latency_ms=p99,
         error_rate=error_count / call_count if call_count > 0 else 0.0,
     )
 
@@ -375,10 +382,11 @@ def _summarize_jaeger_group_for_stable_upsert(spans: list[dict]) -> _JaegerSpanR
                 break
 
     call_count = len(spans)
+    p50, p99 = _latency_percentiles(durations_ms)
     return _JaegerSpanRollup(
         call_count=call_count,
-        p50_latency_ms=_percentile(durations_ms, 50) if durations_ms else None,
-        p99_latency_ms=_percentile(durations_ms, 99) if durations_ms else None,
+        p50_latency_ms=p50,
+        p99_latency_ms=p99,
         error_rate=error_count / call_count if call_count > 0 else 0.0,
     )
 

@@ -25,10 +25,25 @@ import click
 from roam.capability import roam_capability
 from roam.commands.resolve import ensure_index
 from roam.db.freshness import IndexCompositeRunner, StaleQueryIndexError
+from roam.exit_codes import EXIT_GATE_FAILURE
 from roam.git_utils import advisory_history_depth
 from roam.output.formatter import ENVELOPE_SCHEMA_VERSION, echo_text_warnings, json_envelope, to_json
 from roam.output.risk import normalize_risk_level, risk_rank
 from roam.runs.helpers import auto_log
+
+_PR_RISK_READY_BELOW = 70
+
+
+def _parse_child_result(result) -> dict:
+    """Keep process failures visible even when the child produced usable evidence."""
+    import json
+
+    payload = json.loads(result.output)
+    if not isinstance(payload, dict):
+        return {"error": "expected a JSON object", "exit_code": result.exit_code}
+    if result.exit_code:
+        payload["exit_code"] = result.exit_code
+    return payload
 
 
 def _capture_json_subcommand(args: list[str]) -> dict:
@@ -38,15 +53,13 @@ def _capture_json_subcommand(args: list[str]) -> dict:
     MCP server uses. Returns ``{"error": ..., "exit_code": N}`` on any
     failure path so the meta-command never crashes the whole envelope.
     """
-    import json as _json
-
     from roam.cli import cli
 
     runner = IndexCompositeRunner()
     with advisory_history_depth():
         result = runner.invoke(cli, ["--json", *args])
     try:
-        return _json.loads(result.output)
+        return _parse_child_result(result)
     except Exception as exc:
         return {
             "error": f"could not parse JSON from `roam {' '.join(args)}`: {exc}",
@@ -309,7 +322,7 @@ def pr_prep(ctx, commit_range, staged, input_path, high_callers) -> None:
             default={"summary": {}, "error": "capture_diff_w607ac_default"},
         ) or {"summary": {}}
 
-        if staged:
+        if staged and not commit_range:
             diff_text = (
                 _run_check(
                     "git_diff_text",
@@ -356,15 +369,9 @@ def pr_prep(ctx, commit_range, staged, input_path, high_callers) -> None:
                 "exit_code": None,
             }
         else:
-
-            def _parse_critique_output(_r):
-                import json as _json
-
-                return _json.loads(_r.output)
-
             critique_payload = _run_check(
                 "parse_critique_json",
-                _parse_critique_output,
+                _parse_child_result,
                 result,
                 default=None,
             )
@@ -422,60 +429,100 @@ def pr_prep(ctx, commit_range, staged, input_path, high_callers) -> None:
             default={"summary": {}, "error": "capture_pr_risk_w607ac_default"},
         ) or {"summary": {}}
 
-    # Pattern-2 guard — name any subcommand that failed (no parseable
-    # ``summary`` block) so we never emit "READY" on a silent fallback
-    # where ``high_severity`` and ``pr_risk_score`` defaulted to 0
-    # because the upstream payload was an error envelope. The compound
-    # contract per CLAUDE.md §Pattern-2: when ANY subcommand fails,
-    # set ``partial_success: true`` + name the failed subcommands in
-    # the verdict. A deliberately-skipped pr-risk (H3: external diff with
-    # no git-resolvable range) is treated the same as a failure — the
-    # analysis IS structurally incomplete either way.
+    # A JSON object alone cannot establish that its producer ran.
+    # Preserve missing metrics as null, distinct from a measured zero.
+    def _summary(payload):
+        return payload["summary"] if isinstance(payload, dict) and isinstance(payload.get("summary"), dict) else {}
+
+    def _count(value):
+        return value if type(value) is int and value >= 0 else None
+
+    diff_summary = _summary(diff_payload)
+    critique_summary = _summary(critique_payload)
+    risk_summary = _summary(pr_risk_payload)
+    check_status = critique_summary.get("check_status")
+    skipped_checks = (
+        sorted(k for k, v in check_status.items() if str(v).startswith("skipped:"))
+        if isinstance(check_status, dict)
+        else []
+    )
+    high_severity = _count(critique_summary.get("high_severity"))
+    pr_risk_score = _count(risk_summary.get("risk_score"))
+    if pr_risk_score is not None and pr_risk_score > 100:
+        pr_risk_score = None
+
     def _inspect_failed_subcommands(_diff_payload, _critique_payload, _pr_risk_payload):
         failed: list[str] = []
-        if not isinstance(_diff_payload.get("summary"), dict):
-            failed.append("diff")
-        if not isinstance(_critique_payload.get("summary"), dict):
+        for name, payload in (("diff", _diff_payload), ("critique", _critique_payload), ("pr-risk", _pr_risk_payload)):
+            summary = _summary(payload)
+            if not summary or payload.get("error") or payload.get("skipped"):
+                failed.append(name)
+                continue
+            # Critique deliberately exits 5 when it reports high-severity findings.
+            # A completed gate rejection is actionable, unlike a failed check.
+            code = payload.get("exit_code")
+            if code and not (name == "critique" and code == EXIT_GATE_FAILURE and high_severity):
+                failed.append(name)
+                continue
+            if summary.get("partial_success"):
+                # Optional checks such as clone comparison need stored pairs.
+                # Preserve their disclosure, but require an actual check to run.
+                checks = summary.get("check_status")
+                if not (
+                    name == "critique"
+                    and summary.get("state") == "partial_critique"
+                    and isinstance(checks, dict)
+                    and "ran" in checks.values()
+                    and all(v == "ran" or str(v).startswith("skipped:") for v in checks.values())
+                    and not summary.get("warnings_out")
+                ):
+                    failed.append(name)
+                    continue
+            if (
+                summary.get("state") in ("diff_unavailable", "index_stale", "partial_index", "git_error")
+                or summary.get("score_classification") == "unknown"
+                or summary.get("severity_classification") == "unknown"
+                or (name == "diff" and _count(summary.get("changed_files")) is None)
+                or (name == "critique" and high_severity is None)
+                or (name == "pr-risk" and pr_risk_score is None)
+            ):
+                failed.append(name)
+
+        if diff_summary.get("changed_files") and not diff_text.strip() and "critique" not in failed:
             failed.append("critique")
-        if not isinstance(_pr_risk_payload.get("summary"), dict) or _pr_risk_payload.get("skipped"):
+        if risk_summary.get("state") == "no_changes" and diff_summary.get("changed_files") and "pr-risk" not in failed:
             failed.append("pr-risk")
         return failed
 
-    failed_subcommands = (
-        _run_check(
-            "inspect_failed_subcommands",
-            _inspect_failed_subcommands,
-            diff_payload,
-            critique_payload,
-            pr_risk_payload,
-            default=[],
-        )
-        or []
+    failed_subcommands = _run_check(
+        "inspect_failed_subcommands",
+        _inspect_failed_subcommands,
+        diff_payload,
+        critique_payload,
+        pr_risk_payload,
+        default=["inspection"],
     )
-
-    high_severity = (critique_payload.get("summary") or {}).get("high_severity", 0) or 0
-    pr_risk_score = (pr_risk_payload.get("summary") or {}).get("risk_score") or 0
-    diff_summary = diff_payload.get("summary") or {}
 
     def _compute_verdict(_failed, _high_severity, _pr_risk_score, _diff_summary):
         _partial = bool(_failed)
-        _ready = (not _partial) and _high_severity == 0 and _pr_risk_score < 70
+        _ready = (not _partial) and _high_severity == 0 and _pr_risk_score < _PR_RISK_READY_BELOW
         if _partial:
             # Degraded verdict — names the failed subcommands so the agent
             # sees the cascade rather than a fabricated READY/NOT-READY.
             _verdict = "PARTIAL - failed subcommands: " + ", ".join(_failed)
         elif _ready:
+            critique_note = f"0 high ({len(skipped_checks)} skipped)" if skipped_checks else "0 high"
             _verdict = (
                 f"READY - diff: {_diff_summary.get('changed_files', 0)} files / "
                 f"{_diff_summary.get('affected_symbols', 0)} affected; "
-                f"critique: clean; pr-risk: {_pr_risk_score}"
+                f"critique: {critique_note}; pr-risk: {_pr_risk_score} (below {_PR_RISK_READY_BELOW})"
             )
         else:
             _reasons = []
             if _high_severity > 0:
                 _reasons.append(f"{_high_severity} high-severity finding(s)")
-            if _pr_risk_score >= 70:
-                _reasons.append(f"pr-risk score {_pr_risk_score} ≥ 70")
+            if _pr_risk_score >= _PR_RISK_READY_BELOW:
+                _reasons.append(f"pr-risk score {_pr_risk_score} ≥ {_PR_RISK_READY_BELOW}")
             _verdict = "NOT READY - " + ", ".join(_reasons or ["see sections"])
         return _verdict, _partial, _ready
 
@@ -500,13 +547,12 @@ def pr_prep(ctx, commit_range, staged, input_path, high_callers) -> None:
 
     # W805-G: detect when every child explicitly reports an empty/no-diff state
     # so we never emit READY when there is no diff to gate.
-    _diff_verdict_lower = ((diff_payload.get("summary") or {}).get("verdict") or "").lower()
-    _critique_verdict_lower = ((critique_payload.get("summary") or {}).get("verdict") or "").lower()
-    _pr_risk_verdict_lower = ((pr_risk_payload.get("summary") or {}).get("verdict") or "").lower()
     _w805g_all_empty = (
-        "no change" in _diff_verdict_lower
-        and ("no diff" in _critique_verdict_lower or "no change" in _critique_verdict_lower)
-        and ("no-change" in _pr_risk_verdict_lower or "no change" in _pr_risk_verdict_lower)
+        not failed_subcommands
+        and not diff_text.strip()
+        and (diff_summary.get("state") == "no_changes" or "no change" in str(diff_summary.get("verdict")).lower())
+        and "no diff" in str(critique_summary.get("verdict")).lower()
+        and (risk_summary.get("state") == "no_changes" or "no-change" in str(risk_summary.get("verdict")).lower())
     )
     _w805g_state: str | None = None
     if _w805g_all_empty:
@@ -589,7 +635,10 @@ def pr_prep(ctx, commit_range, staged, input_path, high_callers) -> None:
             "partial_success": partial_success,
             "failed_subcommands": failed_subcommands,
             "high_severity_findings": high_severity,
+            "critique_checks_skipped": skipped_checks,
             "pr_risk_score": pr_risk_score,
+            "pr_risk_level": risk_summary.get("risk_level"),
+            "pr_risk_ready_below": _PR_RISK_READY_BELOW,
             "changed_files": diff_summary.get("changed_files"),
             "affected_symbols": diff_summary.get("affected_symbols"),
             "risk_level_canonical": risk_level_canonical,
@@ -730,9 +779,7 @@ def pr_prep(ctx, commit_range, staged, input_path, high_callers) -> None:
     if not ready:
         click.echo()
         click.echo("Run individual sections for details:")
-        if commit_range:
-            click.echo(f"  roam diff {commit_range}")
-        else:
-            click.echo("  roam diff")
-        click.echo("  git diff | roam critique")
-        click.echo("  roam pr-risk")
+        scope = f" {commit_range}" if commit_range else (" --staged" if staged else "")
+        click.echo(f"  roam diff{scope}")
+        click.echo(f"  git diff{scope} | roam critique")
+        click.echo(f"  roam pr-risk{scope}")

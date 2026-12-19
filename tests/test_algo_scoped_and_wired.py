@@ -157,3 +157,126 @@ class TestAutoImpliesDeep:
         assert res.exit_code == 0, res.output
         d = json.loads(res.output)
         assert "patterns" not in (d.get("categories") or {})
+
+
+def test_path_root_and_non_aliases(tmp_path, monkeypatch):
+    proj = _repo(tmp_path)
+    monkeypatch.chdir(proj)
+    runner = CliRunner()
+
+    def scan(*names):
+        args = ["--json", "algo"]
+        for name in names:
+            args.extend(["--path", name])
+        res = invoke_cli(runner, args, cwd=proj)
+        assert res.exit_code == 0, res.output
+        return json.loads(res.output)
+
+    for name in ("", ".src", "../src", "/src", "src_fake", "src/../src"):
+        result = scan(name)
+        summary = result["summary"]
+        assert summary["scope_file_count"] == 0 and not result["findings"], name
+        assert summary["partial_success"] and "no indexed files" in summary["verdict"], name
+        assert summary["unmatched_paths"] == [name] and "ran cleanly" not in summary["verdict"]
+    mixed = scan(r".\src\loader.py", "src/loader.py", "absent")
+    assert mixed["findings"] and mixed["summary"]["scope_file_count"] == 1
+    assert "Incomplete" in mixed["summary"]["verdict"] and mixed["summary"]["unmatched_paths"] == ["absent"]
+    root = scan(".")
+    assert root["findings"] and root["summary"]["scope_file_count"] >= 2
+    assert not root["summary"]["partial_success"]
+    assert {f["location"] for f in root["findings"]} == {f["location"] for f in scan()["findings"]}
+    text = invoke_cli(runner, ["algo", "--path", "absent"], cwd=proj)
+    assert "VERDICT: " in text.output and "no indexed files" in text.output and "ran cleanly" not in text.output
+    sarif = invoke_cli(runner, ["--sarif", "algo", "--path", "absent"], cwd=proj)
+    assert sarif.exit_code == 0
+    invocation = json.loads(sarif.stdout)["runs"][0]["invocations"][0]
+    assert "no indexed files" in invocation["toolExecutionNotifications"][0]["message"]["text"]
+
+
+def test_scope_preserves_literal_path_components():
+    import sqlite3
+
+    from roam.commands.cmd_math import _resolve_scope_file_ids
+
+    paths = [".src/data.py", "src/data.py", "src_/a.py", "src%/a.py", "src0/a.py", "src2/q.py", "src/δ/a.py"]
+    conn = sqlite3.connect(":memory:")
+    try:
+        conn.execute("CREATE TABLE files (id INTEGER PRIMARY KEY, path TEXT UNIQUE)")
+        conn.executemany("INSERT INTO files VALUES (?,?)", enumerate(paths))
+        assert _resolve_scope_file_ids(conn, [".src"]) == ({0}, [])
+        assert _resolve_scope_file_ids(conn, ["./src/", "src/data.py"]) == ({1, 6}, [])
+        assert _resolve_scope_file_ids(conn, ["src_", "src%"]) == ({2, 3}, [])
+    finally:
+        conn.close()
+
+
+def test_catalog_prunes_work_before_source_reads(monkeypatch):
+    import sqlite3
+
+    from roam.catalog import detectors
+
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    conn.executescript("""
+        CREATE TABLE files(id, path, language);
+        INSERT INTO files VALUES (1, 'kept.py', 'python'), (2, 'other.py', 'python');
+        CREATE TABLE symbols(id, file_id, name, qualified_name, kind, line_start, line_end);
+        INSERT INTO symbols VALUES (1, 1, 'skip', 'skip', 'function', 1, 4),
+            (2, 1, 'keep', 'keep', 'function', 5, 8), (3, 2, 'other', 'other', 'function', 9, 12);
+        CREATE TABLE math_signals(symbol_id, loop_depth, loop_invariant_calls, calls_in_loops, calls_in_loops_qualified);
+        INSERT INTO math_signals VALUES (1, 1, '["log","xs.append"]', '[]', '[]'),
+            (2, 1, '["xs.append","load_config"]', '[]', '[]'),
+            (3, 1, '["load_config"]', '["query"]', '["db.query"]');
+    """)
+    reads = []
+
+    def source(path, start, end):
+        reads.append((path, start))
+        return "def keep():\n    for x in xs:\n        xs.append(x)\n        y = load_config()"
+
+    monkeypatch.setattr(detectors, "_DETECTOR_SCOPE_PATHS", {"kept.py"})
+    monkeypatch.setattr(detectors, "_read_symbol_source", source)
+    try:
+        hits = detectors.detect_loop_invariant_call(conn)
+        assert [hit["symbol_id"] for hit in hits] == [2]
+        assert reads == [("kept.py", 5)]
+        reads.clear()
+        assert detectors.detect_io_in_loop(conn) == []
+        assert reads == []
+        detectors.detect_broad_except_swallow(conn)
+        detectors.detect_sort_to_select(conn)
+        assert reads == [("kept.py", 1), ("kept.py", 5)] * 2
+    finally:
+        conn.close()
+
+
+def test_catalog_cache_lifetime_on_success_and_interruption(tmp_path, monkeypatch):
+    import sqlite3
+    from contextlib import closing
+
+    import pytest
+
+    from roam.catalog import detectors
+    from roam.catalog import python_idioms as idioms
+
+    path = tmp_path / "source.py"
+    path.write_text("value = 1", encoding="utf-8")
+
+    def read_once(*args):
+        assert detectors._read_symbol_source(str(path), 1, 1) == "value = 1"
+        assert detectors._FILE_LINES_CACHE
+        idioms._strip_strings_and_comments("value = 1")
+        if interrupt:
+            raise RuntimeError("interrupted scan")
+        return [], [], [], []
+
+    monkeypatch.setattr(detectors, "_execute_detectors", read_once)
+    with closing(sqlite3.connect(":memory:")) as conn:
+        for interrupt in (True, False):
+            if interrupt:
+                with pytest.raises(RuntimeError, match="interrupted scan"):
+                    detectors.run_detectors(conn)
+            else:
+                assert detectors.run_detectors(conn) == []
+            assert not detectors._FILE_LINES_CACHE
+            assert idioms._STRIP_CACHE.get() is None

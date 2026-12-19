@@ -17,6 +17,68 @@ def _classify(proj, symbol):
         return classify_restore_loss(conn, symbol_name=symbol)
 
 
+def test_restore_loss_inserts_do_not_include_select_sources(project_factory, cli_runner):
+    """Reading a wiped table never restores it, even in an INSERT ... SELECT."""
+    proj = project_factory(
+        {
+            "rebuild.py": (
+                "def rebuild(conn):\n"
+                '    conn.execute("DELETE FROM cache")\n'
+                '    conn.execute("DELETE FROM files")\n'
+                '    conn.execute("DELETE FROM existing " "WHERE id=1")\n'
+                '    conn.execute("INSERT OR REPLACE INTO [cache] SELECT * FROM files")\n'
+                '    conn.execute("INSERT INTO audit SELECT id FROM files")\n'
+            )
+        }
+    )
+    result = invoke_cli(cli_runner, ["verify", "--checks", "restore_loss", "rebuild.py"], cwd=proj, json_mode=True)
+    data = parse_json_output(result, "verify")
+    assert data["summary"]["checks_run"] == ["restore_loss"]
+    (violation,) = data["categories"]["restore_loss"]["violations"]
+    assert violation["deleted_tables"] == ["cache", "files"]
+    assert violation["inserted_tables"] == ["audit", "cache"]
+    assert violation["lost_tables"] == ["files"]
+
+
+def test_restore_loss_sqlite_conflict_targets_and_comments():
+    from roam.world_model.restore_loss import _restore_targets
+
+    sql = """
+        DELETE FROM archive.first;
+        DELETE FROM archive.second WHERE id = 1;
+        INSERT OR IGNORE INTO "Archive".[First] (id) SELECT id FROM incoming;
+        REPLACE INTO logs VALUES ('text; DELETE FROM phantom; INSERT INTO other');
+        -- DELETE FROM ignored;
+        /* INSERT INTO no_match SELECT * FROM files; */
+        DELETE FROM limited LIMIT 1;
+    """
+    deletes, inserts = _restore_targets([sql])
+    assert inserts == {"archive.first", "logs"}
+    assert deletes == {"archive.first"}
+
+
+def test_restore_loss_rejects_unrelated_or_conditional_delete_lists(project_factory, monkeypatch):
+    proj = project_factory(
+        {
+            "rebuild.py": (
+                "def rebuild(conn):\n"
+                "    DELETE_TABLES = ['orders', 'details']\n"
+                "    for table in DELETE_TABLES:\n"
+                '        conn.execute(f"DELETE FROM {table} WHERE id=1")\n'
+                '    conn.execute("INSERT INTO detail_log VALUES (1)")\n'
+                "def report(conn):\n"
+                "    DELETE_ORDER = ['files', 'edges']\n"
+                "    for table in DELETE_ORDER:\n"
+                "        print(table)\n"
+                '    conn.execute("INSERT INTO log VALUES (1)")\n'
+            ),
+        }
+    )
+    monkeypatch.chdir(proj)
+    assert _classify(proj, "rebuild") == []
+    assert _classify(proj, "report") == []
+
+
 def test_restore_loss_flags_missing_reinsert(project_factory, monkeypatch):
     """Unconditional deletes of t1/t2/t3 with reinserts of t1/t2 -> flag t3."""
     proj = project_factory(

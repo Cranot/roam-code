@@ -16,7 +16,7 @@ from roam.db.connection import (
     get_index_lock_path,
     get_index_state_path,
 )
-from roam.db.queries import SEARCH_SYMBOLS, SYMBOL_BY_NAME, SYMBOL_BY_QUALIFIED
+from roam.db.queries import SEARCH_SYMBOLS_ORDER, SEARCH_SYMBOLS_WHERE, SYMBOL_BY_NAME, SYMBOL_BY_QUALIFIED
 
 if TYPE_CHECKING:
     from roam.index.indexer import Indexer
@@ -325,63 +325,63 @@ def _parse_file_hint(name):
 
     If no colon is present, returns (None, name).
     """
-    if ":" in name:
-        parts = name.split(":", 1)
-        # Guard against qualified names like MyClass::method
-        if "::" not in name and parts[0] and parts[1]:
-            return parts[0], parts[1]
-    return None, name
+    if ":" not in name or "::" in name:
+        return None, name
+    # Skip a Windows drive separator. A bare drive path has no symbol hint.
+    start = 2 if len(name) > 2 and name[1] == ":" and name[2] in "/\\" else 0
+    sep = name.find(":", start)
+    if sep <= 0 or sep == len(name) - 1:
+        return None, name
+    hint, symbol = name[:sep], name[sep + 1 :]
+    path = Path(hint)
+    if path.is_absolute():
+        root = find_project_root()
+        # Leave outside paths absolute so a matching basename cannot win.
+        if path.is_relative_to(root):
+            hint = path.relative_to(root).as_posix()
+            if "/" not in hint:
+                hint = "./" + hint  # Preserve root-only scope even when the file is absent.
+    return hint, symbol
 
 
-def _filter_by_file(rows, file_hint):
-    """Filter candidate rows by file path substring match."""
+def _file_constraint(conn: sqlite3.Connection, file_hint: str | None) -> tuple[str, tuple]:
+    """Apply the same file scope before ranking or limiting any lookup tier."""
     if not file_hint:
-        return rows
-    # Normalize separators
-    hint = file_hint.replace("\\", "/").lower()
-    filtered = [r for r in rows if hint in (r["file_path"] or "").replace("\\", "/").lower()]
-    return filtered if filtered else rows
+        return "", ()
+    hint = file_hint.replace("\\", "/")
+    path = hint.removeprefix("./")
+    # Keep explicit repo paths exact, including ./name for a root-only lookup.
+    if "/" in hint or conn.execute("SELECT 1 FROM files WHERE path = ?", (path,)).fetchone():
+        return " AND f.path = ?", (path,)
+    if "." in hint:
+        # A basename matches a whole path component, never other_handlers.py for handlers.py.
+        suffix = "/" + path
+        return " AND substr('/' || f.path, -length(?)) = ? COLLATE NOCASE", (suffix, suffix)
+    # Preserve extensionless shorthand such as file_b:deleteRow.
+    return " AND instr(lower(f.path), lower(?)) > 0", (path,)
 
 
-def _ambiguity_signals(conn: sqlite3.Connection, rows: list) -> dict:
-    """Fetch ranking signals for an ambiguous match set in one batch."""
-    if not rows:
-        return {"ref": {}, "pr": {}, "cc": {}, "churn": {}}
-    ids = [r["id"] for r in rows]
-    ph = ",".join("?" for _ in ids)
-    ref_map = {
-        c["target_id"]: c["cnt"]
-        for c in conn.execute(
-            f"SELECT target_id, COUNT(*) as cnt FROM edges WHERE target_id IN ({ph}) GROUP BY target_id",
-            ids,
-        ).fetchall()
+def _ambiguity_ranker(conn: sqlite3.Connection, rows: list):
+    """Fetch scoring inputs in bounded batches, shared by both resolver projections."""
+    signals = {
+        row["id"]: (row["refs"], row["pr"] or 0, row["cc"] or 0, row["churn"] or 0)
+        for row in batched_in(
+            conn,
+            """SELECT s.id, (SELECT count(*) FROM edges WHERE target_id = s.id) AS refs,
+                      gm.pagerank AS pr, sm.cognitive_complexity AS cc, fs.total_churn AS churn
+               FROM symbols s
+               LEFT JOIN graph_metrics gm ON gm.symbol_id = s.id
+               LEFT JOIN symbol_metrics sm ON sm.symbol_id = s.id
+               LEFT JOIN file_stats fs ON fs.file_id = s.file_id
+               WHERE s.id IN ({ph})""",
+            [row["id"] for row in rows],
+        )
     }
-    pr_map = {
-        r["symbol_id"]: r["pagerank"] or 0
-        for r in conn.execute(
-            f"SELECT symbol_id, pagerank FROM graph_metrics WHERE symbol_id IN ({ph})",
-            ids,
-        ).fetchall()
-    }
-    cc_map = {
-        r["symbol_id"]: r["cognitive_complexity"] or 0
-        for r in conn.execute(
-            f"SELECT symbol_id, cognitive_complexity FROM symbol_metrics WHERE symbol_id IN ({ph})",
-            ids,
-        ).fetchall()
-    }
-    file_ids = list({r["file_id"] for r in rows if "file_id" in r.keys() and r["file_id"] is not None})
-    churn_map: dict[int, int] = {}
-    if file_ids:
-        ph_f = ",".join("?" for _ in file_ids)
-        churn_map = {
-            r["file_id"]: r["total_churn"] or 0
-            for r in conn.execute(
-                f"SELECT file_id, total_churn FROM file_stats WHERE file_id IN ({ph_f})",
-                file_ids,
-            ).fetchall()
-        }
-    return {"ref": ref_map, "pr": pr_map, "cc": cc_map, "churn": churn_map}
+
+    def rank(row):
+        return (*signals.get(row["id"], (0, 0, 0, 0)), _path_rank(row["file_path"]), -row["id"])
+
+    return rank
 
 
 def _stamp_tier(row, tier: str) -> dict:
@@ -501,6 +501,25 @@ def resolve_file_symbols(
     return file_id, {s["id"] for s in syms}, file_path, tier
 
 
+def _matching_symbol_rows(conn: sqlite3.Connection, name: str):
+    """Return all raw rows at the first successful tier, before ranking or copying."""
+    file_hint, symbol_name = _parse_file_hint(name)
+    scope, values = _file_constraint(conn, file_hint)
+
+    # Tier per query position; ``SYMBOL_BY_QUALIFIED`` and ``SYMBOL_BY_NAME``
+    # are both exact-match rungs (the W1242/W1244/W1248 detection helpers all
+    # collapsed them to ``symbol``); ``SEARCH_SYMBOLS`` is the LIKE fallback.
+    for query, params, tier in (
+        (SYMBOL_BY_QUALIFIED + scope, (symbol_name, *values), "symbol"),
+        (SYMBOL_BY_NAME + scope, (symbol_name, *values), "symbol"),
+        (SEARCH_SYMBOLS_WHERE + scope + SEARCH_SYMBOLS_ORDER, (f"%{symbol_name}%", *values, 10), "fuzzy"),
+    ):
+        rows = conn.execute(query, params).fetchall()
+        if rows:
+            return rows, tier, file_hint
+    return [], None, file_hint
+
+
 def find_symbol_with_alternatives(conn: sqlite3.Connection, name: str) -> tuple[dict | None, list[dict]]:
     """Find a symbol with disambiguation, returning the best plus alternatives.
 
@@ -516,71 +535,88 @@ def find_symbol_with_alternatives(conn: sqlite3.Connection, name: str) -> tuple[
     the default keeps backwards compatibility for any code path that
     constructs row-like dicts independently.
     """
-    file_hint, symbol_name = _parse_file_hint(name)
+    rows, tier, _ = _matching_symbol_rows(conn, name)
+    if not rows:
+        return None, []
+    if len(rows) > 1:
+        rows.sort(key=_ambiguity_ranker(conn, rows), reverse=True)
+    return _stamp_tier(rows[0], tier), [_stamp_tier(row, tier) for row in rows[1:]]
 
-    # Tier per query position; ``SYMBOL_BY_QUALIFIED`` and ``SYMBOL_BY_NAME``
-    # are both exact-match rungs (the W1242/W1244/W1248 detection helpers all
-    # collapsed them to ``symbol``); ``SEARCH_SYMBOLS`` is the LIKE fallback.
-    for query, params, tier in (
-        (SYMBOL_BY_QUALIFIED, (symbol_name,), "symbol"),
-        (SYMBOL_BY_NAME, (symbol_name,), "symbol"),
-        (SEARCH_SYMBOLS, (f"%{symbol_name}%", 10), "fuzzy"),
-    ):
-        rows = conn.execute(query, params).fetchall()
-        if file_hint:
-            rows = _filter_by_file(rows, file_hint)
-        if not rows:
-            continue
-        if len(rows) == 1:
-            return _stamp_tier(rows[0], tier), []
 
-        signals = _ambiguity_signals(conn, rows)
+def symbol_candidates(rows) -> list[dict]:
+    """Format a bounded set of definitions for an exact, ambiguous target."""
+    return [
+        {"symbol": f"{row['file_path']}:{row['qualified_name'] or row['name']}", "line": row["line_start"]}
+        for row in rows
+    ]
 
-        # Bind `signals` as default so the closure captures THIS iteration's
-        # value (avoids the late-binding-loop closure pitfall flagged by B023).
-        def _score(r, _sig=signals):
-            return (
-                _sig["ref"].get(r["id"], 0),
-                _sig["pr"].get(r["id"], 0),
-                _sig["cc"].get(r["id"], 0),
-                _sig["churn"].get(r["file_id"], 0) if "file_id" in r.keys() else 0,
-                _path_rank(r["file_path"]),
-                -r["id"],
+
+def symbol_ambiguity(command: str, name: str, sym: dict, *, json_mode: bool) -> str:
+    """Explain why a file-qualified target still needs a declaration choice."""
+    from roam.output.formatter import json_envelope, resolution_disclosure, to_json
+
+    count = 1 + sym["_alternatives_count"]
+    candidates = sym["_scoped_candidates"]
+    verdict = f"Ambiguous symbol '{name}' matches {count} definitions. Analysis skipped."
+    hint = "Use the exact file path and qualified name. If these repeat, check the listed lines."
+    if json_mode:
+        disclosure = resolution_disclosure("unresolved", target=name)
+        return to_json(
+            json_envelope(
+                command,
+                summary={
+                    "verdict": verdict,
+                    "state": "ambiguous",
+                    "candidate_count": count,
+                    "candidates_truncated": len(candidates) < count,
+                    **disclosure,
+                },
+                symbol=name,
+                candidates=candidates,
+                hint=hint,
+                **disclosure,
             )
-
-        ordered = sorted(rows, key=_score, reverse=True)
-        best = ordered[0]
-        alternatives = [_stamp_tier(r, tier) for r in ordered[1:]]
-        return _stamp_tier(best, tier), alternatives
-
-    return None, []
+        )
+    lines = [f"VERDICT: {verdict} {hint}"]
+    lines.extend(f"  {item['symbol']} (line {item['line']})" for item in candidates)
+    return "\n".join(lines)
 
 
-def find_symbol(conn: sqlite3.Connection, name: str) -> dict | None:
+def find_symbol(conn: sqlite3.Connection, name: str, *, scoped_candidates: bool = False) -> dict | None:
     """Find a symbol by name with disambiguation.
 
     Lookup chain:
-    1. Parse file:symbol hint if present
+    1. Restrict every tier to the specified file if a file:symbol hint is present
     2. Try qualified_name match (fetchall)
     3. Try simple name match (fetchall)
     4. Try fuzzy LIKE match (limit 10)
     5. At each step: if multiple matches -> rank by importance signals
-    6. If file hint provided -> filter candidates first
 
-    Always returns a single row or None. Never returns a list.
+    Always returns a single row or None. With scoped_candidates enabled,
+    ambiguous exact file:symbol lookups carry a bounded candidate list.
+    Callers must check it before analyzing the ranked row.
 
     W1249: the returned row carries ``_resolution_tier`` (``"symbol"`` for
     exact-name matches, ``"fuzzy"`` for LIKE-fallback matches). Callers read
     ``row.get("_resolution_tier", "symbol")``; the default keeps backwards
     compatibility for callers that build row-like dicts independently.
     """
-    best, alternatives = find_symbol_with_alternatives(conn, name)
-    if alternatives and isinstance(best, dict):
-        # T4: disclose that the name was ambiguous instead of silently picking one.
-        # Callers/envelopes can read ``_ambiguous`` + ``_alternatives_count`` without a
-        # signature change; the single-row contract for the 23 callers is preserved.
-        best.setdefault("_ambiguous", True)
-        best.setdefault("_alternatives_count", len(alternatives))
+    rows, tier, hint = _matching_symbol_rows(conn, name)
+    if not rows:
+        return None
+    if len(rows) == 1:
+        return _stamp_tier(rows[0], tier)
+
+    # Single-result consumers need the full denominator, but only one
+    # materialized row. Only the explicit alternatives API ranks the full list.
+    best = _stamp_tier(max(rows, key=_ambiguity_ranker(conn, rows)), tier)
+    best["_ambiguous"] = True
+    best["_alternatives_count"] = len(rows) - 1
+    if scoped_candidates and tier == "symbol" and hint:
+        from heapq import nsmallest
+
+        preview = nsmallest(20, rows, key=lambda row: (row["file_path"], row["line_start"] or 0, row["id"]))
+        best["_scoped_candidates"] = symbol_candidates(preview)
     return best
 
 

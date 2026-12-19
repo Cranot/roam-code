@@ -22,10 +22,10 @@
   <meta property="og:image" content="https://roam-code.com/og-code-analysis.png">
   <meta property="og:image:width" content="1731">
   <meta property="og:image:height" content="909">
-  <meta property="og:image:alt" content="Roam — Give your agent a code map.">
+  <meta property="og:image:alt" content="Roam — What changes? What must stay true?">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:image" content="https://roam-code.com/og-code-analysis.png">
-  <meta name="twitter:image:alt" content="Roam — Give your agent a code map.">
+  <meta name="twitter:image:alt" content="Roam — What changes? What must stay true?">
 
   <script type="application/ld+json">
   {
@@ -85,7 +85,7 @@
     <p class="eyebrow">Working with an agent</p>
     <h1>The Agent Contract</h1>
     <p class="subtitle">Tell your agent which behavior must survive an edit. Ask for the source it inspected, the inputs it tried and the result a reviewer can reproduce.</p>
-    <nav class="route-jumps" aria-label="On this page"><a href="#choose-check">Choose a check</a><a href="#compare-cases">Compare cases</a><a href="#review-claims">Recheck a rule</a><a href="#handoff">Hand off the result</a><a href="#canonical-envelope">Read JSON</a><a href="#eight-evidence-questions">Review evidence</a><a href="#mcp-boundary-security">MCP details</a></nav>
+    <nav class="route-jumps" aria-label="On this page"><a href="#choose-check">Choose a check</a><a href="#compare-cases">Compare cases</a><a href="#review-claims">Recheck a rule</a><a href="#return-paths">Trace a rollback</a><a href="#handoff">Hand off the result</a><a href="#canonical-envelope">Read JSON</a><a href="#eight-evidence-questions">Review evidence</a><a href="#mcp-boundary-security">MCP details</a></nav>
 
     <article>
       <div class="callout">
@@ -108,8 +108,8 @@
       <div class="table-wrap" tabindex="0" role="group" aria-label="Scrollable reference table"><table>
         <thead><tr><th>Surface</th><th>Count</th><th>Notes</th></tr></thead>
         <tbody>
-          <tr><td>CLI commands</td><td>288</td><td>281 canonical + 7 aliases.</td></tr>
-          <tr><td>MCP tools registered</td><td>259</td><td>Full registry — pick a subset via preset.</td></tr>
+          <tr><td>CLI commands</td><td>290</td><td>283 canonical + 7 aliases.</td></tr>
+          <tr><td>MCP tools registered</td><td>261</td><td>Full registry — pick a subset via preset.</td></tr>
           <tr><td>MCP tools in <code>core</code> preset</td><td>17</td><td>Default for new agent integrations.</td></tr>
           <tr><td>Languages</td><td>28</td><td>Tier-1 extractors plus tree-sitter fallback.</td></tr>
           <tr><td>Result contracts</td><td>Command-specific</td><td>Shared analysis envelope conventions, plus MCP errors, metadata tools, and paginated handles. Inspect the relevant schema.</td></tr>
@@ -323,6 +323,18 @@
         review even small counts before sharing.
       </p>
 
+      <p>
+        If even totals should stay local, check that the installed
+        <code>case-table --help</code> lists <code>--handover-status</code>.
+        Give <code>roam_case_table</code> the approved strict checker digest
+        as <code>handover_status</code> and the current job's paired digest
+        as <code>expect_capture_sha256</code>. Read
+        <code>summary.decision</code> and <code>summary.partial_success</code>.
+        Only <code>satisfied</code> with a complete result confirms the
+        reviewed membership rule. Review a difference locally and withhold
+        on unknown or missing evidence. The caller still sees its arguments.
+      </p>
+
       <h2 id="review-claims">Recheck the source behind a decision</h2>
       <p>Which claims need a fresh look after a change? Check for
         <code>--claims</code> in <code>roam evidence-diff --help</code>.
@@ -362,6 +374,39 @@
         <code>regression_test</code> source before saving or running it.
         Keep the original test when checking a repair.
         <a href="/docs/command-reference#review-claims">Run the two-commit refund exercise</a>.</p>
+
+      <h2 id="return-paths">Trace a rollback from every step</h2>
+      <p>Start with the <a href="/docs/command-reference#rollout">reader and cache example</a>.
+        Use the two CLI commands there or check for <code>roam_states</code>
+        and <code>roam_cutover</code> in the connected MCP server’s
+        <code>full</code> preset. Pass the same local file as <code>path</code>
+        to both tools. For this example, pass <code>using=["count"]</code>
+        to <code>roam_states</code>.</p>
+      <ol>
+        <li><strong>Find a check that distinguishes the outcomes.</strong>
+          Compare <code>outcomes.missed_by_selection</code> with
+          <code>outcomes.opposing_pairs</code>. If <code>outcomes.unseparated</code>
+          is positive, even all the supplied readings leave some passing
+          and failing states indistinguishable. Collect a new observation.
+          Inspect <code>pass_boundary</code> for unknown outcomes too.</li>
+        <li><strong>Read the route status.</strong> A valid review can exit
+          zero with <code>summary.status</code> set to <code>unknown</code>
+          or <code>blocked</code>. Report the missing or failed step from
+          <code>issues</code>. Only <code>supported</code> identifies a
+          route with passing observations throughout.</li>
+        <li><strong>Trace the supported route.</strong> Read
+          <code>goal_return_path</code> for the ordered state IDs from
+          the goal back to the start. This list is empty for other statuses.
+          For each intermediate state in <code>forward_path</code>, find the entry
+          in <code>return_steps</code> whose <code>from</code> matches that
+          state. Follow <code>to</code> until you reach <code>start</code>.
+          Shared steps appear once. Array order can differ from rollback order.</li>
+      </ol>
+      <p>Report <code>summary.partial_success</code> even for a supported
+        route. Check for unknowns outside that route, failed shortcuts and
+        evidence IDs reused across steps. Verify each cited run against
+        the intended build. Roam reviews the supplied model. The team
+        still needs to test interruptions and concurrent changes.</p>
 
       <h2 id="handoff">Leave a check the next person can repeat</h2>
       <p>

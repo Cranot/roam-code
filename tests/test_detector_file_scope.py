@@ -112,3 +112,76 @@ def test_run_detectors_file_scope_narrows_and_resets(tmp_path, monkeypatch):
         assert python_idioms._SCOPE_FILE_IDS is None
         after = run_detectors(conn)
         assert {"alpha.py", "beta.py"} <= _files_in(after)
+
+
+def test_idiom_symbols_load_on_first_match_only(project_factory, monkeypatch):
+    project = project_factory(
+        {
+            "clean.py": "def clean(x):\n    return x is None\n",
+            "checks.py": (
+                'def left(x):\n    return x == None\ndef right(x):\n    return x == None\n# logger.info(f"{x}")\n'
+            ),
+        }
+    )
+    monkeypatch.chdir(project)
+    queries = []
+    original = python_idioms._line_to_symbol
+
+    def counted(conn, file_id):
+        queries.append(file_id)
+        return original(conn, file_id)
+
+    monkeypatch.setattr(python_idioms, "_line_to_symbol", counted)
+    with open_db(readonly=True) as conn:
+        target = conn.execute("SELECT id FROM files WHERE path = 'checks.py'").fetchone()[0]
+        for scan in (1, 2):
+            findings, meta = run_detectors(
+                conn, return_meta=True, only=("detect_none_eq", "detect_bare_except", "detect_logger_fstring")
+            )
+            assert meta["detectors_executed"] == 3 and not meta["failed_detectors"]
+            assert sorted(f["location"] for f in findings) == ["checks.py:2", "checks.py:4"]
+            assert queries == [target] * scan
+
+
+def test_scoped_idiom_file_queries_bound_work_and_keep_language(monkeypatch):
+    import sqlite3
+    from contextlib import closing
+
+    from roam.catalog import js_idioms
+
+    ids = set(range(1, 906))
+    monkeypatch.setattr(python_idioms, "_SCOPE_FILE_IDS", ids)
+    monkeypatch.setattr(js_idioms, "_SCOPE_FILE_IDS", ids)
+    with closing(sqlite3.connect(":memory:")) as conn:
+        conn.execute("CREATE TABLE files (id INTEGER PRIMARY KEY, path TEXT, language TEXT)")
+        conn.executemany(
+            "INSERT INTO files VALUES (?, ?, ?)",
+            [(i, f"p{i}.py", "python") for i in range(1, 904)]
+            + [
+                (904, "a.js", "javascript"),
+                (905, "a.ts", "typescript"),
+                (906, "b.ts", "typescript"),
+                (907, "b.py", "python"),
+            ],
+        )
+        queries = []
+        conn.set_trace_callback(queries.append)
+        assert python_idioms._python_files(conn) == [(i, f"p{i}.py") for i in range(1, 904)]
+        assert sorted(js_idioms._js_files(conn)) == [(904, "a.js"), (905, "a.ts")]
+        assert queries and all("id IN (" in q for q in queries)
+        queries.clear()
+        ids.clear()
+        assert python_idioms._python_files(conn) == js_idioms._js_files(conn) == []
+        assert not queries
+
+
+def test_idiom_scan_reuses_indexed_paths(project_factory, monkeypatch):
+    project = project_factory({f"clean_{i}.py": "def f(x):\n    return x is None\n" for i in range(8)})
+    monkeypatch.chdir(project)
+    queries = []
+    with open_db(readonly=True) as conn:
+        conn.set_trace_callback(queries.append)
+        findings, meta = run_detectors(conn, return_meta=True, only=("detect_none_eq", "detect_bare_except"))
+    assert not findings and meta["detectors_executed"] == 2 and not meta["failed_detectors"]
+    assert sum(q == "PRAGMA database_list" for q in queries) <= 2
+    assert not any(q.startswith("SELECT path FROM files WHERE id =") for q in queries)

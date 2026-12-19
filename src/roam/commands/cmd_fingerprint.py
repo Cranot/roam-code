@@ -351,6 +351,78 @@ def _format_pct_list(pcts: list[float]) -> str:
     return " / ".join(f"{p:.0f}%" for p in pcts)
 
 
+def _counterpart_report(ctx, filename):
+    from roam.graph.fingerprint import procedure_counterparts
+
+    options = ctx.obj or {}
+    if (
+        options.get("sarif")
+        or options.get("compact")
+        or any(
+            ctx.get_parameter_source(k) == click.core.ParameterSource.COMMANDLINE
+            for k in ctx.params.keys() - {"counterparts"}
+        )
+    ):
+        raise click.UsageError("Use --counterparts separately from other fingerprint options")
+
+    def mapping(pairs):
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError("Use distinct plan fields")
+        return obj
+
+    try:
+        if filename == "-":
+            root = Path.cwd()
+            raw = click.get_binary_stream("stdin").read(1048577)
+        else:
+            file = Path(filename).resolve()
+            if not file.is_file():
+                raise OSError
+            root = file.parent
+            with file.open("rb") as stream:
+                raw = stream.read(1048577)
+        if len(raw) > 1048576:
+            raise ValueError("Supply a counterpart plan up to 1 MiB")
+        data = procedure_counterparts(root, _json.loads(raw, object_pairs_hook=mapping))
+    except (OSError, ValueError, RecursionError, RuntimeError) as exc:
+        reason = str(exc) if type(exc) is ValueError else "Check the local JSON plan and both source lists"
+        data = dict(
+            summary=dict(
+                verdict="Counterpart comparison unavailable. " + reason, state="unavailable", partial_success=True
+            ),
+            files=[],
+            procedures=[],
+            unexamined=[],
+        )
+    if options.get("json"):
+        click.echo(
+            to_json(
+                json_envelope(
+                    "fingerprint",
+                    mode="counterparts",
+                    uncapped=True,
+                    allow_cache=False,
+                    persist_response=False,
+                    include_index_metadata=False,
+                    **data,
+                )
+            )
+        )
+    else:
+        click.echo("VERDICT: " + data["summary"]["verdict"])
+        for row in data["procedures"]:
+            click.echo(f"{row['path']}:{row['name']}  {row['state']}")
+            for hit in row["candidates"]:
+                terms = ", ".join(item["term"] for item in hit["evidence"])
+                reference = " (check source reference)" if hit["references"] else ""
+                click.echo(f"  {hit['path']}:{hit['line']} {hit['name']}{reference} [{hit['basis']}]  {terms}")
+        for skipped in data["unexamined"]:
+            click.echo(f"  {skipped['reason']}: {skipped['path']}")
+    if data["summary"]["state"] == "unavailable":
+        ctx.exit(2)
+
+
 @roam_capability(
     name="fingerprint",
     category="architecture",
@@ -408,8 +480,13 @@ def _format_pct_list(pcts: list[float]) -> str:
         "health detector owns the arch.god_component vocabulary (W151)."
     ),
 )
+@click.option(
+    "--counterparts",
+    metavar="PLAN",
+    help="Find possible matching procedures in two source file lists, without indexing.",
+)
 @click.pass_context
-def fingerprint(ctx, compact, export_path, compare_path, persist, cases=None, counts_only=False):
+def fingerprint(ctx, compact, export_path, compare_path, persist, cases=None, counts_only=False, counterparts=None):
     """Topology fingerprint for cross-repo comparison.
 
     Unlike ``capsule`` (which exports the raw graph as portable JSON),
@@ -420,10 +497,14 @@ def fingerprint(ctx, compact, export_path, compare_path, persist, cases=None, co
     modularity, connectivity, clusters, hub/bridge ratio, PageRank
     distribution, and anti-patterns.
 
+    Use --counterparts PLAN on two explicit file lists before indexing.
+    Inspect term locations and coverage, then test the suggested matches.
     Use --export to save and --compare to diff against another repo.
     A score compares eight topology metrics. Review the largest contributor
     before interpreting a change. Identical metrics can hide different behavior.
     """
+    if counterparts is not None:
+        return _counterpart_report(ctx, counterparts)
     if cases is not None or counts_only:
         from roam.commands.cmd_case_table import paired_report
 

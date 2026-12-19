@@ -19,8 +19,8 @@ import click
 
 from roam.capability import roam_capability
 from roam.commands.changed_files import is_test_file as _is_test_file
-from roam.commands.resolve import ensure_index, find_symbol
-from roam.db.connection import open_db
+from roam.commands.resolve import _file_constraint, ensure_index, find_symbol, symbol_ambiguity
+from roam.db.connection import batched_in, open_db
 from roam.db.edge_kinds import CALL_EDGE_KINDS
 from roam.output.formatter import (
     abbrev_kind,
@@ -175,79 +175,74 @@ def _test_map_symbol(conn, sym, *, resolution_tier: str = "symbol"):
             )
 
 
-def _test_map_file(conn, path):
-    """Show test files that exercise a given source file."""
-    frow = conn.execute("SELECT * FROM files WHERE path = ?", (path,)).fetchone()
-    if frow is None:
-        frow = conn.execute("SELECT * FROM files WHERE path LIKE ? LIMIT 1", (f"%{path}",)).fetchone()
-    if frow is None:
-        click.echo(f"File not found in index: {path}")
-        raise SystemExit(1)
-
-    # Pre-compute for verdict
-    importers_pre = conn.execute(
-        "SELECT f.path FROM file_edges fe JOIN files f ON fe.source_file_id = f.id WHERE fe.target_file_id = ?",
-        (frow["id"],),
-    ).fetchall()
-    test_importers_pre = [r for r in importers_pre if _is_test_file(r["path"])]
-    file_verdict = (
-        f"{len(test_importers_pre)} test file{'s' if len(test_importers_pre) != 1 else ''} import {frow['path']}"
-        if test_importers_pre
-        else f"no tests found for {frow['path']}"
-    )
-    click.echo(f"VERDICT: {file_verdict}\n")
-    click.echo(f"Test coverage for: {frow['path']}")
-    click.echo()
-
-    # Test files that import this file
+def _test_map_file(conn, frow, *, json_mode, requested):
+    """Count the union of file and symbol edges, preserving both detail lists."""
     importers = conn.execute(
-        "SELECT f.path, fe.symbol_count "
-        "FROM file_edges fe "
-        "JOIN files f ON fe.source_file_id = f.id "
-        "WHERE fe.target_file_id = ?",
+        "SELECT f.id, f.path, fe.symbol_count FROM file_edges fe "
+        "JOIN files f ON fe.source_file_id = f.id WHERE fe.target_file_id = ? ORDER BY f.path",
         (frow["id"],),
-    ).fetchall()
+    )
     test_importers = [r for r in importers if _is_test_file(r["path"])]
+    callers = conn.execute(
+        "SELECT DISTINCT f.path FROM symbols target JOIN edges e ON e.target_id = target.id "
+        "JOIN symbols s ON s.id = e.source_id JOIN files f ON f.id = s.file_id "
+        "WHERE target.file_id = ? ORDER BY f.path",
+        (frow["id"],),
+    )
+    test_caller_files = [r["path"] for r in callers if _is_test_file(r["path"])]
+    paths = {r["path"] for r in test_importers}.union(test_caller_files)
+    count = len(paths)
+    file_verdict = (
+        f"{count} test file{'s' if count != 1 else ''} linked to {frow['path']} in the index"
+        if count
+        else f"no indexed test links for {frow['path']}"
+    )
+    exact = frow["path"] == requested.removeprefix("./")
+    if not exact:
+        file_verdict += " [basename match]"
+    if json_mode:
+        disclosure = resolution_disclosure("file" if exact else "file_substring", target=frow["path"])
+        click.echo(
+            to_json(
+                json_envelope(
+                    "test-map",
+                    summary={
+                        "verdict": file_verdict,
+                        "test_files": count,
+                        "test_files_definition": "Distinct indexed test paths across file dependencies and symbol "
+                        "references. The lists may overlap. Runtime coverage is unverified.",
+                        "test_importers": len(test_importers),
+                        "test_callers": len(test_caller_files),
+                        **disclosure,
+                    },
+                    path=frow["path"],
+                    test_importers=[{"path": r["path"], "symbols_used": r["symbol_count"]} for r in test_importers],
+                    test_callers=test_caller_files,
+                    **disclosure,
+                )
+            )
+        )
+        return
 
+    click.echo(f"VERDICT: {file_verdict}\n")
     if test_importers:
-        click.echo(f"Test files importing {frow['path']} ({len(test_importers)}):")
+        click.echo(f"Test files linked to {frow['path']} ({len(test_importers)}):")
+        definitions = {}
+        for ts in batched_in(
+            conn,
+            "SELECT file_id, name, kind, line_start FROM symbols WHERE file_id IN ({ph}) "
+            "AND kind IN ('function', 'method') AND name LIKE 'test%' ORDER BY file_id, line_start",
+            [r["id"] for r in test_importers],
+        ):
+            definitions.setdefault(ts["file_id"], []).append(ts)
         for r in test_importers:
-            # List test functions in that test file
-            test_syms = conn.execute(
-                "SELECT s.name, s.kind, s.line_start FROM symbols s "
-                "WHERE s.file_id = (SELECT id FROM files WHERE path = ?) "
-                "AND s.kind IN ('function', 'method') "
-                "AND s.name LIKE 'test%' "
-                "ORDER BY s.line_start",
-                (r["path"],),
-            ).fetchall()
             click.echo(f"  {r['path']:<45s} {r['symbol_count']} symbols used")
-            for ts in test_syms:
+            for ts in definitions.get(r["id"], ()):
                 click.echo(f"    {abbrev_kind(ts['kind'])}  {ts['name']}  L{ts['line_start']}")
-    else:
-        click.echo(f"Test files importing {frow['path']}: (none)")
-
-    click.echo()
-
-    # Also show direct test references to symbols in this file
-    sym_ids = conn.execute("SELECT id FROM symbols WHERE file_id = ?", (frow["id"],)).fetchall()
-    test_caller_files = []
-    if sym_ids:
-        ph = ",".join("?" for _ in sym_ids)
-        ids = [s["id"] for s in sym_ids]
-        test_callers = conn.execute(
-            f"SELECT DISTINCT f.path "
-            f"FROM edges e "
-            f"JOIN symbols s ON e.source_id = s.id "
-            f"JOIN files f ON s.file_id = f.id "
-            f"WHERE e.target_id IN ({ph})",
-            ids,
-        ).fetchall()
-        test_caller_files = [r["path"] for r in test_callers if _is_test_file(r["path"])]
-        if test_caller_files:
-            click.echo(f"Test files referencing symbols in {frow['path']} ({len(test_caller_files)}):")
-            for tf in test_caller_files:
-                click.echo(f"  {tf}")
+    if test_caller_files:
+        click.echo(f"Test files referencing symbols in {frow['path']} ({len(test_caller_files)}):")
+        for tf in test_caller_files:
+            click.echo(f"  {tf}")
 
     # Suggest high-risk untested symbols when no tests found
     if not test_importers and not test_caller_files:
@@ -298,17 +293,46 @@ def test_map(ctx, name):
 
     with open_db(readonly=True) as conn:
         if "/" in name_norm or "." in name_norm:
-            frow = conn.execute("SELECT id FROM files WHERE path = ?", (name_norm,)).fetchone()
-            if frow is None:
-                frow = conn.execute("SELECT id FROM files WHERE path LIKE ? LIMIT 1", (f"%{name_norm}",)).fetchone()
-            if frow:
+            clause, params = _file_constraint(conn, name_norm)
+            matches = conn.execute(
+                "SELECT f.id, f.path, COUNT(*) OVER () AS total FROM files f WHERE 1=1"
+                + clause
+                + " ORDER BY f.path LIMIT 20",
+                params,
+            ).fetchall()
+            if len(matches) > 1:
+                count = matches[0]["total"]
+                candidates = [r["path"] for r in matches]
+                verdict = f"Ambiguous file '{name}' matches {count} paths. Choose an exact repository path."
                 if json_mode:
-                    _test_map_file_json(conn, name_norm)
+                    disclosure = resolution_disclosure("unresolved", target=name)
+                    click.echo(
+                        to_json(
+                            json_envelope(
+                                "test-map",
+                                summary={
+                                    "verdict": verdict,
+                                    "state": "ambiguous",
+                                    "candidate_count": count,
+                                    "candidates_truncated": len(candidates) < count,
+                                    **disclosure,
+                                },
+                                candidates=candidates,
+                                **disclosure,
+                            )
+                        )
+                    )
                 else:
-                    _test_map_file(conn, name_norm)
+                    click.echo("\n".join([f"VERDICT: {verdict}", *candidates]))
+                return
+            if matches:
+                _test_map_file(conn, matches[0], json_mode=json_mode, requested=name_norm)
                 return
 
-        sym = find_symbol(conn, name)
+        sym = find_symbol(conn, name, scoped_candidates=True)
+        if sym and "_scoped_candidates" in sym:
+            click.echo(symbol_ambiguity("test-map", name, sym, json_mode=json_mode))
+            return
         if sym:
             # W1245 Pattern-2 variant-D: thread the resolver tier so the
             # symbol-mode envelope can disclose fuzzy LIKE-fallback matches.
@@ -426,68 +450,6 @@ def _test_map_symbol_json(conn, sym, *, resolution_tier: str = "symbol"):
                     {"name": ct["name"], "kind": ct["kind"], "path": ct["path"]} for ct in convention_tests
                 ],
                 **resolution_block,
-            )
-        )
-    )
-
-
-def _test_map_file_json(conn, path):
-    """JSON output for test-map on a file."""
-    frow = conn.execute("SELECT * FROM files WHERE path = ?", (path,)).fetchone()
-    if frow is None:
-        frow = conn.execute("SELECT * FROM files WHERE path LIKE ? LIMIT 1", (f"%{path}",)).fetchone()
-    if frow is None:
-        click.echo(
-            to_json(
-                json_envelope(
-                    "test-map",
-                    summary={"verdict": f"File not found: {path}", "error": True},
-                    error=f"File not found: {path}",
-                )
-            )
-        )
-        return
-
-    importers = conn.execute(
-        "SELECT f.path, fe.symbol_count FROM file_edges fe "
-        "JOIN files f ON fe.source_file_id = f.id WHERE fe.target_file_id = ?",
-        (frow["id"],),
-    ).fetchall()
-    test_importers = [r for r in importers if _is_test_file(r["path"])]
-
-    sym_ids = conn.execute("SELECT id FROM symbols WHERE file_id = ?", (frow["id"],)).fetchall()
-    test_caller_files = []
-    if sym_ids:
-        ph = ",".join("?" for _ in sym_ids)
-        ids = [s["id"] for s in sym_ids]
-        test_callers = conn.execute(
-            f"SELECT DISTINCT f.path FROM edges e "
-            f"JOIN symbols s ON e.source_id = s.id "
-            f"JOIN files f ON s.file_id = f.id WHERE e.target_id IN ({ph})",
-            ids,
-        ).fetchall()
-        test_caller_files = [r["path"] for r in test_callers if _is_test_file(r["path"])]
-
-    total_file_coverage = len(test_importers) + len(test_caller_files)
-    file_verdict = (
-        f"{total_file_coverage} test file{'s' if total_file_coverage != 1 else ''} cover {frow['path']}: "
-        f"{len(test_importers)} importer{'s' if len(test_importers) != 1 else ''}, "
-        f"{len(test_caller_files)} caller file{'s' if len(test_caller_files) != 1 else ''}"
-        if total_file_coverage
-        else f"no tests found for {frow['path']}"
-    )
-    click.echo(
-        to_json(
-            json_envelope(
-                "test-map",
-                summary={
-                    "verdict": file_verdict,
-                    "test_importers": len(test_importers),
-                    "test_callers": len(test_caller_files),
-                },
-                path=frow["path"],
-                test_importers=[{"path": r["path"], "symbols_used": r["symbol_count"]} for r in test_importers],
-                test_callers=test_caller_files,
             )
         )
     )

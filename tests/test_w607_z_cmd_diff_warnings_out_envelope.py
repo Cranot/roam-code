@@ -541,3 +541,300 @@ def test_all_substrate_phases_wrapped_in_source():
         assert same_line or multi_line, (
             f"W607-Z _run_check wrap missing for phase {phase!r}; substrate boundary is no longer caught."
         )
+
+
+def test_diff_shares_walks_and_reads_preserving_per_file_evidence(cli_runner, diff_project, monkeypatch):
+    from contextlib import contextmanager
+
+    import networkx as nx
+
+    from roam.commands import cmd_diff
+    from roam.graph import builder
+
+    models = diff_project / "src/models.py"
+    models.write_text(models.read_text() + "# changed\n")
+    queries = []
+    copies = []
+    open_db = cmd_diff.open_db
+
+    @contextmanager
+    def traced_db(*args, **kwargs):
+        with open_db(*args, **kwargs) as conn:
+            conn.set_trace_callback(queries.append)
+            yield conn
+
+    class Graph(nx.DiGraph):
+        def reverse(self, copy=True):
+            if copy:
+                copies.append(True)
+            return super().reverse(copy=copy)
+
+    def build(conn):
+        graph = Graph()
+        seeds = {}
+        for sid, path, name in conn.execute(
+            "SELECT s.id, f.path, s.name FROM symbols s JOIN files f ON f.id = s.file_id"
+        ):
+            graph.add_node(sid, file_path=path)
+            seeds[name] = sid
+        a, b, c = seeds["User"], seeds["__init__"], seeds["verify_token"]
+        graph.add_node(-1, file_path="outside.py")
+        graph.add_edges_from([(a, b), (b, a), (a, c), (c, c), (-1, a), (-1, b)])
+        return graph
+
+    monkeypatch.setattr(cmd_diff, "open_db", traced_db)
+    monkeypatch.setattr(builder, "build_symbol_graph", build)
+    result = _invoke_diff(cli_runner, diff_project)
+    assert result.exit_code == 0
+    data = _json.loads(result.output)
+    assert not data.get("warnings_out")
+    assert data["affected_symbols"] == 3
+    assert data["blast_radius"] == ["outside.py", "src/models.py"]
+    assert {row["path"]: (row["affected_syms"], row["affected_files"]) for row in data["per_file"]} == {
+        "src/models.py": (3, 1),
+        "src/auth.py": (3, 2),
+    }
+    assert not copies
+    assert len([sql for sql in queries if "FROM symbols WHERE file_id" in sql]) == 1
+
+
+def test_diff_strict_reach_includes_cross_seed_cycles_only():
+    import networkx as nx
+
+    from roam.commands.graph_helpers import affected_symbols
+
+    graph = nx.DiGraph([(0, 0), (1, 2), (2, 1), (3, 2), (3, 4), (5, 3)])
+    graph.add_node(6)
+    for seeds in ([], [0], [1], [1, 2], [1, 3, 4], [6], [1, 1, 9], list(graph)):
+        expected = set()
+        for seed in seeds:
+            if seed in graph:
+                expected.update(nx.ancestors(graph, seed))
+        assert affected_symbols(graph, iter(seeds)) == expected
+
+
+def test_diff_graph_failure_keeps_changed_file_evidence(cli_runner, diff_project, monkeypatch):
+    from roam.graph import builder
+
+    def failed(conn):
+        raise RuntimeError("graph unavailable")
+
+    monkeypatch.setattr(builder, "build_symbol_graph", failed)
+    result = _invoke_diff(cli_runner, diff_project)
+    assert result.exit_code == 0
+    data = _json.loads(result.output)
+    assert data["summary"]["partial_success"]
+    assert any("diff_build_symbol_graph_failed:" in warning for warning in data["warnings_out"])
+    assert data["symbols_defined"] > 0
+    assert data["per_file"][0]["affected_syms"] == 0
+
+
+def test_diff_text_ranks_affected_symbols(cli_runner, diff_project):
+    # Change models.py so its indexed consumer verify_token is affected.
+    models = diff_project / "src/models.py"
+    models.write_text(models.read_text() + "# changed\n")
+    result = _invoke_diff(cli_runner, diff_project, json_mode=False)
+    assert result.exit_code == 0
+    assert "Top affected by PageRank:" in result.output
+    assert "verify_token" in result.output.split("Top affected by PageRank:")[1]
+
+
+def test_diff_merges_best_pagerank_across_sql_batches():
+    import sqlite3
+    from contextlib import closing
+
+    from roam.commands.cmd_diff import _top_affected_by_pagerank
+
+    with closing(sqlite3.connect(":memory:")) as conn:
+        conn.row_factory = sqlite3.Row
+        conn.executescript("""
+            CREATE TABLE symbols (id INTEGER PRIMARY KEY, name TEXT, file_id INTEGER);
+            CREATE TABLE files (id INTEGER PRIMARY KEY, path TEXT);
+            CREATE TABLE graph_metrics (symbol_id INTEGER PRIMARY KEY, pagerank REAL);
+            INSERT INTO files VALUES (1, 'src/core.py');
+        """)
+        conn.executemany("INSERT INTO symbols VALUES (?, 'f', 1)", [(i,) for i in range(1200)])
+        conn.executemany(
+            "INSERT INTO graph_metrics VALUES (?, ?)",
+            [(0, None), (6, 0.1), (10, 0.2), (25, 0.3), (750, 0.4), (1000, 0.4), (1100, 0.5), (1150, 1)],
+        )
+        for ids in (range(1110), reversed(range(1110))):
+            assert [r["id"] for r in _top_affected_by_pagerank(conn, ids)] == [1100, 750, 1000]
+        assert _top_affected_by_pagerank(conn, [0]) == []
+
+
+def test_diff_coupling_skips_repeated_queries_and_preserves_input_ties():
+    import sqlite3
+    from contextlib import closing
+
+    from roam.commands.cmd_diff import _collect_coupling_warnings
+
+    with closing(sqlite3.connect(":memory:")) as conn:
+        conn.row_factory = sqlite3.Row
+        conn.executescript("""
+            CREATE TABLE files (id INTEGER PRIMARY KEY, path TEXT);
+            CREATE TABLE file_stats (file_id INTEGER PRIMARY KEY, commit_count INTEGER);
+            CREATE TABLE git_cochange (file_id_a INTEGER, file_id_b INTEGER, cochange_count INTEGER,
+                                       PRIMARY KEY(file_id_a, file_id_b));
+            INSERT INTO files VALUES (1, 'one'), (2, 'two'), (700, 'first'), (900, 'next');
+            INSERT INTO file_stats VALUES (1, 10), (2, 20), (700, 10), (900, 0);
+            INSERT INTO git_cochange VALUES
+                (2, 900, 4), (2, 700, 4), (1, 700, 4), (1, 900, 5),
+                (1, 300, 999), (1, 1000, 2), (0, 2, 4);
+        """)
+        files = {"two": 2, "one": 1, **{f"code_{i}": i for i in range(3, 505)}}
+        queries = []
+        conn.set_trace_callback(queries.append)
+        warnings = _collect_coupling_warnings(conn, files)
+        assert warnings == [
+            {"path": "next", "cochanges": 5, "strength": 0.91, "partner_of": "one"},
+            {"path": "first", "cochanges": 4, "strength": 0.27, "partner_of": "two"},
+            {"path": "file_id=0", "cochanges": 4, "strength": 0.38, "partner_of": "two"},
+        ]
+        assert len(queries) < 10
+
+
+@pytest.mark.parametrize("command", ["diff", "attest"])
+def test_changed_test_is_selected_without_sibling_fanout(cli_runner, project_factory, command):
+    from tests.conftest import invoke_cli
+
+    target = "tests/test_fee.py"
+    project = project_factory(
+        {
+            "pytest.ini": "[pytest]\n",
+            "tests/__init__.py": "",
+            target: "def fee_example(): return 1\n\ndef test_fee(): assert fee_example()\n",
+            "tests/test_import.py": "import tests.test_fee\n\ndef test_import(): pass\n",
+            "tests/test_caller.py": "from tests.test_fee import fee_example\n\ndef test_caller(): assert fee_example()\n",
+            "tests/test_unrelated.py": "def test_other(): pass\n",
+        },
+        extra_commits=[
+            ({target: "def fee_example(): return 2\n\ndef test_fee(): assert fee_example()\n"}, "change fee test")
+        ],
+    )
+    args = [command, "HEAD~1..HEAD"]
+    if command == "diff":
+        args.append("--full")
+    result = invoke_cli(cli_runner, args, cwd=project, json_mode=True)
+    assert result.exit_code == 0, result.output
+    data = _json.loads(result.stdout)
+    plan = data["affected_tests"] if command == "diff" else data["evidence"]["tests"]
+    rows = {r["file"]: r["kind"] for r in plan["tests"]}
+    assert rows.get(target) == "CHANGED_TEST", rows
+    assert "tests/test_unrelated.py" not in rows
+    assert rows["tests/test_import.py"] == "MODULE_IMPORT"
+    assert rows["tests/test_caller.py"] == "DIRECT"
+    assert plan["changed_test"] == 1
+    assert plan["colocated"] == 0
+    run = plan if command == "diff" else plan["test_run"]
+    assert run["test_commands"][0]["files"].count(target) == 1
+    for extra in [[]] if command == "diff" else [[], ["--format", "markdown"]]:
+        report = invoke_cli(cli_runner, [*args, *extra], cwd=project)
+        assert report.exit_code == 0
+        assert "1 changed test" in report.stdout
+        assert "tests/test_unrelated.py" not in report.stdout
+
+
+def test_changed_test_without_symbols_and_support_input(cli_runner, project_factory):
+    target = "tests/test_empty.py"
+    support = "tests/conftest.py"
+    sibling = "tests/test_other.py"
+    project = project_factory(
+        {
+            "pytest.ini": "[pytest]\n",
+            target: "# no definitions\n",
+            support: "def setup_fn(): pass\n",
+            sibling: "def test_other(): pass\n",
+        }
+    )
+    (project / target).write_text("# still no definitions\n")
+    result = _invoke_diff(cli_runner, project, "--tests")
+    plan = _json.loads(result.stdout)["affected_tests"]
+    assert [row["kind"] for row in plan["tests"]] == ["CHANGED_TEST"]
+    assert plan["pytest_command"] == "pytest tests/test_empty.py"
+
+    (project / support).write_text("def setup_fn(): return True\n")
+    plan = _json.loads(_invoke_diff(cli_runner, project, "--tests").stdout)["affected_tests"]
+    assert [r["kind"] for r in plan["tests"] if r["file"] == target] == ["CHANGED_TEST"]
+    assert sibling in plan["test_files"]  # a shared fixture can affect its neighbors
+
+
+@pytest.mark.parametrize("mode", ["removed", "cached"])
+def test_changed_test_deletion_is_not_a_command(cli_runner, project_factory, mode):
+    import subprocess
+
+    target = "tests/test_old.py"
+    project = project_factory(
+        {
+            "pytest.ini": "[pytest]\n",
+            target: "def test_case(): pass\n",
+            "tests/test_other.py": "def test_other(): pass\n",
+        }
+    )
+    args = ["--tests"]
+    if mode == "cached":
+        subprocess.run(["git", "rm", "--cached", "--", target], cwd=project, check=True, capture_output=True)
+        args.append("--staged")
+        assert (project / target).is_file()
+    else:
+        (project / target).unlink()
+    result = _invoke_diff(cli_runner, project, *args)
+    assert result.exit_code == 0, result.output
+    data = _json.loads(result.stdout)
+    plan = data.get("affected_tests", {})
+    assert not plan.get("test_files"), plan
+    assert not plan.get("test_commands")
+
+
+@pytest.mark.parametrize("command", ["diff", "attest"])
+def test_review_includes_file_readers_and_discloses_input_gaps(cli_runner, project_factory, command, monkeypatch):
+    from roam.commands import cmd_affected_tests as affected
+    from tests.conftest import invoke_cli
+
+    target = "src/fee.py"
+    reader = "tests/test_reads.py"
+    other = "tests/test_other.py"
+    project = project_factory(
+        {
+            "pytest.ini": "[pytest]\n",
+            target: "fee = 1\n",
+            reader: "from pathlib import Path\ndef test_read(): assert Path('src/fee.py').read_text()\n",
+            other: "from pathlib import Path\ndef test_other(): assert Path('src/other/fee.py').read_text()\n",
+        },
+        extra_commits=[({target: "fee = 2\n"}, "change fee")],
+    )
+    args = [command, "HEAD~1..HEAD"]
+    if command == "diff":
+        args.append("--full")
+
+    def get_plan():
+        result = invoke_cli(cli_runner, args, cwd=project, json_mode=True)
+        assert result.exit_code == 0, result.output
+        data = _json.loads(result.stdout)
+        return data, data["affected_tests"] if command == "diff" else data["evidence"]["tests"]
+
+    data, plan = get_plan()
+    assert [(r["file"], r["kind"], r["via"]) for r in plan["tests"]] == [(reader, "FILE_INPUT", target)]
+    assert plan["file_input"] == 1
+    run = plan if command == "diff" else plan["test_run"]
+    assert run["pytest_command"] == "pytest tests/test_reads.py"
+    assert not plan.get("uninspected_test_paths")
+    report = invoke_cli(cli_runner, args, cwd=project)
+    assert "1 file input" in report.stdout
+
+    original = affected._python_file_inputs
+
+    def incomplete(source, path, targets):
+        if path == other:
+            raise OSError("test source unavailable")
+        return original(source, path, targets)
+
+    monkeypatch.setattr(affected, "_python_file_inputs", incomplete)
+    data, plan = get_plan()
+    assert plan["file_input"] == 1
+    assert plan["uninspected_test_paths"] == [other]
+    assert plan["partial_success"] and data["summary"]["partial_success"]
+    if command == "attest":
+        assert data["summary"]["safe_to_merge"] is False
+    report = invoke_cli(cli_runner, args, cwd=project)
+    assert "Input scan incomplete" in report.stdout

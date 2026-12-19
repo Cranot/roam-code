@@ -8,7 +8,7 @@ import json
 import math
 import re
 from dataclasses import dataclass, field
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 
 UNKNOWN = {"kind": "unknown"}
 OTHER = {"kind": "other"}
@@ -181,11 +181,80 @@ def review_compression_trials(raw):
     }
 
 
+MAX_CASE_BYTES = 1_048_576
+
+
+def _case_json(raw):
+    try:
+        return json.loads(
+            raw, object_pairs_hook=_unique_fields, parse_float=_checked_float, parse_constant=_checked_float
+        )
+    except InvalidOperation as exc:
+        raise ValueError("Use JSON numbers with representable exponents") from exc
+
+
+def _join_capture(by_id, side, plan_sha256, raw):
+    """Attach outputs by ID and typed input. A missing row stays missing."""
+    from roam.graph.fingerprint import case_value
+
+    try:
+        # Split only on LF. Unicode line separators can occur inside JSON strings.
+        lines = raw.decode("utf-8-sig").removesuffix("\n").split("\n", len(by_id) + 2)
+    except UnicodeError as exc:
+        raise ValueError(f"Supply UTF-8 JSONL for {side}") from exc
+    if not 2 <= len(lines) <= len(by_id) + 2:
+        raise ValueError(f"Supply a header, at most one row per planned case and a footer for {side}")
+
+    for number, line in enumerate(lines, 1):
+        where = f"{side} JSONL line {number}"
+        try:
+            record = _case_json(line)
+        except (ValueError, RecursionError) as exc:
+            raise ValueError(f"{where} needs a valid JSON record with distinct fields and exact numbers") from exc
+        if number == 1:
+            if record != {"side": side, "plan_sha256": plan_sha256}:
+                raise ValueError(f"{where} must match the side and SHA-256 of the supplied plan bytes")
+        elif number == len(lines):
+            if record != {"exit_code": 0, "rows": number - 2} or any(type(n) is not int for n in record.values()):
+                raise ValueError(f"{where} needs exit_code 0 and the captured row count")
+        else:
+            if not isinstance(record, dict) or set(record) != {"id", "inputs", "output"}:
+                raise ValueError(f"{where} needs exactly id, inputs and output")
+            key = record["id"]
+            if not isinstance(key, str) or key not in by_id or side in by_id[key]:
+                raise ValueError(f"{where} needs a distinct planned case ID")
+            case = by_id[key]
+            if case_value(record["inputs"]) != case_value(case["inputs"]):
+                raise ValueError(f"{where} must match the typed inputs for its planned case")
+            case[side] = record["output"]
+    return len(lines) - 2
+
+
+def join_runner_results(plan, plan_sha256, captures):
+    """Join two caller-supplied JSONL captures against a validated, input-only plan."""
+    import hashlib
+
+    from roam.graph.fingerprint import case_value
+
+    if plan["reference_kind"] == "unavailable" or any(set(row) != {"id", "inputs"} for row in plan["cases"]):
+        raise ValueError("Use --runner-results with a named reference and only id and inputs in each planned case")
+    by_id = {row["id"]: row.copy() for row in plan["cases"]}
+    receipt = {"plan_sha256": plan_sha256}
+    for side in ("reference", "observed"):
+        raw = captures[side]
+        count = _join_capture(by_id, side, plan_sha256, raw)
+        receipt[side] = {"sha256": hashlib.sha256(raw).hexdigest(), "rows": count, "exit_code": 0}
+    joined = {**plan, "cases": list(by_id.values())}
+    if len(case_value(joined).encode()) > MAX_CASE_BYTES:
+        raise ValueError("Reduce the joined case document to 1 MiB")
+    return joined, receipt
+
+
 def read_case_pairs(raw, *, counts_only=False):
     """Validate a bounded, single-observation-per-input data set. Never execute supplied code."""
     from roam.graph.fingerprint import case_value
 
-    doc = json.loads(raw, object_pairs_hook=_unique_fields, parse_float=_checked_float, parse_constant=_checked_float)
+    doc = _case_json(raw)
     fields = {"target", "sha256", "reference_kind", "reference", "task", "cases"}
     optional = {"membership", "dependencies", "probe", "checks", "state_key", "alternatives", "followups", "case_costs"}
     if not isinstance(doc, dict) or set(doc) - optional != fields:
@@ -1172,7 +1241,7 @@ def _decision_pairs(rows, policy):
     ):
         raise ValueError("Use rule equal, one Boolean decision field and 1 to 15 distinct evidence fields")
     allowed = {decision, *fields}
-    projected, mismatches = [], []
+    projected, mismatches = [], set()
     for row in rows:
         pair = {"id": row["id"], "inputs": row["inputs"]}
         for side in ("reference", "observed"):
@@ -1195,7 +1264,7 @@ def _decision_pairs(rows, policy):
                 type(row["reference"][k]) is not type(row["observed"][k]) or row["reference"][k] != row["observed"][k]
                 for k in fields
             ):
-                mismatches.append(row["id"])
+                mismatches.add(row["id"])
         projected.append(pair)
     return projected, mismatches
 
@@ -1249,7 +1318,9 @@ def membership_report(rows, spec=None, *, counts_only=False):
     detailed = "decision" in policy or "evidence" in policy
     if detailed:
         rows, evidence_mismatches = _decision_pairs(rows, policy)
-    missing = policy.get("population", len(rows)) - len(rows)
+    unassigned = policy.get("population", len(rows)) - len(rows)
+    missing = unassigned
+    covers = policy.get("rule", "equal") == "covers"
     total = Counter()
     seen = set()
     scope_counts = {}
@@ -1268,6 +1339,7 @@ def membership_report(rows, spec=None, *, counts_only=False):
             raise ValueError("Use Boolean membership observations, omitting unavailable sides")
         if "reference" not in row or "observed" not in row:
             missing += 1
+            bucket["unknown"] += 1
             continue
         left, right = row["reference"], row["observed"]
         if left == right:
@@ -1278,6 +1350,8 @@ def membership_report(rows, spec=None, *, counts_only=False):
                 witnesses[name] = min(row["id"], witnesses.get(name, row["id"]))
         total[name] += 1
         bucket[name] += 1
+        if detailed and row["id"] in evidence_mismatches:
+            bucket["evidence"] += 1
 
     lost, added = total["reference_only"], total["observed_only"]
     within = sum(2 * min(c["reference_only"], c["observed_only"]) for c in scope_counts.values())
@@ -1292,7 +1366,14 @@ def membership_report(rows, spec=None, *, counts_only=False):
         "reference_only": lost,
         "observed_only": added,
         "different_members": lost + added,
-        "violations": lost + (0 if policy.get("rule") == "covers" else added),
+        "violations": lost + (0 if covers else added),
+        # Evidence-only failures and allowed extra members need different replay decisions.
+        "groups_with_violations": sum(
+            bool(c["reference_only"] or c["evidence"] or (not covers and c["observed_only"]))
+            for c in scope_counts.values()
+        ),
+        "groups_with_unknown": sum(bool(c["unknown"]) for c in scope_counts.values()),
+        "unassigned_population": unassigned,
         "group_count": len(scope_counts),
         "groups_with_differences": sum(bool(c["reference_only"] or c["observed_only"]) for c in scope_counts.values()),
         "cancelled_within_groups": within,
@@ -1315,115 +1396,260 @@ def membership_report(rows, spec=None, *, counts_only=False):
     return result
 
 
-def membership_test(document, rows):
-    """Bind the entire reviewed input context. Only observations and code hashes may change."""
+def membership_test(document, rows, *, require_receipt=False):
+    """Freeze the reviewed contract. A new run can have new code and observations."""
     import hashlib
 
+    def digest(value):
+        return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+
     header = {k: v for k, v in document.items() if k not in ("sha256", "dependencies")}
+    inputs = sorted(json.dumps(row["inputs"], sort_keys=True) for row in rows)
     expected = sorted(json.dumps([row["inputs"], row["reference"]], sort_keys=True) for row in rows)
-    frozen = [header, sorted(document.get("dependencies", {})), expected]
-    digest = hashlib.sha256(json.dumps(frozen, sort_keys=True).encode()).hexdigest()
-    return _MEMBERSHIP_TEST.replace("__REFERENCE_SHA256__", digest)
+    return (
+        _MEMBERSHIP_TEST.replace("__SCOPE_SHA256__", digest([header, sorted(document.get("dependencies", {}))]))
+        .replace("__INPUTS_SHA256__", digest(inputs))
+        .replace("__REFERENCE_SHA256__", digest(expected))
+        .replace("__POPULATION__", str(len(rows)))
+        .replace("__REQUIRE_RECEIPT__", str(require_receipt))
+    )
 
 
-_MEMBERSHIP_TEST = r'''"""Run with a fresh cases JSON file as argv[1], or set ROAM_CASES for pytest."""
+_MEMBERSHIP_TEST = r'''"""Check a paired JSON file. For handover use --expected-sha256 HEX FILE.
+Use ROAM_CASES and ROAM_CASES_SHA256 for pytest. Get the expected file digest
+from the current job through a separate trusted channel. Review the checker
+before running it. A match proves byte identity only, not execution.
+"""
 import hashlib
 import json
 import math
 import os
 import re
 import sys
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 
-_INVALID = (OSError, ValueError, TypeError, KeyError, IndexError, RecursionError)
+_REQUIRE_RECEIPT = __REQUIRE_RECEIPT__
+_INVALID = (OSError, ValueError, TypeError, KeyError, IndexError, RecursionError, InvalidOperation)
+
+
+class _Unknown(ValueError):
+    """Only fixed, non-sensitive reasons may be shown to recipients."""
+
+
+def _receipt(expected):
+    env = os.environ.get("ROAM_CASES_SHA256")
+    for value in (env, expected):
+        if value is not None and (not isinstance(value, str) or not re.fullmatch("[a-fA-F0-9]{64}", value)):
+            raise _Unknown("invalid receipt")
+    if env is not None and expected is not None and env.lower() != expected.lower():
+        raise _Unknown("conflicting receipts")
+    value = expected or env
+    if value is None and _REQUIRE_RECEIPT:
+        raise _Unknown("receipt required")
+    return value.lower() if value else None
+
+
+def _digest(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
 
 
 def _unique(items):
     result = dict(items)
     if len(result) != len(items):
-        raise ValueError("Duplicate JSON field")
+        raise _Unknown("duplicate JSON field")
     return result
 
 
 def _number(text):
     value = float(text)
     if not math.isfinite(value) or Decimal(str(value)) != Decimal(text):
-        raise ValueError("Invalid number")
+        raise _Unknown("invalid number")
     return value
 
 
-def evaluate(path):
+def _check(path, expected_sha256=None):
+    receipt = _receipt(expected_sha256)
     with Path(path).open("rb") as stream:
         raw = stream.read(1048577)
     if len(raw) > 1048576:
-        raise ValueError("Oversized capture")
+        raise _Unknown("oversized capture")
+    if receipt is not None and hashlib.sha256(raw).hexdigest() != receipt:
+        raise _Unknown("receipt mismatch")
     doc = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=_unique, parse_float=_number, parse_constant=_number)
     if not isinstance(doc, dict):
-        raise ValueError("Invalid capture")
-    rows = doc.pop("cases")
+        raise _Unknown("invalid capture")
+    rows = doc.pop("cases", None)
     dependencies = doc.pop("dependencies", {})
     if not isinstance(dependencies, dict) or not all(
         isinstance(value, str) and re.fullmatch("[a-f0-9]{64}", value)
-        for value in (doc.pop("sha256"), *dependencies.values())
+        for value in (doc.pop("sha256", None), *dependencies.values())
     ):
-        raise ValueError("Invalid source binding")
-    if not isinstance(rows, list) or not 1 <= len(rows) <= 256:
-        raise ValueError("Invalid population")
-    expected = []
+        raise _Unknown("invalid source binding")
+    if not isinstance(rows, list) or len(rows) != __POPULATION__:
+        raise _Unknown("changed population")
+    if _digest([doc, sorted(dependencies)]) != "__SCOPE_SHA256__":
+        raise _Unknown("changed scope or dependencies")
     identifiers = set()
     for row in rows:
         if not isinstance(row, dict) or row.keys() != {"id", "inputs", "reference", "observed"}:
-            raise ValueError("Incomplete or unexpected fields")
+            raise _Unknown("incomplete or unexpected case fields")
         key = row["id"]
         if not isinstance(key, str) or not re.fullmatch(r"[\w.-]{1,100}", key) or key in identifiers:
-            raise ValueError("Invalid case identity")
+            raise _Unknown("invalid or duplicate case ID")
         identifiers.add(key)
-        expected.append(json.dumps([row["inputs"], row["reference"]], sort_keys=True))
-    frozen = json.dumps([doc, sorted(dependencies), sorted(expected)], sort_keys=True).encode()
-    if hashlib.sha256(frozen).hexdigest() != "__REFERENCE_SHA256__":
-        raise ValueError("Reference, inputs, population or scope changed")
+    inputs = sorted(json.dumps(row["inputs"], sort_keys=True) for row in rows)
+    if _digest(inputs) != "__INPUTS_SHA256__":
+        raise _Unknown("changed inputs")
+    expected = sorted(json.dumps([row["inputs"], row["reference"]], sort_keys=True) for row in rows)
+    if _digest(expected) != "__REFERENCE_SHA256__":
+        raise _Unknown("changed reference")
 
     spec = doc["membership"]
     failures = 0
-    for row in rows:
+    first = ""
+    for index, row in enumerate(rows, 1):
         ref, obs = row["reference"], row["observed"]
+        reason = ""
         if "decision" in spec:
             name = spec["decision"]
             if not isinstance(obs, dict) or obs.keys() != ref.keys() or type(obs[name]) is not bool:
-                raise ValueError("Incomplete outcome")
-            for field in spec["evidence"]:
+                raise _Unknown("incomplete decision or evidence")
+            if ref[name] != obs[name]:
+                reason = "decision"
+            for pos, field in enumerate(spec["evidence"], 1):
                 value = obs[field]
                 if type(value) not in (str, bool, int) or isinstance(value, str) and not value.strip():
-                    raise ValueError("Invalid evidence")
+                    raise _Unknown("invalid evidence")
+                if not reason and (type(ref[field]) is not type(value) or ref[field] != value):
+                    reason = f"evidence {pos}"
             json.dumps(obs, ensure_ascii=False).encode()
-            failures += any(type(ref[k]) is not type(obs[k]) or ref[k] != obs[k] for k in ref)
         else:
             if type(obs) is not bool:
-                raise ValueError("Missing or non-Boolean observation")
-            failures += ref != obs and (ref or spec.get("rule") != "covers")
-    return failures
+                raise _Unknown("missing or non-Boolean observation")
+            if ref != obs and (ref or spec.get("rule") != "covers"):
+                reason = "decision"
+        if reason:
+            failures += 1
+            first = first or f"row {index}, {reason}"
+    marker = "RECEIPT_MATCH" if receipt else "UNVERIFIED capture"
+    return failures, first, marker
+
+
+def evaluate(path, expected_sha256=None):
+    return _check(path, expected_sha256)[0]
 
 
 def test_membership():
     try:
-        failures = evaluate(os.environ["ROAM_CASES"])
+        failures, first, marker = _check(os.environ["ROAM_CASES"])
+    except _Unknown as exc:
+        raise AssertionError(f"UNKNOWN {exc}") from None
     except _INVALID:
-        raise AssertionError("UNKNOWN invalid or changed evidence") from None
+        raise AssertionError("UNKNOWN unreadable or invalid evidence") from None
     if failures:
-        raise AssertionError(f"{failures} membership violations")
+        raise AssertionError(f"{failures} membership violations ({first}) {marker}")
 
 
 if __name__ == "__main__":
     try:
-        count = evaluate(sys.argv[1])
-    except _INVALID:
-        print("UNKNOWN invalid or changed evidence")
+        if len(sys.argv) == 2 and not sys.argv[1].startswith("-"):
+            result = _check(sys.argv[1])
+        elif len(sys.argv) == 4 and sys.argv[1] == "--expected-sha256":
+            result = _check(sys.argv[3], sys.argv[2])
+        else:
+            raise _Unknown("use [--expected-sha256 HEX] FILE")
+    except _Unknown as exc:
+        print(f"UNKNOWN {exc}")
         sys.exit(3)
-    print(f"RED {count} findings" if count else "GREEN")
+    except _INVALID:
+        print("UNKNOWN unreadable or invalid evidence")
+        sys.exit(3)
+    count, detail, marker = result
+    if count:
+        print(f"RED {count} findings ({detail}) {marker}")
+    else:
+        print("GREEN RECEIPT_MATCH" if marker == "RECEIPT_MATCH" else "MATCH UNVERIFIED capture")
     sys.exit(1 if count else 0)
 '''
+
+
+def sequence_report(groups, *, counts_only=False):
+    """Explain ordered JSON array differences without weakening the exact comparison.
+
+    Count complete array pairs only. Counter keys use the same wire equality as
+    compare_case_pairs, including nested objects, false versus 0 and 1 versus 1.0.
+    """
+    from collections import Counter
+
+    from roam.graph.fingerprint import case_value
+
+    counts = dict.fromkeys(
+        (
+            "compared",
+            "equal",
+            "order_only",
+            "multiplicity_only",
+            "different_values",
+            "type_mismatch",
+            "same_length_differences",
+            "missing_occurrences",
+            "extra_occurrences",
+        ),
+        0,
+    )
+    witnesses = {}
+    counts["equal"] = sum(isinstance(r["reference"], list) for r in groups["equal"])
+    counts["compared"] = counts["equal"]
+    for row in groups["different"]:
+        left, right = row["reference"], row["observed"]
+        if not isinstance(left, list) or not isinstance(right, list):
+            if isinstance(left, list) or isinstance(right, list):
+                counts["type_mismatch"] += 1
+            continue
+        counts["compared"] += 1
+        counts["same_length_differences"] += int(len(left) == len(right))
+        a = Counter(map(case_value, left))
+        b = Counter(map(case_value, right))
+        if a == b:
+            kind = "order_only"
+            missing = extra = 0
+        else:
+            kind = "multiplicity_only" if a.keys() == b.keys() else "different_values"
+            missing = (a - b).total()
+            extra = (b - a).total()
+        counts[kind] += 1
+        counts["missing_occurrences"] += missing
+        counts["extra_occurrences"] += extra
+        if not counts_only and kind not in witnesses:
+            # Groups arrive in case ID order. A strict prefix first differs at its end.
+            first = next(
+                (i for i, (x, y) in enumerate(zip(left, right)) if case_value(x) != case_value(y)),
+                min(len(left), len(right)),
+            )
+            witnesses[kind] = dict(
+                id=row["id"],
+                first_difference=first,
+                reference_length=len(left),
+                observed_length=len(right),
+                missing_occurrences=missing,
+                extra_occurrences=extra,
+            )
+    if not counts["compared"] and not counts["type_mismatch"]:
+        return None
+    if counts_only:
+        return {"counts": counts}
+    return {
+        "counts": counts,
+        "witnesses": witnesses,
+        "definition": (
+            "Complete top-level array pairs, using typed JSON elements. Order only preserves all counts. "
+            "Multiplicity only preserves distinct values but changes counts, possibly also order. "
+            "Different values changes the distinct set. Occurrences count deficits and surpluses per pair. "
+            "A type mismatch has one array and one other value and is counted separately. Positions start at zero."
+        ),
+    }
 
 
 def compare_case_pairs(rows, *, find_contrast=True):

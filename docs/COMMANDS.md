@@ -2,7 +2,7 @@
 
 > **Generated — do not hand-edit.** Regenerate with `python scripts/build_commands_doc.py`. Kept in sync by `tests/test_commands_doc_synced.py` (a command dropped from this index, or a new command left undocumented, fails CI — the reconcile-survival invariant).
 
-**288 commands** (281 canonical + aliases) across 7 categories · 259 MCP tools · roam v14.4.0
+**290 commands** (283 canonical + aliases) across 7 categories · 261 MCP tools · roam v14.4.0
 
 ## Getting Started (41)
 
@@ -252,7 +252,7 @@
 | `trace` | stable | ✓ | — |
 | `uses` | stable | ✓ | refs |
 
-## Reports & CI (32)
+## Reports & CI (34)
 
 | Command | Maturity | MCP | Aliases |
 |---------|----------|-----|---------|
@@ -269,6 +269,7 @@
 | `compatibility` | stable | ✓ | — |
 | `congestion` | stable | ✓ | — |
 | `coverage-gaps` | stable | ✓ | — |
+| `cutover` | stable | ✓ | — |
 | `dev-profile` | stable | ✓ | — |
 | `drift` | stable | ✓ | — |
 | `ignore-drift` | stable | ✓ | — |
@@ -282,6 +283,7 @@
 | `sbom` | stable | ✓ | — |
 | `secrets` | stable | ✓ | — |
 | `simulate-departure` | stable | ✓ | — |
+| `states` | stable | ✓ | — |
 | `suggest-reviewers` | stable | ✓ | — |
 | `supply-chain` | stable | ✓ | — |
 | `taint` | stable | ✓ | — |

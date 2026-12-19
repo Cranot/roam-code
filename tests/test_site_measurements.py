@@ -62,7 +62,13 @@ def test_retrieval_summary_preserves_the_real_baseline_and_protocol_gap():
 def test_real_example_is_visible_before_atlas_with_the_handover_exercise():
     source = (SITE / "index.html").read_text(encoding="utf-8")
     page = HomepageParser(source)
-    assert normalized(next(page.root.find("h1")).text()) == "Give your agent a code map."
+    hero = next(page.root.find("header"))
+    examples = next(n for n in hero.find("div") if n.attrs.get("class") == "query-run")
+    assert [(normalized(next(a.find("code")).text()), a.attrs["href"]) for a in examples.find("a")] == [
+        ("roam impact calculate_total", "#home-example-heading"),
+        ("roam algo --task nested-lookup", "#compiler"),
+        ("roam case-table", "#compare-behavior"),
+    ]
     details = next(node for node in page.root.find("details") if node.attrs.get("class") == "home-output")
     assert "open" in details.attrs
     exercise = next(n for n in page.root.find("section") if n.attrs.get("id") == "try")

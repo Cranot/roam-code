@@ -29,6 +29,56 @@ from __future__ import annotations
 from importlib.resources import as_file, files
 
 
+def test_registry_installed_wheel(tmp_path) -> None:
+    """Check the installed console scripts, PyPI marker and stdio handshake in wheel CI."""
+    import asyncio
+    import json
+    import os
+    import sysconfig
+    from importlib.metadata import distribution
+    from pathlib import Path
+
+    import pytest
+
+    path = os.environ.get("ROAM_WHEEL_MANIFEST")
+    if path is None:
+        pytest.skip("Set ROAM_WHEEL_MANIFEST in an isolated wheel environment")
+
+    import anyio
+    from mcp import ClientSession, StdioServerParameters
+    from mcp.client.stdio import stdio_client
+
+    server = json.loads(Path(path).read_text(encoding="utf-8"))
+    (package,) = server["packages"]
+    dist = distribution(package["identifier"])
+    assert dist.version == server["version"]  # The consumer pin can lag until release.
+    scripts = {e.name: e.value for e in dist.entry_points if e.group == "console_scripts"}
+    assert scripts[package["identifier"]] == scripts["roam"] == "roam.cli:cli"
+    assert "mcp" in dist.metadata.get_all("Provides-Extra", [])
+    assert f"<!-- mcp-name: {server['name']} -->" in dist.read_text("METADATA")
+
+    suffix = ".exe" if os.name == "nt" else ""
+    directory = Path(sysconfig.get_path("scripts"))
+    for name in ("roam", package["identifier"]):
+        assert (directory / (name + suffix)).is_file()
+    params = StdioServerParameters(
+        command=str(directory / (package["identifier"] + suffix)),
+        args=[arg["value"] for arg in package["packageArguments"]],
+        env={var["name"]: var["default"] for var in package["environmentVariables"]},
+        cwd=str(tmp_path),
+    )
+
+    async def handshake() -> None:
+        with anyio.fail_after(45):
+            async with stdio_client(params) as (read, write):
+                async with ClientSession(read, write) as session:
+                    info = (await session.initialize()).serverInfo
+                    assert (info.name, info.version) == (package["identifier"], dist.version)
+                    assert "roam_search_symbol" in {tool.name for tool in (await session.list_tools()).tools}
+
+    asyncio.run(handshake())
+
+
 class TestProofSchemaPackageData:
     """Run these in the isolated installed-wheel CI job, not just an editable checkout."""
 

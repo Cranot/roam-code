@@ -21,14 +21,16 @@ the detector stays silent.
 
 from __future__ import annotations
 
+import ast
 import re
+import textwrap
 import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
 from roam.db.connection import find_project_root
-from roam.graph.dark_matter import _extract_sql_tables
+from roam.languages.sql_lang import sqlite_table_uses
 from roam.world_model._source_helpers import _read_source
 from roam.world_model.side_effects import SideEffectClassification, classify_side_effects
 
@@ -85,79 +87,99 @@ _SQL_CALL_RE = re.compile(
     re.DOTALL | re.VERBOSE,
 )
 
-_DELETE_ORDER_ASSIGN_RE = re.compile(
-    r"""\b(?:DELETE_ORDER|DELETE_TABLES|TABLES_TO_DELETE|TABLES_TO_REMOVE)\b\s*=
-        \s*(?P<expr>\[[^\]]*\]|\([^\)]*\)|\{[^\}]*\})
-    """,
-    re.IGNORECASE | re.DOTALL | re.VERBOSE,
-)
-
-_DELETE_ORDER_LOOP_RE = re.compile(
-    r"""\bfor\s+\w+\s+in\s+(?:DELETE_ORDER|DELETE_TABLES|TABLES_TO_DELETE|TABLES_TO_REMOVE)\b""",
-    re.IGNORECASE,
-)
-
-_QUOTED_TABLE_RE = re.compile(r"""['"]([A-Za-z_][A-Za-z0-9_]*)['"]""")
+_DELETE_LISTS = {"DELETE_ORDER", "DELETE_TABLES", "TABLES_TO_DELETE", "TABLES_TO_REMOVE"}
 
 
-def _iter_sql_literals(body_text: str) -> list[str]:
-    """Return quoted SQL string literals passed to execute-like calls."""
-    literals: list[str] = []
-    for match in _SQL_CALL_RE.finditer(body_text):
-        sql = match.group("sql").strip()
-        if not sql:
-            continue
-        # Dynamic placeholders make the table name unresolved; stay silent.
-        if "{" in sql or "}" in sql:
-            continue
-        literals.append(sql)
-    return literals
-
-
-def _split_sql_statements(sql_text: str) -> list[str]:
-    """Split a SQL blob into coarse statements."""
-    return [stmt.strip() for stmt in sql_text.split(";") if stmt.strip()]
-
-
-def _extract_unconditional_delete_tables(sql_text: str) -> set[str]:
-    """Extract literal tables from unconditional DELETE statements."""
-    tables: set[str] = set()
-    for stmt in _split_sql_statements(sql_text):
-        upper = stmt.upper()
-        if "DELETE FROM" not in upper:
-            continue
-        if "WHERE" in upper:
-            continue
-        tables.update(_extract_sql_tables(stmt))
-    return tables
-
-
-def _extract_insert_tables(sql_text: str) -> set[str]:
-    """Extract literal tables from INSERT statements."""
-    tables: set[str] = set()
-    for stmt in _split_sql_statements(sql_text):
-        if "INSERT INTO" not in stmt.upper():
-            continue
-        tables.update(_extract_sql_tables(stmt))
-    return tables
-
-
-def _extract_delete_order_tables(body_text: str) -> set[str]:
-    """Resolve explicit delete-order lists when a loop consumes them.
-
-    Only fire when the body shows both:
-    - a literal delete-order collection with quoted table names; and
-    - a loop over one of the known delete-order variable names.
-    """
-    if not _DELETE_ORDER_LOOP_RE.search(body_text):
+def _delete_loop_targets(assignment, loop) -> set[str]:
+    """Bind the immediately preceding literal collection to a direct, unconditional DELETE."""
+    if not (
+        isinstance(assignment, ast.Assign)
+        and len(assignment.targets) == 1
+        and isinstance(assignment.targets[0], ast.Name)
+        and assignment.targets[0].id in _DELETE_LISTS
+        and isinstance(assignment.value, (ast.List, ast.Tuple, ast.Set))
+        and isinstance(loop.iter, ast.Name)
+        and loop.iter.id == assignment.targets[0].id
+        and isinstance(loop.target, ast.Name)
+        and len(loop.body) == 1
+        and isinstance(loop.body[0], ast.Expr)
+    ):
         return set()
+    call = loop.body[0].value
+    if not (
+        isinstance(call, ast.Call)
+        and isinstance(call.func, ast.Attribute)
+        and call.func.attr == "execute"
+        and call.args
+        and isinstance(call.args[0], ast.JoinedStr)
+    ):
+        return set()
+    parts = call.args[0].values
+    if not (
+        len(parts) == 2
+        and isinstance(parts[0], ast.Constant)
+        and re.fullmatch(r"\s*delete\s+from\s+", parts[0].value, re.I)
+        and isinstance(parts[1], ast.FormattedValue)
+        and isinstance(parts[1].value, ast.Name)
+        and parts[1].value.id == loop.target.id
+        and parts[1].conversion == -1
+        and parts[1].format_spec is None
+    ):
+        return set()
+    names = set()
+    for item in assignment.value.elts:
+        if not (
+            isinstance(item, ast.Constant)
+            and isinstance(item.value, str)
+            and re.fullmatch(r"[a-zA-Z_]\w*", item.value, re.ASCII)
+        ):
+            return set()
+        names.add(item.value.lower())
+    return names
 
-    tables: set[str] = set()
-    for match in _DELETE_ORDER_ASSIGN_RE.finditer(body_text):
-        expr = match.group("expr")
-        for table in _QUOTED_TABLE_RE.findall(expr):
-            tables.add(table)
-    return tables
+
+def _python_sql(body_text: str) -> tuple[list[str], set[str]]:
+    """Inspect complete arguments including implicit string concatenation in the current function."""
+    try:
+        tree = ast.parse(textwrap.dedent(body_text))
+    except (SyntaxError, ValueError, RecursionError):
+        return [], set()
+    body = tree.body
+    if len(body) == 1 and isinstance(body[0], (ast.FunctionDef, ast.AsyncFunctionDef)):
+        body = body[0].body
+    deletes = set()
+    for previous, loop in zip(body, body[1:]):
+        if isinstance(loop, ast.For):
+            deletes.update(_delete_loop_targets(previous, loop))
+    literals = []
+    pending = list(body)
+    while pending:
+        node = pending.pop()
+        if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            continue
+        pending.extend(ast.iter_child_nodes(node))
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr in {"execute", "executemany", "executescript"}
+            and node.args
+        ):
+            sql = node.args[0]
+            if isinstance(sql, ast.Constant) and isinstance(sql.value, str) and "{" not in sql.value:
+                literals.append(sql.value)
+    return literals, deletes
+
+
+def _restore_targets(sql_literals: list[str]) -> tuple[set[str], set[str]]:
+    """Collect only write targets, never sources of INSERT ... SELECT."""
+    deletes, inserts = set(), set()
+    for sql in sql_literals:
+        for role, name in sqlite_table_uses(sql):
+            if role == "delete_all":
+                deletes.add(name)
+            elif role == "insert":
+                inserts.add(name)
+    return deletes, inserts
 
 
 def _classify_one(se: SideEffectClassification, body_text: str) -> RestoreLossFinding | None:
@@ -165,18 +187,13 @@ def _classify_one(se: SideEffectClassification, body_text: str) -> RestoreLossFi
     if "io_write" not in (se.kinds or []):
         return None
 
-    sql_literals = _iter_sql_literals(body_text)
-    delete_tables: set[str] = set()
-    insert_tables: set[str] = set()
-
-    for sql in sql_literals:
-        delete_tables.update(_extract_unconditional_delete_tables(sql))
-        insert_tables.update(_extract_insert_tables(sql))
-
-    # Explicit delete-order lists are a secondary path: only consider them
-    # when the function visibly iterates the list and the tables are literal.
-    if not delete_tables:
-        delete_tables.update(_extract_delete_order_tables(body_text))
+    if se.file.endswith((".py", ".pyi")):
+        sql_literals, explicit_deletes = _python_sql(body_text)
+    else:
+        sql_literals = [m["sql"] for m in _SQL_CALL_RE.finditer(body_text) if "{" not in m["sql"]]
+        explicit_deletes = set()
+    delete_tables, insert_tables = _restore_targets(sql_literals)
+    delete_tables.update(explicit_deletes)
 
     if not delete_tables or not insert_tables:
         return None
@@ -191,7 +208,7 @@ def _classify_one(se: SideEffectClassification, body_text: str) -> RestoreLossFi
         "lost_tables": list(lost_tables),
     }
 
-    if _DELETE_ORDER_LOOP_RE.search(body_text) and not any("DELETE FROM" in sql.upper() for sql in sql_literals):
+    if explicit_deletes:
         evidence["delete_order"] = True
 
     return RestoreLossFinding(

@@ -1,21 +1,27 @@
 {
     "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
-    "name": "io.github.cranot/roam-code",
-    "description": "Local codebase intelligence MCP server for AI coding agents: SQLite graph, 28 languages, change-safety gates, audit evidence, zero API keys.",
+    "name": "io.github.Cranot/roam-code",
+    "description": "Local tools for coding agents to trace dependencies, explore algorithms and review changes.",
     "version": "14.4.0",
     "packages": [
         {
             "registryType": "pypi",
             "identifier": "roam-code",
             "version": "14.4.0",
-            "runtimeHint": "python",
+            "runtimeHint": "uvx",
+            "runtimeArguments": [
+                {"type": "named", "name": "--with", "value": "roam-code[mcp]"}
+            ],
+            "packageArguments": [
+                {"type": "positional", "value": "mcp"}
+            ],
             "transport": {
                 "type": "stdio"
             },
             "environmentVariables": [
                 {
                     "name": "ROAM_MCP_PRESET",
-                    "description": "Tool preset: core (default, 17 — lean prompt surface), review (74), refactor (73), debug (72), architecture (74), compliance (14), compile-curated (9), full (259)",
+                    "description": "Tool preset: core (default, 17 — lean prompt surface), review (74), refactor (73), debug (72), architecture (74), compliance (14), compile-curated (9), full (261)",
                     "isRequired": false,
                     "default": "core"
                 }

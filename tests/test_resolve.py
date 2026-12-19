@@ -1,5 +1,7 @@
 """Tests for the shared symbol resolution module and line_start fix."""
 
+import json
+
 import pytest
 
 from roam.index.parser import extract_vue_template, scan_template_references
@@ -30,6 +32,18 @@ def resolve_project(tmp_path_factory):
 
     # Unique symbol for basic lookup
     (root / "utils.py").write_text("def uniqueHelper():\n    return 42\n")
+
+    # A qualified global name in a different file must not shadow a method.
+    (root / "pkg").mkdir()
+    (root / "pkg" / "handlers.py").write_text(
+        "class Dispatcher:\n    def dispatch(self):\n        return 42\n\ndef zzzz_unique_item():\n    return 1\n"
+    )
+    (root / "other.py").write_text(
+        "def dispatch():\n    return 0\n" + "".join(f"def aaa_unique_item{i}():\n    return 0\n" for i in range(12))
+    )
+    (root / "other_handlers.py").write_text("def dispatch():\n    return 1\n")
+
+    (root / "pkg" / "dup.py").write_text("class A:\n    def run(self): pass\n\nclass B:\n    def run(self): pass\n")
 
     git_init(root)
 
@@ -77,6 +91,85 @@ def test_file_hint_syntax(resolve_project):
     out, rc = roam("symbol", "file_b:deleteRow", cwd=resolve_project)
     assert rc == 0
     assert "file_b" in out
+
+
+@pytest.mark.parametrize("hint", ["pkg/handlers.py", r".\pkg\handlers.py", "handlers.py"])
+def test_file_hint_local_method_beats_other_global(resolve_project, hint):
+    out, rc = roam("--json", "symbol", f"{hint}:dispatch", cwd=resolve_project)
+    assert rc == 0, out
+    result = json.loads(out)
+    assert result["location"] == "pkg/handlers.py:2"
+    assert result["summary"]["partial_success"] is False
+    assert result["resolution"] == "symbol"
+
+
+@pytest.mark.parametrize("hint", ["absent.py", "utils.py", "pkg/handlers.py"])
+def test_file_hint_miss_never_returns_unrelated_symbol(resolve_project, hint):
+    out, _ = roam("--json", "symbol", f"{hint}:deleteRow", cwd=resolve_project)
+    result = json.loads(out)
+    assert result["summary"]["partial_success"] is True
+    assert not result.get("location")
+
+
+def test_absolute_path_resolves_inside_project_only(resolve_project):
+    here = resolve_project / "pkg" / "handlers.py"
+    elsewhere = resolve_project.parent / "other" / "pkg" / "handlers.py"
+    for path in (here, elsewhere):
+        out, _ = roam("--json", "symbol", f"{path}:dispatch", cwd=resolve_project)
+        result = json.loads(out)
+        if path == here:
+            assert result["location"] == "pkg/handlers.py:2"
+        else:
+            assert result["resolution"] == "unresolved"
+
+
+@pytest.mark.parametrize("command", ["preflight", "affected-tests"])
+@pytest.mark.parametrize("absolute", [False, True])
+def test_scoped_command_targets_method_only(resolve_project, command, absolute):
+    path = "pkg/handlers.py"
+    target = f"{resolve_project / path if absolute else path}:dispatch"
+    out, rc = roam("--json", command, target, cwd=resolve_project)
+    assert rc == 0, out
+    summary = json.loads(out)["summary"]
+    assert summary["resolution"] == "symbol"
+    if command == "preflight":
+        assert summary["symbols_checked"] == 1
+        assert summary["target"] == "dispatch (pkg/handlers.py:2)"
+    else:
+        assert summary["target"] == "pkg/handlers.py:Dispatcher.dispatch"
+
+
+@pytest.mark.parametrize("command", ["preflight", "affected-tests"])
+@pytest.mark.parametrize(
+    "target", ["invalid/handlers.py:dispatch", "pkg/handlers.py:deleteRow", "pkg/handlers.py:disp"]
+)
+def test_scoped_command_never_substitutes_another_declaration(resolve_project, command, target):
+    out, _ = roam("--json", command, target, cwd=resolve_project)
+    result = json.loads(out)
+    assert result["resolution"] == "unresolved"
+    assert result["partial_success"] is True
+
+
+def test_preflight_scoped_duplicate_requires_class(resolve_project):
+    out, _ = roam("--json", "preflight", "pkg/dup.py:run", cwd=resolve_project)
+    summary = json.loads(out)["summary"]
+    assert summary["resolution"] == "unresolved"
+    assert summary["partial_success"] is True
+    assert "ambiguous" in summary["verdict"].lower()
+
+    out, rc = roam("--json", "preflight", "pkg/dup.py:B.run", cwd=resolve_project)
+    assert rc == 0, out
+    summary = json.loads(out)["summary"]
+    assert summary["resolution"] == "symbol"
+    assert summary["target"] == "run (pkg/dup.py:5)"
+
+
+def test_file_hint_limits_fuzzy_candidates_inside_file(resolve_project):
+    out, rc = roam("--json", "symbol", "pkg/handlers.py:unique_item", cwd=resolve_project)
+    assert rc == 0, out
+    result = json.loads(out)
+    assert result["location"] == "pkg/handlers.py:5"
+    assert result["resolution"] == "fuzzy"
 
 
 def test_why_command_uses_resolve(resolve_project):

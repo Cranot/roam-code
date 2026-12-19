@@ -1,26 +1,26 @@
 ---
 name: roam
 description: >
-  Codebase comprehension via roam-code CLI. Use when exploring codebases,
-  planning modifications, debugging failures, assessing PR risk, or checking
-  architecture health. Triggers on: understanding project structure,
-  pre-change safety checks, finding symbols/files, blast radius analysis,
-  affected tests, health scoring, refactoring guidance, code review.
-  Requires roam-code installed (`pip install roam-code`) and an indexed
-  project (`roam index`).
+  Use the roam-code CLI to explore a codebase, trace dependencies, compare
+  algorithm choices, select tests, review a patch or compare saved results
+  from a rewrite. Install with `pip install roam-code`. Run `roam index` in
+  the project for source queries. The algorithm catalog also works before
+  indexing.
 ---
 
-# Roam — Codebase Comprehension Skill
+# Roam — Investigate Code, Compare Approaches and Check Changes
 
 **Repository:** <https://github.com/Cranot/roam-code>
 
-Roam pre-indexes codebases into a semantic graph (symbols, dependencies,
-call graphs, architecture layers, git history) stored in a local SQLite DB.
-Use it to trace relationships across files. Read the source to check a specific match.
+Roam gives coding agents a local index and a library of reusable checks. Start
+with a behavior to preserve or a decision to make. Check the source behind a
+reported connection and name any missing evidence.
+
+Before indexing, try `roam --json --budget 0 algo --list-tasks --task nested-lookup`. Inspect `tasks[0].review.cases`. If every match counts, two matching rows on each side must produce four pairs. Confirm the rule for your project before using the example as a test.
 
 ## Setup
 
-Ensure roam-code is installed and the project is indexed:
+For source queries, install Roam and index the project. Replace sample paths and symbols with your own. For paired results, follow the [case format](https://roam-code.com/docs/command-reference#refund-example).
 
 ```bash
 pip install roam-code   # or: pipx install roam-code
@@ -44,7 +44,7 @@ Use this table to pick the right command for the situation:
 | Inspect a file's structure | `roam file <path>` |
 | Inspect a directory | `roam module <path>` |
 | Before modifying a symbol | `roam preflight <symbol>` |
-| What breaks if I change X? | `roam impact <symbol>` |
+| What could a change affect? | `roam impact <symbol>` |
 | Blast radius of uncommitted changes | `roam diff` |
 | Debugging a failure | `roam diagnose <symbol>` |
 | Which tests might exercise a symbol? | `roam affected-tests <symbol>` |
@@ -54,7 +54,8 @@ Use this table to pick the right command for the situation:
 | PR risk assessment | `roam pr-risk` |
 | Find dependency paths | `roam trace <source> <target>` |
 | Which indexed symbols call or import this? | `roam uses <symbol>` |
-| Algorithm anti-patterns | `roam algo` |
+| Compare a repeated lookup with alternatives | `roam algo --task nested-lookup` |
+| Compare results your harness captured for the same inputs | `roam --json case-table path.py:function --cases ../cases.json` |
 | Side effects of a function | `roam effects <symbol>` |
 | Safe to delete? | `roam safe-delete <symbol>` |
 | Simulate a refactor | `roam simulate move|extract|merge|delete` |
@@ -199,7 +200,7 @@ roam minimap --update           # update sentinel block in CLAUDE.md
 
 ## Discovering More Commands
 
-This skill covers the most common commands, but roam has 288 commands.
+This skill covers the most common commands, but roam has 290 commands.
 To explore what's available:
 
 ```bash

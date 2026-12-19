@@ -396,7 +396,7 @@ def attest_range(project_factory, tmp_path, monkeypatch):
             output, status = index_in_process(project)
         assert status == 0, output
 
-    def build(change, *, base_snapshot=True, limit=100, submodule=False):
+    def build(change, *, base_snapshot=True, limit=100, submodule=False, delete_extra=False):
         api = "def total(price):\n    return price\n"
         supporting_code = "\n".join(f"def helper_{i}():\n    return {i}\n" for i in range(28))
         if change == "high-risk":
@@ -406,6 +406,10 @@ def attest_range(project_factory, tmp_path, monkeypatch):
         files = {"api.py": api, "helpers.py": supporting_code}
         if change != "high-risk":
             files["test_api.py"] = "from api import total\n\ndef test_total():\n    assert total(10) == 10\n"
+        if delete_extra:
+            # The deleted path must not resolve to a surviving file with the same basename.
+            files["retired.py"] = "# retired\n"
+            files["sub/retired.py"] = "def retained(): pass\n"
         project = project_factory(files, index=False)
         monkeypatch.chdir(project)
         monkeypatch.setenv("ROAM_DB_DIR", str(tmp_path / "db"))
@@ -432,6 +436,8 @@ def attest_range(project_factory, tmp_path, monkeypatch):
             (module / "lib.py").write_text("def value():\n    return 2\n", encoding="utf-8")
             commit(module, "advance lib")
             git(project, "-c", "protocol.file.allow=always", "submodule", "update", "--remote", "vendor")
+        if delete_extra:
+            (project / "retired.py").unlink()
         commit(project, "apply the change")
         index(project, 2)
 
@@ -480,6 +486,7 @@ class TestAttestRangeClearance:
         budget = data["evidence"]["budget"]
         assert budget["rules_checked"] == 1
         assert budget["rules"][0]["status"] == status
+        assert ("budget_rules" in data["attestation"]["not_checked"]) is (status == "SKIP")
         assert (budget["passed"], budget["failed"], budget["skipped"]) == (
             int(status == "PASS"),
             int(status == "FAIL"),
@@ -525,7 +532,31 @@ class TestAttestRangeClearance:
         assert "vendor" in plain and "vendor" in markdown
         _assert_clearance(data, plain, markdown, safe)
 
-    @pytest.mark.parametrize("phase,collector", [("risk", "_collect_risk"), ("budget", "_collect_budget_evidence")])
+    @pytest.mark.parametrize("change,safe", [("body-only", None), ("signature_changed", False)])
+    def test_partial_index_resolution_withholds_clearance(self, cli_runner, attest_range, change, safe):
+        project = attest_range(change, delete_extra=True)
+        data, plain, markdown = _range_attestation(cli_runner, project)
+        _assert_clearance(data, plain, markdown, safe)
+        assert data["summary"]["partial_success"] is True
+        assert data["summary"]["resolution"] == "partial"
+        assert data["summary"]["unresolved_file_count"] == 1
+        assert data["summary"]["resolved_file_count"] == 1
+        assert "1 of 2 changed files" in data["summary"]["verdict"]
+        assert data["unresolved_files"] == ["retired.py"]
+        assert data["evidence"]["unresolved_files"] == ["retired.py"]
+        assert data["partial_success"] is True
+        assert data["evidence"]["blast_radius"]["changed_files"] == 1
+        assert data["summary"]["breaking_changes"] == int(change == "signature_changed")
+        assert "retired.py" in plain and "retired.py" in markdown
+
+    @pytest.mark.parametrize(
+        "phase,collector",
+        [
+            ("blast_radius", "_collect_blast_radius"),
+            ("risk", "_collect_risk"),
+            ("budget", "_collect_budget_evidence"),
+        ],
+    )
     @pytest.mark.parametrize("change,safe", [("body-only", None), ("signature_changed", False)])
     def test_clearance_requires_collected_evidence(
         self, cli_runner, attest_range, monkeypatch, phase, collector, change, safe
@@ -537,6 +568,10 @@ class TestAttestRangeClearance:
         def unavailable(*args, **kwargs):
             raise RuntimeError("collector unavailable")
 
+        if phase == "blast_radius":
+            baseline = parse_json_output(
+                invoke_cli(cli_runner, ["attest", "HEAD~1..HEAD"], cwd=project, json_mode=True), "attest"
+            )
         monkeypatch.setattr(cmd_attest, collector, unavailable)
         data, plain, markdown = _range_attestation(cli_runner, project)
         assert data["summary"]["partial_success"] is True
@@ -544,6 +579,9 @@ class TestAttestRangeClearance:
         if change == "signature_changed":
             assert data["summary"]["breaking_changes"] == 1
         _assert_clearance(data, plain, markdown, safe)
+        if phase == "blast_radius":
+            assert data["evidence"]["risk"] == baseline["evidence"]["risk"]
+            assert data["evidence"]["blast_radius"]["partial_success"] is True
 
     def test_invalid_budget_config_withholds_clearance(self, cli_runner, attest_range):
         project = attest_range("body-only")
@@ -891,3 +929,253 @@ class TestAttestIndexedCommitBehindHead:
         source = next(p for p in sorted(attest_project.rglob("*.py")) if ".roam" not in p.parts)
         source.write_text(source.read_text(encoding="utf-8") + "\n# edited\n", encoding="utf-8")
         assert self._behind(cli_runner, attest_project) is False
+
+
+@pytest.mark.parametrize("with_caller", [True, False])
+def test_attest_reuses_blast_reach(cli_runner, attest_range, monkeypatch, with_caller):
+    """An observed count, including zero, is usable by the scoring step."""
+    import networkx as nx
+
+    from roam.commands import cmd_attest
+    from roam.graph import builder
+
+    project = attest_range("body-only")
+    builds = []
+    original = builder.build_symbol_graph
+    score = cmd_attest._collect_risk
+
+    def counted(conn):
+        builds.append(conn)
+        graph = original(conn)
+        return graph if with_caller else nx.create_empty_copy(graph)
+
+    def counted_risk(*args, **kwargs):
+        # Exclude unrelated graph lookups by the budget and fitness checks.
+        builds.clear()
+        result = score(*args, **kwargs)
+        builds_during_scoring.append(len(builds))
+        return result
+
+    builds_during_scoring = []
+    monkeypatch.setattr(cmd_attest, "_collect_risk", counted_risk)
+    monkeypatch.setattr(builder, "build_symbol_graph", counted)
+    data = parse_json_output(invoke_cli(cli_runner, ["attest", "HEAD~1..HEAD"], cwd=project, json_mode=True), "attest")
+    assert data["summary"]["safe_to_merge"] is True
+    assert data["evidence"]["blast_radius"]["affected_symbols"] == int(with_caller)
+    assert data["evidence"]["risk"]["score"] >= 0
+    assert builds_during_scoring == [0]
+
+
+def test_attest_blast_counts_callers_between_changed_symbols_and_files():
+    import sqlite3
+    from contextlib import closing
+
+    from roam.commands.cmd_attest import _collect_blast_radius
+    from roam.db.schema import SCHEMA_SQL
+
+    with closing(sqlite3.connect(":memory:")) as conn:
+        conn.row_factory = sqlite3.Row
+        conn.executescript(SCHEMA_SQL)
+        conn.executescript("""
+            INSERT INTO files (id, path) VALUES (1, 'a.py'), (2, 'b.py'), (3, 'c.py');
+            INSERT INTO symbols (id, file_id, name, kind) VALUES
+                (1, 1, 'a', 'function'), (2, 1, 'also_a', 'function'), (3, 2, 'b', 'function'),
+                (4, 3, 'c', 'function'), (5, 1, 'only_self', 'function');
+            INSERT INTO edges (source_id, target_id, kind) VALUES
+                (1, 2, 'call'), (2, 1, 'call'), (3, 1, 'call'), (4, 3, 'call'), (5, 5, 'call');
+        """)
+        blast = _collect_blast_radius(conn, {"a.py": 1, "b.py": 2})
+        assert blast["affected_symbols"] == 4  # the self-loop alone never counts
+        assert blast["affected_files"] == 2  # b calls a, c calls b, a has local callers only
+        assert {k: len(v) for k, v in blast["sym_by_file"].items()} == {"a.py": 3, "b.py": 1}
+
+
+def test_attest_batches_risk_inputs_and_counts_cross_batch_edges(monkeypatch):
+    import sqlite3
+    from contextlib import closing
+
+    from roam.commands import cmd_attest, cmd_pr_risk
+    from roam.db.schema import SCHEMA_SQL
+
+    # Six files force three batches. Keep the two edge endpoints in separate
+    # batches so intersecting identical chunks would lose the coupling term.
+    original = cmd_attest.batched_in
+    monkeypatch.setattr(cmd_attest, "batched_in", lambda *a, **kw: original(*a, **kw, batch_size=2))
+    monkeypatch.setattr(cmd_pr_risk, "_detect_author", lambda: None)
+    with closing(sqlite3.connect(":memory:")) as conn:
+        conn.row_factory = sqlite3.Row
+        conn.executescript(SCHEMA_SQL)
+        files = {f"m{n}.py": n for n in range(1, 7)}
+        conn.executemany("INSERT INTO files(path, id) VALUES (?, ?)", files.items())
+        conn.executescript("""
+            INSERT INTO files (id, path) VALUES (7, 'tests/test_m.py');
+            INSERT INTO file_edges (source_file_id, target_file_id) VALUES (1, 6), (6, 1), (7, 2);
+            INSERT INTO git_commits (id, hash, author) VALUES (1, 'a', NULL), (2, 'b', 'Ada');
+            INSERT INTO git_file_changes (file_id, commit_id, path) VALUES (1, 1, 'm1.py'), (1, 2, 'm1.py');
+        """)
+        statements = []
+        conn.set_trace_callback(statements.append)
+        risk = cmd_attest._collect_risk(conn, None, files, False, None)
+        # 1/6 test-covered, two distinct authors (including NULL), 2/30 cross
+        # edges, novelty 0.5. Losing either cross edge changes the integer score.
+        assert risk["score"] == int(100 * (1 - 0.75 * 0.90 * (1 - 0.20 * 2 / 30) * 0.925))
+        assert not any("WHERE file_id = " in sql or "WHERE gfc.file_id = " in sql for sql in statements)
+
+
+def test_attest_test_preview_keeps_total_and_named_hints(monkeypatch):
+    from roam.commands import cmd_attest, cmd_diff
+
+    rows = [{"file": f"test_{i}.py", "kind": "CLI_POSSIBLE", "via": "alpha" if not i else "R[*]"} for i in range(55)]
+    fields = {"pytest_command": "", "test_commands": [], "unknown_runner_files": []}
+    monkeypatch.setattr(cmd_diff, "_collect_affected_tests", lambda conn, by_file: (rows, fields))
+    evidence = cmd_attest._collect_affected_tests_evidence(None, {})
+    assert evidence["selected"] == 55
+    assert evidence["displayed"] == len(evidence["tests"]) == 50
+    assert evidence["omitted"] == 5
+    assert evidence["tests"][0]["via"] == "alpha"
+    assert evidence["cli_possible"] == 55
+
+
+@pytest.mark.parametrize(
+    ("check", "change", "expected"),
+    [
+        ("fitness", "body-only", None),
+        ("fitness", "signature_changed", False),
+        ("fitness_rule", "body-only", None),
+        ("effects", "body-only", None),
+        ("affected_tests", "body-only", None),
+    ],
+)
+def test_incomplete_collectors_cannot_clear_a_change(cli_runner, attest_range, monkeypatch, check, change, expected):
+    from roam.commands import cmd_attest, cmd_diff
+
+    project = attest_range(change)
+
+    def missing(*args, **kwargs):
+        raise RuntimeError("unavailable for this fixture")
+
+    if check == "fitness_rule":
+
+        def partial(*args):
+            return [{"type": "future_rule", "status": "ERROR", "scope": "not_evaluated"}], []
+
+        monkeypatch.setattr(cmd_diff, "_collect_fitness_violations", partial)
+    elif check == "fitness":
+        monkeypatch.setattr(cmd_diff, "_collect_fitness_violations", missing)
+    else:
+        monkeypatch.setattr(cmd_attest, f"_collect_{check}_evidence", missing)
+    data, plain, markdown = _range_attestation(cli_runner, project)
+    _assert_clearance(data, plain, markdown, expected)
+    key = "fitness" if check == "fitness_rule" else check
+    assert data["summary"]["partial_success"]
+    assert key in data["summary"]["incomplete_checks"]
+    assert key in data["evidence"]["incomplete_checks"]
+    assert data["attestation"]["not_checked"].count(key) == 1
+    if check == "fitness":
+        assert data["evidence"]["fitness"]["violations_total"] is None
+        assert data["evidence"]["fitness"]["partial_success"]
+    if check == "fitness_rule":
+        assert data["evidence"]["fitness"]["unevaluated_rules"] == 1
+        assert data["evidence"]["fitness"]["rules"][0]["status"] == "ERROR"
+    if check == "effects":
+        assert data["summary"]["effects_count"] is None
+    if check == "affected_tests":
+        assert data["summary"]["affected_tests"] is None
+        assert "none found" not in plain.lower()
+        for report in (plain, markdown):
+            assert "affected tests unavailable" in report.lower()
+
+
+def test_effect_queries_are_batched_and_keep_input_order():
+    import sqlite3
+    from contextlib import closing
+
+    from roam.commands.cmd_attest import _collect_effects_evidence
+
+    with closing(sqlite3.connect(":memory:")) as conn:
+        conn.row_factory = sqlite3.Row
+        conn.executescript("""
+            CREATE TABLE symbols (id INTEGER PRIMARY KEY, file_id INTEGER, name TEXT, kind TEXT);
+            CREATE TABLE symbol_effects (symbol_id INTEGER, effect_type TEXT, source TEXT);
+            INSERT INTO symbols VALUES (1, 1, 'write', 'method'), (2, 601, 'write', 'function');
+            INSERT INTO symbol_effects VALUES (1, 'db', 'direct'), (2, 'http', 'transitive'), (2, 'file', 'direct');
+        """)
+        files = {f"src/{i}.py": i for i in range(601, 0, -1)}
+        files["src/alias.py"] = 601
+        queries = []
+        conn.set_trace_callback(queries.append)
+        evidence = _collect_effects_evidence(conn, files)
+        assert [row["file"] for row in evidence] == ["src/601.py", "src/1.py", "src/alias.py"]
+        assert evidence[0]["direct_effects"] == ["file"]
+        assert evidence[0]["transitive_effects"] == ["http"]
+        assert evidence[1]["kind"] == "method"
+        assert len(queries) <= 2
+
+
+@pytest.mark.parametrize(
+    "staged_params,work_params", [("price, tax", "price, tax"), ("price, tax", "price"), ("price", "price, tax")]
+)
+def test_attest_staged_checks_only_indexed_git_content(cli_runner, tmp_path, monkeypatch, staged_params, work_params):
+    """Keep staged API evidence even when the working file has changed again."""
+    monkeypatch.setenv("ROAM_DB_DIR", str(tmp_path / "db"))
+    project = tmp_path / "project"
+    project.mkdir()
+    monkeypatch.chdir(project)
+    api = project / "api.py"
+    other = project / "extra.py"
+    api.write_text("def total(price):\n    return price\n", encoding="utf-8")
+    other.write_text("def label(value):\n    return value\n", encoding="utf-8")
+    git_init(project)
+    api.write_text(f"def total({staged_params}):\n    return price + 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "--", "api.py"], cwd=project, check=True)
+    api.write_text(f"def total({work_params}):\n    return price + 1\n", encoding="utf-8")
+    other.write_text("def label(value, currency):\n    return value\n", encoding="utf-8")
+    out, rc = index_in_process(project, "--force")
+    assert rc == 0, out
+    data = parse_json_output(invoke_cli(cli_runner, ["attest", "--staged"], cwd=project, json_mode=True), "attest")
+    changes = data["evidence"]["breaking_changes"]["signature_changed"]
+    assert [r["file"] for r in changes] == (["api.py"] if staged_params != "price" else [])
+    if staged_params != work_params:
+        assert data["evidence"]["staged_worktree_mismatch"] == ["api.py"]
+        assert data["summary"]["partial_success"]
+        assert data["summary"]["safe_to_merge"] is not True
+    else:
+        assert "staged_worktree_mismatch" not in data["evidence"]
+    if changes:
+        assert data["summary"]["safe_to_merge"] is False
+
+
+def test_attest_staged_deletion_survives_an_untracked_replacement(cli_runner, tmp_path, monkeypatch):
+    monkeypatch.setenv("ROAM_DB_DIR", str(tmp_path / "db"))
+    project = tmp_path / "project"
+    project.mkdir()
+    monkeypatch.chdir(project)
+    api = project / "old api.py"
+    api.write_text("def total(price):\n    return price\n", encoding="utf-8")
+    git_init(project)
+    subprocess.run(["git", "rm", "--cached", "--", api.name], cwd=project, check=True)
+    out, rc = index_in_process(project, "--force")
+    assert rc == 0, out
+    data = parse_json_output(invoke_cli(cli_runner, ["attest", "--staged"], cwd=project, json_mode=True), "attest")
+    assert [r["file"] for r in data["evidence"]["breaking_changes"]["removed"]] == [api.name]
+    assert data["summary"]["safe_to_merge"] is not True
+
+
+@pytest.mark.parametrize(
+    "stage", [b"100644 " + b"a" * 40 + b" 0", b"100644 " + b"a" * 40 + b" 2", b"160000 " + b"a" * 40 + b" 0"]
+)
+def test_failed_staged_read_does_not_invent_a_removal(tmp_path, monkeypatch, stage):
+    from roam.commands import changed_files
+
+    def fake(root, cmd, error_details, **kwargs):
+        if "cat-file" in cmd:
+            assert cmd[-1] == ":0:lib.py"
+            error_details.append("unavailable staged blob")
+            return SimpleNamespace(stdout=b""), changed_files.GIT_ERROR
+        assert "ls-files" in cmd and "--stage" in cmd
+        return SimpleNamespace(stdout=stage + b"\tlib.py\0"), None
+
+    monkeypatch.setattr(changed_files, "run_git_comparison", fake)
+    expected = changed_files.GitlinkPath if stage.startswith(b"160000") else changed_files.GitComparisonError
+    with pytest.raises(expected):
+        changed_files.git_show_at_ref(tmp_path, ":0", "lib.py", strict=True)

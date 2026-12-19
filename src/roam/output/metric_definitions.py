@@ -32,9 +32,11 @@ from __future__ import annotations
 # Impact / blast-radius family — shared by cmd_impact and cmd_preflight.
 # ---------------------------------------------------------------------------
 
-BLAST_RADIUS_AFFECTED_SYMBOLS = "transitive reverse-BFS over edges; bounded by --depth + --max-callers + --timeout."
+BLAST_RADIUS_AFFECTED_SYMBOLS = (
+    "transitively reachable dependents over reverse edges, including callers in the target file."
+)
 
-BLAST_RADIUS_AFFECTED_FILES = "distinct file_path values of every symbol reached by the reverse-BFS."
+BLAST_RADIUS_AFFECTED_FILES = "distinct file paths of reachable dependents outside the target file(s)."
 
 # W335/W342 Pattern-3a — the UNCAPPED blast-radius metric shared by
 # cmd_impact's ``affected_symbols_total`` / ``affected_files_total`` and

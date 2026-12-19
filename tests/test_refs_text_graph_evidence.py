@@ -340,3 +340,41 @@ def test_actual_mcp_stdio_preserves_unknown_positive_and_empty(reference_project
                             assert full["results"][0]["matches_by_surface"]["code"][0]["reachable"] is None
 
     asyncio.run(asyncio.wait_for(observe(), timeout=120))
+
+
+def test_interval_index_only_reads_requested_files_once_across_batches():
+    import sqlite3
+    from contextlib import closing
+
+    from roam.commands.grep_helpers import build_interval_index, find_enclosing
+
+    with closing(sqlite3.connect(":memory:")) as conn:
+        conn.row_factory = sqlite3.Row
+        conn.executescript(
+            """
+            CREATE TABLE files (id INTEGER PRIMARY KEY, path TEXT UNIQUE);
+            CREATE TABLE symbols (id INTEGER PRIMARY KEY, file_id, name, qualified_name, kind, line_start, line_end);
+            CREATE INDEX sym_file ON symbols(file_id);
+            """
+        )
+        paths = [f"file{i}.py" for i in range(906)]
+        conn.executemany("INSERT INTO files VALUES (?, ?)", enumerate(paths))
+        conn.executemany(
+            "INSERT INTO symbols VALUES (?, ?, 'outer', 'outer', 'function', 1, 10)",
+            [(i, i) for i in range(len(paths))],
+        )
+        conn.execute("INSERT INTO symbols VALUES (999, 0, 'inner', 'outer.inner', 'function', 3, 5)")
+        queries = []
+        conn.set_trace_callback(queries.append)
+        assert build_interval_index(conn, []) == {}
+        assert not queries
+        single = build_interval_index(conn, (p for p in (paths[0], "absent.py")))
+        assert list(single) == [paths[0]]
+        assert find_enclosing(single, paths[0], 4)["name"] == "inner"
+        assert find_enclosing(single, paths[0], 7)["name"] == "outer"
+        assert len(queries) == 1 and "path IN (" in queries[0]
+        queries.clear()
+        many = build_interval_index(conn, [*paths[:-1], paths[0], ""])
+        assert set(many) == set(paths[:-1])
+        assert many[paths[0]] == single[paths[0]]
+        assert len(queries) > 1 and all("path IN (" in q for q in queries)

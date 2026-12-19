@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import heapq
 import math
 import re
 from collections import Counter
+from collections.abc import Callable, Iterable
+from operator import itemgetter
+from typing import Any
 
 # ---------------------------------------------------------------------------
 # Pre-compiled regex patterns for tokenization
@@ -173,10 +177,7 @@ def build_corpus(conn) -> dict[int, dict[str, float]]:
 
     Returns ``{symbol_id: {term: tfidf_score}}``.
     """
-    rows = conn.execute("SELECT s.id, s.name, s.qualified_name, s.signature, s.kind FROM symbols s").fetchall()
-
-    if not rows:
-        return {}
+    rows = conn.execute("SELECT s.id, s.name, s.qualified_name, s.signature, s.kind FROM symbols s")
 
     # Build per-document term frequencies
     doc_tfs: dict[int, dict[str, float]] = {}
@@ -217,15 +218,13 @@ def build_corpus(conn) -> dict[int, dict[str, float]]:
     for t, count in df.items():
         idf[t] = math.log((n_docs + 1) / (count + 1)) + 1  # smoothed IDF
 
-    # Compute TF-IDF vectors
-    result: dict[int, dict[str, float]] = {}
-    for sid, tf in doc_tfs.items():
-        vec: dict[str, float] = {}
-        for t, tf_val in tf.items():
-            vec[t] = tf_val * idf.get(t, 1.0)
-        result[sid] = vec
+    # The per-document dictionaries are local. Reweight in place instead
+    # of retaining both the raw TF corpus and a second set of dictionaries.
+    for tf in doc_tfs.values():
+        for term, value in tf.items():
+            tf[term] = value * idf[term]
 
-    return result
+    return doc_tfs
 
 
 # ---------------------------------------------------------------------------
@@ -278,19 +277,30 @@ def tfidf_search(conn, query: str, top_k: int = 10) -> list[dict]:
     if not corpus:
         return []
 
-    # Score every symbol
-    scores: list[tuple[float, int]] = []
-    for sid, vec in corpus.items():
-        sim = cosine_similarity(query_vec, vec)
-        if sim > 0:
-            scores.append((sim, sid))
+    return _rank_vectors(conn, corpus.items(), query_vec, cosine_similarity, top_k)
 
-    if not scores:
+
+def _rank_vectors(
+    conn,
+    vectors: Iterable[tuple[int, Any]],
+    query_vec: Any,
+    similarity: Callable[[Any, Any], float],
+    top_k: int,
+) -> list[dict]:
+    """Stream positive scores and keep only the best k before fetching metadata.
+
+    Stored vector tables have one row per symbol. Rank on unrounded score
+    alone, preserving encounter order on ties even at the cutoff.
+    """
+    scores = ((score, sid) for sid, vec in vectors if (score := similarity(query_vec, vec)) > 0)
+    if top_k < 0:
+        # Preserve Python slicing for callers that supply a negative limit.
+        top = sorted(scores, key=itemgetter(0), reverse=True)[:top_k]
+    else:
+        # A zero limit still needs the entire scan for late decode warnings.
+        top = heapq.nlargest(max(1, top_k), scores, key=itemgetter(0))
+    if not top_k or not top:
         return []
-
-    # Sort by score descending
-    scores.sort(key=lambda x: -x[0])
-    top = scores[:top_k]
 
     # Fetch metadata for top results
     from roam.db.connection import batched_in

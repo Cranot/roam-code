@@ -28,9 +28,12 @@ from roam.commands.changed_files import (
     get_changed_files_status,
     is_low_risk_file,
     is_test_file,
-    resolve_changed_to_db,
+)
+from roam.commands.changed_files import (
+    resolve_exact_changed_files as resolve_changed_to_db,
 )
 from roam.commands.cmd_coupling import _compute_surprise
+from roam.commands.graph_helpers import affected_symbols
 from roam.commands.resolve import ensure_index
 from roam.db.connection import batched_in, find_project_root, open_db
 from roam.output.formatter import (
@@ -523,18 +526,25 @@ def rank_blame_reviewers(conn, file_map, *, limit: int = 5) -> list[tuple[str, i
     an open (read-only is fine) sqlite connection over an indexed repo.
     """
     author_lines: dict[str, int] = {}
-    for path, fid in file_map.items():
-        if is_test_file(path):
-            continue
-        rows = conn.execute(
-            "SELECT gc.author, gfc.lines_added FROM git_file_changes gfc "
-            "JOIN git_commits gc ON gfc.commit_id = gc.id "
-            "WHERE gfc.file_id = ?",
-            (fid,),
-        ).fetchall()
-        for r in rows:
-            author = r["author"]
-            author_lines[author] = author_lines.get(author, 0) + (r["lines_added"] or 0)
+    file_ids = [fid for path, fid in file_map.items() if not is_test_file(path)]
+    # Bound the intermediate rows even for a large diff. Keep the original
+    # file order (including aliases) and first contribution order for ties.
+    for offset in range(0, len(file_ids), 400):
+        batch = file_ids[offset : offset + 400]
+        rows = batched_in(
+            conn,
+            "SELECT gfc.file_id, gc.author, SUM(gfc.lines_added) AS lines_added "
+            "FROM git_file_changes gfc JOIN git_commits gc ON gfc.commit_id = gc.id "
+            "WHERE gfc.file_id IN ({ph}) GROUP BY gfc.file_id, gc.author ORDER BY MIN(gfc.id)",
+            list(dict.fromkeys(batch)),
+        )
+        by_file: dict[int, list] = {}
+        for row in rows:
+            by_file.setdefault(row["file_id"], []).append(row)
+        for fid in batch:
+            for row in by_file.get(fid, ()):
+                author = row["author"]
+                author_lines[author] = author_lines.get(author, 0) + (row["lines_added"] or 0)
     return sorted(author_lines.items(), key=lambda x: -x[1])[:limit]
 
 
@@ -1214,44 +1224,42 @@ def pr_risk_cmd(ctx, commit_range, staged, author, persist):
             default={},
         )
 
+        # Git supplies repository-relative names. A deleted path must not
+        # borrow an unrelated file with the same suffix from the current index.
+        unmapped = [path for path in changed if path not in file_map]
         if not file_map:
+            verdict = f"Risk unavailable: none of {len(changed)} changed files are in the index"
             if json_mode:
-                # R9 API recheck: same as above — wrap with json_envelope.
-                _stale_summary: dict[str, Any] = {
-                    "verdict": "index-stale",
-                    "risk_score": 0,
-                    "risk_level": "low",
-                    "risk_level_canonical": "low",
-                    "risk_rank": risk_rank("low"),
-                    "hint": "Changed files not in index — run `roam index`.",
+                summary = {
+                    "verdict": verdict,
+                    "state": "index_stale",
+                    "partial_success": True,
+                    "changed_files": 0,
+                    "changed_files_total": len(changed),
+                    "unmapped_files_count": len(unmapped),
+                    "risk_score": None,
+                    "risk_level": None,
+                    "risk_level_canonical": None,
+                    "risk_rank": None,
+                    "score_classification": "unknown",
+                    "hint": "Check deleted or excluded paths and the indexed revision.",
                 }
-                _stale_envelope_kwargs: dict[str, Any] = {
-                    "summary": _stale_summary,
-                    "message": "Changed files not found in index. Run `roam index` first.",
-                }
-                # W607-Q: surface warnings_out only on the disclosure path
-                # so the clean index-stale envelope stays byte-identical.
-                # If ``resolve_changed_to_db`` raised and floored to ``{}``
-                # (vs. a genuine pre-W89 / unindexed corpus), the agent
-                # reads the marker and partial_success=True.
                 if _w607q_warnings_out:
-                    _stale_summary["partial_success"] = True
-                    _stale_summary["warnings_out"] = list(_w607q_warnings_out)
-                    _stale_envelope_kwargs["warnings_out"] = list(_w607q_warnings_out)
+                    summary["warnings_out"] = list(_w607q_warnings_out)
                 click.echo(
                     to_json(
                         json_envelope(
                             "pr-risk",
-                            # W641 — emit canonical risk fields even on
-                            # the index-stale branch so consumers always
-                            # see ``risk_level_canonical`` + ``risk_rank``
-                            # on every pr-risk envelope shape.
-                            **_stale_envelope_kwargs,
+                            summary=summary,
+                            message=verdict,
+                            unmapped_files=unmapped,
+                            **({"warnings_out": _w607q_warnings_out} if _w607q_warnings_out else {}),
                         )
                     )
                 )
             else:
-                click.echo("Changed files not found in index. Run `roam index` first.")
+                click.echo(f"VERDICT: {verdict}")
+                echo_text_warnings(_w607q_warnings_out)
             return
 
         total_syms_repo = conn.execute("SELECT COUNT(*) FROM symbols").fetchone()[0]
@@ -1280,16 +1288,21 @@ def pr_risk_cmd(ctx, commit_range, staged, author, persist):
         # marker and substitutes an empty graph so the remaining
         # composite factors degrade to zero rather than crashing.
         G = _run_check("build_symbol_graph", build_symbol_graph, conn, default=nx.DiGraph())
-        RG = G.reverse()
+
+        # Compute callers once per file. Reuse its count in the breakdown and
+        # take a union for the PR, since callers can span multiple files.
+        symbols_by_file: dict[int, list[int]] = {fid: [] for fid in file_map.values()}
+        for row in batched_in(conn, "SELECT file_id, id FROM symbols WHERE file_id IN ({ph})", list(symbols_by_file)):
+            symbols_by_file[row["file_id"]].append(row["id"])
 
         all_affected = set()
         changed_sym_ids = set()
-        for path, fid in file_map.items():
-            syms = conn.execute("SELECT id FROM symbols WHERE file_id = ?", (fid,)).fetchall()
-            for s in syms:
-                changed_sym_ids.add(s["id"])
-                if s["id"] in RG:
-                    all_affected.update(nx.descendants(RG, s["id"]))
+        blast_by_file = {}
+        for fid, symbol_ids in symbols_by_file.items():
+            changed_sym_ids.update(symbol_ids)
+            affected = affected_symbols(G, symbol_ids)
+            blast_by_file[fid] = len(affected)
+            all_affected.update(affected)
 
         blast_pct = len(all_affected) * 100 / total_syms_repo if total_syms_repo else 0
 
@@ -1561,17 +1574,12 @@ def pr_risk_cmd(ctx, commit_range, staged, author, persist):
         # --- Per-file risk breakdown ---
         per_file = []
         for path, fid in file_map.items():
-            syms = conn.execute("SELECT id FROM symbols WHERE file_id = ?", (fid,)).fetchall()
-            file_affected = set()
-            for s in syms:
-                if s["id"] in RG:
-                    file_affected.update(nx.descendants(RG, s["id"]))
             churn = churn_data.get(path, {})
             per_file.append(
                 {
                     "path": path,
-                    "symbols": len(syms),
-                    "blast": len(file_affected),
+                    "symbols": len(symbols_by_file[fid]),
+                    "blast": blast_by_file[fid],
                     "churn": churn.get("churn", 0),
                     "lines_added": diff_stats.get(path, (0, 0))[0],
                     "lines_removed": diff_stats.get(path, (0, 0))[1],
@@ -1663,7 +1671,9 @@ def pr_risk_cmd(ctx, commit_range, staged, author, persist):
         # the W631 floor is "low"). W978 first-hypothesis discipline mirror
         # of cmd_diff W607-BP / cmd_attest W607-BT.
         def _build_pr_risk_verdict() -> str:
-            if level == "low":
+            if unmapped:
+                _v = f"Partial risk ({risk}/100) for {len(file_map)} of {len(changed)} changed files"
+            elif level == "low":
                 _v = f"Low risk ({risk}/100) — safe to merge"
             elif level == "moderate":
                 _v = f"Moderate risk ({risk}/100) — review recommended"
@@ -1848,6 +1858,13 @@ def pr_risk_cmd(ctx, commit_range, staged, author, persist):
                 "lines_removed": total_removed,
                 "findings_count": len(finding_rows),
             }
+            if unmapped:
+                _summary.update(
+                    state="partial_index",
+                    partial_success=True,
+                    changed_files_total=len(changed),
+                    unmapped_files_count=len(unmapped),
+                )
             # W989 + W607-Q + W607-AB + W607-BU: flip partial_success iff
             # ANY bucket fired. warnings_count remains W989's canonical
             # accumulator count for back-compat with pre-W607-Q consumers;
@@ -1933,6 +1950,7 @@ def pr_risk_cmd(ctx, commit_range, staged, author, persist):
                 author=resolved_author,
                 actor=resolved_author,
                 per_file=per_file,
+                **({"unmapped_files": unmapped} if unmapped else {}),
                 # W198: each reviewer row carries both ``author``
                 # (git-blame) and ``actor`` (crosswalk) for the
                 # same identity. See composite envelope above.
@@ -2035,6 +2053,7 @@ def pr_risk_cmd(ctx, commit_range, staged, author, persist):
                     author=resolved_author,
                     actor=resolved_author,
                     per_file=per_file,
+                    **({"unmapped_files": unmapped} if unmapped else {}),
                     suggested_reviewers=[{"author": a, "actor": a, "lines": l} for a, l in top_authors],
                     dead_code=new_dead[:10],
                     warnings_out=list(_combined_warnings_out),

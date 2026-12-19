@@ -1,7 +1,7 @@
 """roam explain-command — show what a command does, its dependencies, and its cost.
 
 Reports: category, maturity, aliases, deprecation, MCP exposure, the
-DB tables it touches (best-effort source-grep), graph passes, optional
+DB tables it touches (direct SQL literal scan), graph passes, optional
 extras, expected cost, stale-index sensitivity. Used by docs and by
 agents deciding which command to invoke.
 
@@ -14,7 +14,6 @@ _SUPPORTED_SARIF allowlist + W1175-RESEARCH Bucket B propagation plan
 
 from __future__ import annotations
 
-import ast
 import importlib
 import inspect
 import re
@@ -24,6 +23,7 @@ import click
 
 from roam.capability import roam_capability
 from roam.commands.cmd_surface import _build_surface
+from roam.languages.sql_lang import python_sql_tables
 from roam.output.formatter import json_envelope, to_json
 
 # Heuristic stale-index sensitivity. Commands that read graph metrics or
@@ -98,58 +98,12 @@ def _stale_sensitivity(name: str) -> str:
     return "unknown"
 
 
-_DB_TABLE_PATTERN = re.compile(r"\bFROM\s+(\w+)|\bJOIN\s+(\w+)|\bINTO\s+(\w+)|\bUPDATE\s+(\w+)", re.IGNORECASE)
-_SQL_LITERAL_START_PATTERN = re.compile(r"^\s*(SELECT|INSERT|UPDATE|DELETE|CREATE|WITH)\b", re.IGNORECASE)
-
-
-def _docstring_node_ids(tree: ast.AST) -> set[int]:
-    """Return AST node ids for module/class/function docstring literals."""
-    out: set[int] = set()
-    doc_owners = (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)
-    for node in ast.walk(tree):
-        if not isinstance(node, doc_owners) or not node.body:
-            continue
-        first = node.body[0]
-        if isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant) and isinstance(first.value.value, str):
-            out.add(id(first.value))
-    return out
-
-
-def _sql_literals_from_source(src: str) -> list[str]:
-    """Extract likely SQL string literals from Python source."""
+def _scan_module_for_tables(module_path: Path) -> list[str] | None:
+    """Best-effort direct references in Python SQL literals."""
     try:
-        tree = ast.parse(src)
-    except SyntaxError:
-        return []
-    docstring_ids = _docstring_node_ids(tree)
-    literals: list[str] = []
-    for node in ast.walk(tree):
-        if id(node) in docstring_ids:
-            continue
-        if (
-            isinstance(node, ast.Constant)
-            and isinstance(node.value, str)
-            and _SQL_LITERAL_START_PATTERN.search(node.value)
-        ):
-            literals.append(node.value)
-    return literals
-
-
-def _scan_module_for_tables(module_path: Path) -> list[str]:
-    """Best-effort scan: find DB table names referenced in SQL literals."""
-    try:
-        src = module_path.read_text(encoding="utf-8")
-    except (OSError, UnicodeError):
-        return []
-    tables: set[str] = set()
-    for literal in _sql_literals_from_source(src):
-        for m in _DB_TABLE_PATTERN.finditer(literal):
-            for g in m.groups():
-                if g and not g.startswith("_") and len(g) > 2:
-                    tables.add(g.lower())
-    # Filter out SQL keywords accidentally captured.
-    noise = {"with", "where", "as", "on", "if", "exists", "select", "table"}
-    return sorted(t for t in tables if t not in noise)
+        return sorted(python_sql_tables(module_path.read_text(encoding="utf-8")))
+    except (OSError, UnicodeError, SyntaxError, ValueError, RecursionError):
+        return None
 
 
 def _scan_module_for_extras(module_path: Path) -> list[str]:
@@ -259,7 +213,8 @@ def explain_command(ctx, name: str):
     else:
         load_error = None
 
-    db_tables = _scan_module_for_tables(module_path) if module_path else []
+    db_tables = _scan_module_for_tables(module_path) if module_path else None
+    incomplete = db_tables is None
     extras = _scan_module_for_extras(module_path) if module_path else []
 
     # Click help-text introspection (best effort).
@@ -280,9 +235,10 @@ def explain_command(ctx, name: str):
                     "explain-command",
                     summary={
                         "verdict": f"{name}: command metadata available"
-                        if not load_error
+                        if not incomplete
                         else f"{name}: command metadata partially available",
-                        "state": "ok" if not load_error else "degraded",
+                        "state": "degraded" if incomplete else "ok",
+                        "partial_success": incomplete,
                         "command": name,
                         "category": match["category"],
                         "maturity": match["maturity"],
@@ -298,7 +254,14 @@ def explain_command(ctx, name: str):
                         "deprecated_replacement": match["deprecated_replacement"],
                         "mcp_exposed": match["mcp_exposed"],
                         "help": help_text,
-                        "db_tables_referenced": db_tables,
+                        "db_tables_referenced": db_tables or [],
+                        "db_table_scan": {
+                            "status": "unavailable" if incomplete else "scanned",
+                            "scope": (
+                                "Direct SQL literals in the command module. Dynamic table names, "
+                                "helper modules and runtime behavior are outside this check."
+                            ),
+                        },
                         "optional_extras": extras,
                         "stale_sensitivity": sensitivity,
                         "module_load_error": load_error,
@@ -308,7 +271,7 @@ def explain_command(ctx, name: str):
         )
         return
 
-    click.echo(f"VERDICT: {'OK' if not load_error else 'DEGRADED'}  ({name})")
+    click.echo(f"VERDICT: {'DEGRADED' if incomplete else 'OK'}  ({name})")
     click.echo("")
     click.echo(f"  category:           {match['category']}")
     click.echo(f"  maturity:           {match['maturity']}")
@@ -320,7 +283,9 @@ def explain_command(ctx, name: str):
         click.echo(f"  deprecated -> {match['deprecated_replacement']}")
     click.echo(f"  mcp exposed:        {'yes' if match['mcp_exposed'] else 'no'}")
     click.echo(f"  stale sensitivity:  {sensitivity}")
-    if db_tables:
+    if incomplete:
+        click.echo("  db tables:          source scan unavailable")
+    elif db_tables:
         click.echo(f"  db tables:          {', '.join(db_tables)}")
     if extras:
         click.echo(f"  optional extras:    {', '.join(extras)}")

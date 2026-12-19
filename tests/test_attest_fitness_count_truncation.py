@@ -127,22 +127,16 @@ def test_an_under_cap_run_is_unchanged(monkeypatch: pytest.MonkeyPatch) -> None:
     assert not any("first" in line for line in lines), lines
 
 
-def test_a_failed_collection_reports_zero_not_a_missing_key(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The defensive arm must still produce the new fields.
-
-    A ``None`` total would flow into the verdict comparison and raise; the
-    error path has to be as well-formed as the success path.
-    """
+def test_failed_fitness_collection_reaches_the_named_attestation_check(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The CLI must distinguish unavailable evidence from a measured zero."""
     from roam.commands import cmd_diff
 
     def _boom(conn, file_map, root):
         raise RuntimeError("fitness checker exploded")
 
     monkeypatch.setattr(cmd_diff, "_collect_fitness_violations", _boom)
-    evidence = _collect_fitness_evidence(conn=None, file_map={}, root=None)
-
-    assert evidence == {"rules": [], "violations": [], "violations_total": 0, "violations_truncated": False}
-    assert _compute_verdict({"total": 0}, {"failed": 0}, evidence, {})["warnings"] == []
+    with pytest.raises(RuntimeError, match="fitness checker exploded"):
+        _collect_fitness_evidence(conn=None, file_map={}, root=None)
 
 
 def test_legacy_evidence_without_the_field_still_computes(over_cap: int) -> None:

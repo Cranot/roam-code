@@ -118,7 +118,7 @@ _TS_TYPE_CONTEXT_NODES = frozenset(
 class TypeScriptExtractor(JavaScriptExtractor):
     """TypeScript extractor extending JavaScript with TS-specific constructs."""
 
-    VERSION = "2.3.2"
+    VERSION = "2.3.3"
 
     @property
     def language_name(self) -> str:

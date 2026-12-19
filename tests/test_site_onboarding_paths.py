@@ -92,6 +92,22 @@ def test_connection_routine_follows_clients_and_precedes_optional_integrations()
     assert all(routine_position < page.elements.index(_section(page, optional)) for optional in OPTIONAL)
 
 
+def test_setup_uvx_example_runs_the_package_entry_point_in_both_steps():
+    import json
+    import shlex
+
+    page = HomepageParser((SITE / "setup.html").read_text(encoding="utf-8"))
+    example = next(n for n in page.root.find("details") if n.attrs.get("id") == "uvx-mcp")
+    command, config = (next(pre.find("code")).text() for pre in example.find("pre"))
+    server = json.loads(config)["servers"]["roam"]
+    assert server["type"] == "stdio"
+    assert server["command"] == "uvx"
+    assert server["args"] == ["--from", "roam-code[mcp]==14.4.0", "roam", "mcp"]
+    assert shlex.split(command) == [server["command"], *server["args"][:-1], "index"]
+    assert "roam_search_symbol" in example.text()
+    assert "setup#uvx-mcp" in (SITE / "llms.txt").read_text(encoding="utf-8")
+
+
 def test_setup_matrix_routes_direct_arrivals_to_each_client_guide():
     """The early tutorial link lands below contents, so its matrix needs routes too."""
     section = _section(_page("integration-tutorials.html"), "mcp-host-tutorial")

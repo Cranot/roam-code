@@ -787,6 +787,14 @@ class TestAvoidMaterialization:
         summary = stale["summary"]
         assert summary["partial_success"] and "roam index" in summary["verdict"]
         assert summary[report]["stale_files"] == 1 and summary[report]["files_checked"] == 1
+        mixed = parse_json_output(
+            invoke_cli(CliRunner(), [*args, "--path", "left.py", "--path", "absent.py"], cwd=proj, json_mode=True),
+            "algo",
+        )["summary"]
+        assert mixed[report]["files_checked"] == 0 and mixed["unmatched_paths"] == ["absent.py"]
+        assert (
+            "Incomplete scope" in mixed["verdict"] and "0 of 1" in mixed["verdict"] and "roam index" in mixed["verdict"]
+        )
         raw = invoke_cli(CliRunner(), ["--sarif", *args], cwd=proj)
         run = json.loads(raw.stdout)["runs"][0]
         assert len(run["results"]) == 1 and "roam index" in json.dumps(run["invocations"])
@@ -2206,6 +2214,323 @@ class TestAlgoCLI:
 # ============================================================================
 # Detector-level tests
 # ============================================================================
+
+
+class TestAlgorithmLoopEvidence:
+    def test_guides_are_per_task_and_changed_source_cannot_supply_a_clean_scan(
+        self, project_factory, monkeypatch, cli_runner
+    ):
+        source = (
+            "def sum_amounts(rows):\n    total = 0\n    for value in rows:\n        total += value\n    return total\n"
+        )
+        root = project_factory({"left.py": source, "right.py": source})
+        monkeypatch.chdir(root)
+        args = ["math", "--task", "accumulation"]
+        good = json.loads(invoke_cli(cli_runner, args, json_mode=True).stdout)
+        assert len(good["findings"]) == 2
+        guide = good["review_guides"]["accumulation"]
+        assert guide["command"] == "roam --json algo --list-tasks --task accumulation"
+        card = json.loads(
+            invoke_cli(cli_runner, ["algo", "--list-tasks", "--task", "accumulation"], json_mode=True).stdout
+        )
+        assert guide["question"] == card["tasks"][0]["review"]["question"]
+        assert guide["example_count"] == len(card["tasks"][0]["review"]["cases"])
+        assert all(f["fix"] == card["tasks"][0]["review"]["example"] for f in good["findings"])
+        text = invoke_cli(cli_runner, args)
+        assert text.stdout.count(guide["command"]) == 1
+        assert "Use sum/reduce" not in text.stdout
+
+        # The file changed after indexing. Keep the unaffected result and disclose the skipped candidate.
+        monkeypatch.setattr("roam.commands.cmd_math.ensure_index", lambda: None)
+        (root / "left.py").write_text(source.replace("value in", "other in"), encoding="utf-8")
+        partial = json.loads(invoke_cli(cli_runner, args, json_mode=True).stdout)
+        scan = partial["summary"]["python_symbol_scans"]["accumulation"]
+        assert scan["stale"] == 1 and scan["checked"] == 1 and scan["selected"] == 2
+        assert partial["summary"]["partial_success"] and "Incomplete" in partial["summary"]["verdict"]
+        assert [f["location"] for f in partial["findings"]] == ["right.py:4"]
+
+    def test_unavailable_loop_scan_and_failed_detector_are_incomplete(self, project_factory, monkeypatch, cli_runner):
+        import roam.catalog.detectors as detectors
+
+        root = project_factory({"example.py": "def run(): return 1\n"})
+        monkeypatch.chdir(root)
+        for meta in (
+            {"python_loop_scans": {"py-sort-in-loop": {"files_selected": 1, "files_checked": 0, "unbound_sites": 0}}},
+            {"python_loop_scans": {"py-sort-in-loop": {"files_selected": 0, "files_checked": 0, "unbound_sites": 0}}},
+            {"python_loop_scans": {"py-sort-in-loop": {"files_selected": 1, "files_checked": 1, "unbound_sites": 1}}},
+            {"detectors_failed": 1, "failed_detectors": [{"detector": "sample", "task_id": "py-sort-in-loop"}]},
+        ):
+            monkeypatch.setattr(detectors, "run_detectors", lambda *a, **k: ([], {"detectors_executed": 1, **meta}))
+            failed = json.loads(invoke_cli(cli_runner, ["algo", "--task", "py-sort-in-loop"], json_mode=True).stdout)
+            summary = failed["summary"]
+            assert summary["partial_success"] and "Incomplete" in summary["verdict"]
+            assert "ran cleanly" not in summary["verdict"]
+            assert failed["warnings_out"]
+
+    def test_negative_slice_branch_is_not_a_positive_top_k(self, project_factory, monkeypatch, cli_runner):
+        root = project_factory(
+            {
+                "rank.py": """def ranked(rows, top_k):
+    if top_k < 0:
+        return sorted(rows, reverse=True)[:top_k]
+    return sorted(rows, reverse=True)[:top_k]
+
+def reset(rows, k):
+    if k < 0:
+        k = 3
+        return sorted(rows)[:k]
+
+def different(rows, k, other):
+    if k < 0:
+        return sorted(rows)[:other]
+"""
+            }
+        )
+        monkeypatch.chdir(root)
+        response = invoke_cli(cli_runner, ["algo", "--task", "sort-to-select"], json_mode=True)
+        data = json.loads(response.stdout)
+        hits = {f["location"]: f for f in data["findings"]}
+        assert set(hits) == {"rank.py:4", "rank.py:9", "rank.py:13"}
+        assert hits["rank.py:4"]["evidence"]["selection"]["candidate"] == "heapq.nlargest"
+
+    def test_string_growth_requires_a_repeated_string_receiver(self, project_factory, monkeypatch, cli_runner):
+        source = """def render(items):
+    output = []
+    count = 0
+    for item in items:
+        count += 1
+        output.append(item)
+    return count, output
+
+def build_label(items):
+    result = f"start"
+    for item in items:
+        if item:
+            result += f"{item}"
+            break
+    return result
+
+def render_type(nodes):
+    signature = "kind"
+    for node in nodes:
+        if node.visible:
+            if node.name:
+                signature += node.name
+            break
+    return signature
+
+def render_pair(left, right):
+    message = ""
+    for side in (left, right):
+        if side:
+            message += side
+    return message
+
+def render_each(items):
+    result = ""
+    for item in items:
+        result = ""
+        result += "one"
+    return result
+
+def with_snapshots(items):
+    result = "prefix:"
+    history = []
+    for item in items:
+        result += f"{item}"
+        history.append(result)
+    return result, "".join(history)
+
+def make_text(items):
+    for item in items:
+        if item is None:
+            return ""
+    result = ""
+    for item in items:
+        result += item
+    return result
+
+def render_shadowed(items):
+    item = ""
+    for item in items:
+        item += "!"
+    return item
+
+def nested(items):
+    out = ""
+    for item in items:
+        if not item:
+            break
+        out += item
+    return out
+"""
+        root = project_factory({"builders.py": source})
+        monkeypatch.chdir(root)
+        reply = invoke_cli(cli_runner, ["algo", "--limit", "0"], json_mode=True)
+        assert reply.exit_code == 0, reply.stdout[:500]
+        data = json.loads(reply.stdout)
+        hits = [f for f in data["findings"] if f["task_id"] in {"string-concat", "quadratic-string"}]
+        assert sorted(f["symbol_name"] for f in hits) == ["make_text", "nested", "with_snapshots"]
+        for finding in hits:
+            assert finding["review_only"]
+            line = int(finding["location"].rsplit(":", 1)[1])
+            assert "result +=" in source.splitlines()[line - 1] or "out +=" in source.splitlines()[line - 1]
+            assert "O(n^2)" not in finding["reason"]
+        assert {f["task_id"] for f in hits} == {"string-concat", "quadratic-string"}
+        selected = invoke_cli(cli_runner, ["algo", "--task", "string-concat"], json_mode=True)
+        assert sorted(f["symbol_name"] for f in json.loads(selected.stdout)["findings"]) == [
+            "make_text",
+            "nested",
+            "with_snapshots",
+        ]
+
+    def test_scoped_python_loop_roles(self, project_factory, monkeypatch, cli_runner):
+        source = """def classify_name(rows):
+    for row in rows:
+        if row.active:
+            return row.name
+
+def group_by_team(rows):
+    teams = {}
+    for key, row in rows:
+        if key not in teams:
+            teams[key] = []
+        teams[key].append(row)
+    return teams
+
+def bucket_mismatch(rows):
+    teams = {}
+    for key, row in rows:
+        if key not in teams:
+            teams[key] = []
+        teams[row].append(key)
+    return teams
+
+def group_existing(rows):
+    groups = defaultdict(list)
+    for k, row in rows:
+        groups[k].append(row)
+    return groups
+
+def _augment_consumers(rows):
+    hits = 0
+    for row in rows:
+        hits += 1
+    return hits
+
+def sum_amounts(rows):
+    total = 0
+    for row in rows:
+        total += row.amount
+    return total
+
+def sum_labels(rows):
+    total = ''
+    for row in rows:
+        total += row
+    return total
+
+def find_max_score(rows):
+    best = 0
+    for score in rows:
+        if score > best:
+            best = score
+    return best
+
+def find_max_label(rows):
+    for row in rows:
+        if row > 0:
+            return row
+
+def distinct_pairs(rows):
+    for a in rows:
+        for b in rows:
+            if a != b:
+                return a, b
+
+def unique_items(rows):
+    out = []
+    for row in rows:
+        for old in out:
+            if old == row:
+                break
+        else:
+            out.append(row)
+    return out
+
+def reverse_callers(graph):
+    result = []
+    for node in graph:
+        result.append(node)
+    return result
+
+def detect_gcd(records):
+    for record in records:
+        if record:
+            return True
+
+def analyze_sort_selections(nodes):
+    for node in nodes:
+        for part in node:
+            if part[0] == 3:
+                part["occurrence"] = 1
+                part["evidence"]["item"] = node[0]
+                return part
+
+def reverse_sections(rows):
+    result = []
+    for row in rows:
+        result = row + result
+    return result
+
+def exported_cost(values):
+    product = 1
+    for item in values:
+        product *= item
+    return product
+
+def power_product(values):
+    out = 1
+    for value in values:
+        out *= value
+    return out
+"""
+        root = project_factory({"operations.py": source})
+        monkeypatch.chdir(root)
+        reply = invoke_cli(cli_runner, ["algo", "--limit", "0"], json_mode=True)
+        assert reply.exit_code == 0, reply.stdout[:500]
+        data = json.loads(reply.stdout)
+        assert data["summary"]["detectors_failed"] == 0
+        expected = {
+            "groupby": ("group_by_team", "teams[key].append(row)"),
+            "accumulation": ("sum_amounts", "total += row.amount"),
+            "max-min": ("find_max_score", "if score > best:"),
+            "unique": ("unique_items", "if old == row:"),
+        }
+        checked = set(expected) | {"manual-gcd", "string-reverse", "sorting", "manual-power"}
+        findings = [f for f in data["findings"] if f["task_id"] in checked]
+        assert sorted((f["task_id"], f["symbol_name"]) for f in findings) == sorted(
+            (task, name) for task, (name, _) in expected.items()
+        )
+        for f in findings:
+            _, line = expected[f["task_id"]]
+            assert f["review_only"] and f["confidence"] != "high"
+            assert source.splitlines()[int(f["location"].rsplit(":", 1)[1]) - 1].strip() == line
+            assert f["evidence"]["matched_patterns"]
+            assert "idiomatic improvement" not in f["reason"]
+
+    def test_source_cache_is_scoped_to_the_repository(self, tmp_path, monkeypatch):
+        import os
+
+        from roam.catalog.detectors import _file_lines_cached
+
+        for name in ("left", "right"):
+            root = tmp_path / name
+            root.mkdir()
+            monkeypatch.chdir(root)
+            Path("same.py").write_text(name.ljust(8), encoding="utf-8")
+            os.utime("same.py", (1000000000, 1000000000))
+            assert _file_lines_cached("same.py") == [name.ljust(8)]
 
 
 class TestDetectors:
@@ -3998,6 +4323,228 @@ def bounded(n):
         with open_db(readonly=True, project_root=proj) as conn:
             assert detect_loop_invariant_call(conn) == []
 
+    def test_loop_invariant_requires_reusable_results_and_inputs(self, project_factory, monkeypatch):
+        """Hoisting a fresh mapping or a parser result can leak state between iterations."""
+        source = """\
+from collections import defaultdict
+import json
+
+def group(groups):
+    for rows in groups:
+        matches = defaultdict(list)
+        for key in rows:
+            matches[key].append(key)
+        yield matches
+
+def split(rows):
+    for item in rows:
+        left = defaultdict(list)
+        right = defaultdict(list)
+        (left if item else right)[item].append(item)
+        yield left, right
+
+def tag(items, raw):
+    for item in items:
+        payload = json.loads(raw)
+        payload['id'] = item
+        yield payload
+
+def history(items, seen):
+    for item in items:
+        del seen[item]
+        size = summarize(seen)
+        yield size
+
+def report(items):
+    for item in items:
+        try:
+            yield parse(item)
+        except ValueError as exc:
+            notify(exc)
+        click.echo()
+
+def mixed(items, raw):
+    for item in items:
+        payload = json.loads(raw)
+        payload['id'] = item
+        base = json.loads(raw)
+        yield payload, base['name']
+"""
+        proj = project_factory({"work.py": source})
+        monkeypatch.chdir(proj)
+        from roam.catalog.detectors import detect_loop_invariant_call
+        from roam.db.connection import open_db
+
+        with open_db(readonly=True, project_root=proj) as conn:
+            hits = detect_loop_invariant_call(conn)
+        assert [hit["symbol_name"] for hit in hits] == ["mixed"]
+        assert hits[0]["confidence"] == "high"
+        expected = source.splitlines().index("        base = json.loads(raw)") + 1
+        assert hits[0]["location"] == f"work.py:{expected}"
+
+    def test_loop_invariant_preserves_independent_buffers_in_comprehensions(self, project_factory, monkeypatch):
+        """Hoisting a channel buffer would alias every channel and every scanline."""
+        source = """\
+def encode(rows, width):
+    for row in rows:
+        channels = [bytearray(width) for _ in range(4)]
+        for x in range(width):
+            channels[0][x] = row[x]
+        yield channels
+
+def inspect(rows, width):
+    for row in rows:
+        channels = [bytearray(width) for _ in range(4)]
+        yield row, channels[0].count(0)
+
+def mixed(rows, width):
+    for row in rows:
+        channels = [bytearray(width) for _ in range(4)]
+        channels[0][0] = row[0]
+        yield channels, len(bytearray(width))
+"""
+        proj = project_factory({"encode.py": source})
+        monkeypatch.chdir(proj)
+        from roam.catalog.detectors import detect_loop_invariant_call
+        from roam.db.connection import open_db
+
+        with open_db(readonly=True, project_root=proj) as conn:
+            hits = detect_loop_invariant_call(conn)
+        observed = {h["symbol_name"]: h["location"] for h in hits}
+        assert set(observed) == {"inspect", "mixed"}
+        assert (
+            observed["mixed"]
+            == f"encode.py:{source.splitlines().index('        yield channels, len(bytearray(width))') + 1}"
+        )
+
+    def test_loop_invariant_checks_receiver_and_output_argument_in_local_helpers(self, project_factory, monkeypatch):
+        """A per-item result can be filled indirectly, including through its own method."""
+        source = """\
+class Buffer:
+    def add_key(self, value):
+        self.keys.add(value)
+
+class Reader:
+    def add_key(self, value):
+        return self.keys.get(value)
+
+def dispatch(value, destination):
+    destination.add_key(value)
+
+def fill(dst, value):
+    dst.name = value
+
+def scan(items):
+    for item in items:
+        result = Buffer()
+        dispatch(item, result)
+        yield result.keys
+
+def inspect(items):
+    for item in items:
+        result = Reader()
+        dispatch(item, result)
+        yield result.keys
+
+def mixed(items):
+    for item in items:
+        out = Buffer()
+        fill(value=item, dst=out)
+        stable = Buffer()
+        yield stable.keys
+
+class Service:
+    def fill(self, output, value):
+        output.parts.update(value)
+
+    def batch(self, items):
+        for item in items:
+            output = Buffer()
+            self.fill(output, item)
+            yield output.parts
+
+def shadowed(items, dispatch):
+    for item in items:
+        result = Buffer()
+        dispatch(item, result)
+        yield result.keys
+"""
+        proj = project_factory({"work.py": source})
+        monkeypatch.chdir(proj)
+        from roam.catalog.detectors import detect_loop_invariant_call
+        from roam.db.connection import open_db
+
+        with open_db(readonly=True, project_root=proj) as conn:
+            hits = detect_loop_invariant_call(conn)
+        observed = {h["symbol_name"]: h["location"] for h in hits}
+        assert set(observed) == {"inspect", "mixed", "shadowed"}
+        assert observed["mixed"] == f"work.py:{source.splitlines().index('        stable = Buffer()') + 1}"
+
+    def test_loop_invariant_rejects_nonrepeatable_inputs(self, project_factory, monkeypatch):
+        """A stable receiver can produce a different value on every iteration."""
+        source = """\
+import datetime
+import json
+import socket
+
+def consume(conn: socket.socket, items, raw):
+    for item in items:
+        message = json.loads(conn.recv(1024))
+        stamp = render(datetime.datetime.now())
+        config = json.loads(raw)
+        yield item, message, stamp, config
+"""
+        proj = project_factory({"work.py": source})
+        monkeypatch.chdir(proj)
+        from roam.catalog.detectors import detect_loop_invariant_call
+        from roam.db.connection import open_db
+
+        with open_db(readonly=True, project_root=proj) as conn:
+            hits = detect_loop_invariant_call(conn)
+        assert len(hits) == 1
+        assert hits[0]["evidence"]["matched_patterns"] == ["candidate: json.loads", "heavyweight parse: json.loads"]
+        expected = source.splitlines().index("        config = json.loads(raw)") + 1
+        assert hits[0]["location"] == f"work.py:{expected}"
+
+    def test_loop_invariant_distinguishes_qualified_effects_from_unrelated_methods(self):
+        import ast
+
+        from roam.catalog.detectors import _python_hoist_sites
+
+        tree = ast.parse("""\
+def work(items, proc: _subprocess.Popen, ctx, catalog):
+    with socket.create_connection(address) as sock:
+        for item in items:
+            wrap(sock.recv(10))
+            wrap(proc.poll())
+            wrap(ctx.exit(2))
+            wrap(time.time_ns())
+            wrap(_time.monotonic())
+            wrap(datetime.now())
+            wrap(secrets.token_hex(8))
+            wrap(_secrets.token_hex(8))
+            wrap(_os.waitpid(-1, 0))
+            wrap(heapq.heappop(heap))
+            wrap(next(cursor))
+            wrap(click.echo())
+            wrap(catalog.now())
+            catalog.recv(10)
+            catalog.token_hex(8)
+            catalog.poll()
+            catalog.exit(2)
+            _next(cursor)
+""")
+        candidates = {ast.unparse(n.func) for n in ast.walk(tree) if isinstance(n, ast.Call)}
+        assert _python_hoist_sites(tree, candidates) == {
+            "wrap": 16,
+            "catalog.now": 16,
+            "catalog.recv": 17,
+            "catalog.token_hex": 18,
+            "catalog.poll": 19,
+            "catalog.exit": 20,
+            "_next": 21,
+        }
+
     def test_real_hoistable_call_remains_positive(self, project_factory, monkeypatch):
         proj = project_factory(
             {
@@ -4054,6 +4601,154 @@ def test_append_then_join_is_not_loop_concat(project_factory, monkeypatch):
 
     with open_db(readonly=True, project_root=proj) as conn:
         assert detect_string_concat_loop(conn) == []
+
+
+def test_busy_wait_distinguishes_deadline_backoff_from_a_stalled_clock(project_factory, monkeypatch):
+    proj = project_factory(
+        {
+            "worker.py": """
+import time
+
+def acquire(deadline, delay):
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(delay, remaining))
+
+def exclusive(deadline):
+    while True:
+        if time.monotonic() >= deadline:
+            raise TimeoutError
+        time.sleep(0.01)
+
+def observes(deadline):
+    while True:
+        if time.monotonic() >= deadline:
+            print("late")
+        time.sleep(0.01)
+
+def stalled(deadline, delay):
+    now = time.monotonic()
+    while True:
+        remaining = deadline - now
+        if remaining <= 0:
+            break
+        time.sleep(min(delay, remaining))
+
+def renewed(delay):
+    while True:
+        deadline = time.monotonic() + 10
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(delay, remaining))
+"""
+        }
+    )
+    monkeypatch.chdir(proj)
+    from roam.catalog.detectors import detect_busy_wait
+    from roam.db.connection import open_db
+
+    with open_db(readonly=True, project_root=proj) as conn:
+        assert {h["symbol_name"] for h in detect_busy_wait(conn)} == {"stalled", "renewed", "observes"}
+
+
+def test_busy_wait_finds_the_short_sleep_in_its_own_loop(project_factory, monkeypatch):
+    proj = project_factory(
+        {
+            "worker.py": """
+import time
+
+def paced(flag):
+    while flag():
+        time.sleep(3)
+
+def spinning(flag):
+    # while timeout
+    while flag():
+        time.sleep(0.01)
+
+def mixed(flag, deadline):
+    while flag() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    while flag():
+        time.sleep(2)
+    while flag():
+        time.sleep(0.02)
+
+def unrelated(client, flag):
+    while flag():
+        client.sleep(0.01)
+"""
+        }
+    )
+    monkeypatch.chdir(proj)
+    from roam.catalog.detectors import detect_busy_wait
+    from roam.db.connection import open_db
+
+    with open_db(readonly=True, project_root=proj) as conn:
+        hits = detect_busy_wait(conn)
+        assert {h["symbol_name"] for h in hits} == {"spinning", "mixed"}
+        for hit in hits:
+            path, line = hit["location"].rsplit(":", 1)
+            assert (proj / path).read_text().splitlines()[int(line) - 1].strip().startswith("time.sleep(0.0")
+
+
+def test_busy_wait_distinguishes_final_attempt_reraise_from_regular_sleep(project_factory, monkeypatch):
+    root = project_factory(
+        {
+            "worker.py": """
+import time
+
+def fetch(retries):
+    for attempt in range(retries + 1):
+        try:
+            return work()
+        except OSError:
+            if attempt >= retries:
+                raise
+            time.sleep(0.01)
+
+def drain(retries):
+    for attempt in range(retries + 1):
+        try:
+            work()
+        except OSError:
+            if attempt >= retries:
+                raise
+        time.sleep(0.01)
+
+def unrelated(retries, limit):
+    for attempt in range(retries + 1):
+        try:
+            work()
+        except OSError:
+            if attempt >= limit:
+                raise
+            time.sleep(0.01)
+"""
+        }
+    )
+    monkeypatch.chdir(root)
+    from roam.catalog.detectors import detect_busy_wait
+    from roam.db.connection import open_db
+
+    with open_db(readonly=True, project_root=root) as conn:
+        assert {hit["symbol_name"] for hit in detect_busy_wait(conn)} == {"drain", "unrelated"}
+
+
+def test_busy_wait_discloses_stale_symbols_in_cli(project_factory, monkeypatch, cli_runner):
+    source = "import time\ndef consume(flag):\n    while flag():\n        time.sleep(0.01)\n"
+    root = project_factory({"left.py": source, "right.py": source})
+    monkeypatch.chdir(root)
+    monkeypatch.setattr("roam.commands.cmd_math.ensure_index", lambda: None)
+    (root / "left.py").write_text(source.replace("0.01", "3.00"), encoding="utf-8")
+    result = json.loads(invoke_cli(cli_runner, ["math", "--task", "busy-wait"], json_mode=True).stdout)
+    report = result["summary"]["python_symbol_scans"]["busy-wait"]
+    assert report["stale"] == report["checked"] == 1
+    assert result["summary"]["partial_success"] and "Incomplete" in result["summary"]["verdict"]
+    assert [hit["location"] for hit in result["findings"]] == ["right.py:4"]
 
 
 def test_deadline_bounded_sleep_loop_is_not_busy_wait(project_factory, monkeypatch):
@@ -4389,3 +5084,315 @@ class TestAlgoRicher:
         assert "primaryLocationLineHash" in res["partialFingerprints"]
         assert "codeFlows" in res
         assert "fixes" in res
+
+
+class TestAlgoReviewBoundary:
+    @pytest.mark.parametrize("alias", ["math", "algo"])
+    def test_baseline_requires_complete_findings_and_preserves_current(self, project_factory, alias, tmp_path):
+        proj = project_factory({"choice.py": "def best(rows):\n    return sorted(rows)[0]\n"})
+        path = tmp_path / "reference.json"
+        args = [alias, "--task", "sort-to-select", "--limit", "0"]
+
+        def scan(*extra):
+            result = invoke_cli(CliRunner(), [*args, *extra], cwd=proj, json_mode=True)
+            assert result.exit_code == 0, result.stdout
+            return parse_json_output(result, "algo")
+
+        complete = scan()
+        (hit,) = complete["findings"]
+        for invalid in (
+            b"{",
+            b"\xff",
+            b"[]",
+            b"{}",
+            b'{"findings": [42]}',
+            b'{"findings": [{"task_id": []}]}',
+            json.dumps({"findings": [hit, {"evidence": "unknown"}]}).encode(),
+            json.dumps({"findings": [hit], "summary": {"truncated": True}}).encode(),
+            json.dumps({"findings": [hit], "summary": {"total_before_limit": 3}}).encode(),
+            json.dumps({"findings": [hit], "summary": {"partial_success": True}}).encode(),
+            json.dumps({"findings": [hit], "command": "impact"}).encode(),
+        ):
+            path.write_bytes(invalid)
+            data = scan("--since", str(path))
+            assert data["summary"].get("partial_success"), invalid
+            assert data["summary"]["baseline"]["state"] == "unavailable"
+            assert "baseline" in data["summary"]["verdict"].lower()
+            assert data["findings"] == [hit]
+            assert any("--since" in w for w in data["warnings_out"])
+
+        path.write_text(json.dumps(complete), encoding="utf-8")
+        delta = scan("--since", str(path))
+        assert delta["findings"] == []
+        assert not delta["summary"].get("partial_success")
+        assert "unchanged" in delta["summary"]["verdict"].lower()
+        assert delta["summary"]["baseline"]["matched"] == 1
+        path.write_text(json.dumps(delta), encoding="utf-8")
+        assert scan("--since", str(path))["summary"]["partial_success"]
+        path.write_text('{"findings":[]}', encoding="utf-8")
+        assert scan("--since", str(path))["summary"]["baseline"]["matched"] == 0
+
+    def test_ranking_change_at_same_line_reopens_review(self, project_factory, tmp_path):
+        from roam.output.sarif import _finding_fingerprint, _primary_location_line_hash
+
+        baseline = tmp_path / "old.json"
+
+        def run(expr, *extra):
+            proj = project_factory({"rank.py": f"def ranked(rows, k):\n    return {expr}\n"})
+            args = ["algo", "--task", "sort-to-select", *extra]
+            return parse_json_output(invoke_cli(CliRunner(), args, cwd=proj, json_mode=True), "algo")["findings"]
+
+        (old,) = run("sorted(rows, key=str)[:3]")
+        baseline.write_text(json.dumps({"findings": [old]}), encoding="utf-8")
+        assert not run("sorted( rows, key=str )[:3]", "--since", str(baseline))
+        for expr in ("sorted(rows, key=len)[:3]", "sorted(rows, key=str)[:4]", "sorted(rows, key=str)[-1]"):
+            (changed,) = run(expr, "--since", str(baseline))
+            for fingerprint in (_finding_fingerprint, _primary_location_line_hash):
+                assert fingerprint(old) != fingerprint(changed)
+
+    def test_list_frameworks_serializes_profiles_without_index(self, tmp_path):
+        from roam.catalog.detectors import list_framework_profiles
+
+        for alias in ("algo", "math"):
+            result = invoke_cli(CliRunner(), [alias, "--list-frameworks"], cwd=tmp_path, json_mode=True)
+            data = parse_json_output(result, "algo")
+            assert data["frameworks"] == list(list_framework_profiles())
+            assert data["summary"]["framework_count"] == len(data["frameworks"])
+        assert not (tmp_path / ".roam/index.db").exists()
+
+
+class TestWindowCount:
+    @staticmethod
+    def scan(proj, alias="math", *args):
+        result = invoke_cli(CliRunner(), [alias, "--task", "py-window-count", *args], cwd=proj, json_mode=True)
+        return parse_json_output(result, "algo")
+
+    def test_inclusive_duplicate_starts_and_real_burst_recounts(self, project_factory):
+        proj = project_factory(
+            {
+                "events.py": """\
+def collect(values, width):
+    ordered = sorted(values)
+    for i, start in enumerate(ordered):
+        n = sum(1 for value in ordered if start <= value <= start + width)
+    for start in ordered:
+        n = sum(1 for value in ordered if start <= value <= start + 5)
+"""
+            }
+        )
+        result = self.scan(proj)
+        assert [x["location"] for x in result["findings"]] == ["events.py:4", "events.py:6"]
+        assert all(x["review_only"] for x in result["findings"])
+        assert result["findings"][0]["evidence"]["loop"]["upper_inclusive"] is True
+        assert self.scan(proj, "algo")["findings"] == result["findings"]
+
+    def test_differing_sources_shadowing_and_mutations_are_not_windows(self, project_factory):
+        fn = """\
+def COUNT(items, other, width):
+    values = sorted(items)
+    for start in values:
+        OPERATION
+        n = sum(1 for x in values if start <= x <= start + width)
+"""
+        forms = [
+            ("OPERATION", "values.append(start)"),
+            ("OPERATION", "values[0] = start"),
+            ("OPERATION", "width += 1"),
+            ("OPERATION", "start = other"),
+            ("OPERATION", "alias = values"),
+            ("OPERATION", "mutate(values)"),
+            ("in values if", "in other if"),
+            ("in values:", "in other:"),
+            ("start + width", "start + start"),
+            ("sum(1 for", "sum(2 for"),
+            ("items, other, width", "items, other, width, sum"),
+            ("items, other, width", "items, other, width, sorted"),
+            ("sorted(items)", "list(items)"),
+            ("sorted(items)", "sorted(items, reverse=True)"),
+            ("sorted(items)", "sorted(items, key=len)"),
+        ]
+        rows = [fn.replace(a, b).replace("OPERATION", "pass") for a, b in forms]
+        rows.append(fn.replace("OPERATION", "pass"))
+        proj = project_factory({"window.py": "\n".join(s.replace("COUNT", f"f{i}") for i, s in enumerate(rows))})
+        result = self.scan(proj)
+        assert [x["symbol_name"] for x in result["findings"]] == [f"f{len(forms)}"]
+
+    def test_open_boundaries_guide_and_changed_source(self, project_factory):
+        proj = project_factory(
+            {
+                "range.py": """\
+def windows(events, width):
+    marks = sorted(events)
+    for start in marks:
+        count = sum(
+            1 for event in marks
+            if start <= event < start + width
+        )
+"""
+            }
+        )
+        data = self.scan(proj)
+        (hit,) = data["findings"]
+        assert hit["evidence"]["loop"]["upper_inclusive"] is False
+        assert "duplicate" in hit["fix"].lower()
+        assert "py-window-count" in data["review_guides"]
+        guide = parse_json_output(
+            invoke_cli(CliRunner(), ["math", "--list-tasks", "--task", "py-window-count"], cwd=proj, json_mode=True),
+            "algo",
+        )
+        for case in guide["tasks"][0]["review"]["cases"]:
+            values = sorted(case["events"])
+            width = case["width"]
+            assert [sum(t <= x <= t + width for x in values) for t in values] == case["closed"]
+            assert [sum(t <= x < t + width for x in values) for t in values] == case["half_open"]
+        import os
+
+        path = proj / "range.py"
+        stamp = path.stat()
+        path.write_bytes(path.read_bytes().replace(b"start + width", b"start - width"))
+        os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        stale = self.scan(proj)
+        assert stale["summary"]["partial_success"] and not stale["findings"]
+        assert stale["summary"]["python_loop_scans"]["py-window-count"]["stale_files"] == 1
+
+
+def test_since_consumes_a_reference_only_once(tmp_path):
+    from roam.commands.cmd_math import _since_review
+
+    path = tmp_path / "baseline.json"
+    hit = {"task_id": "accumulation", "location": "f.py:3", "symbol_name": "total"}
+    path.write_text(json.dumps({"findings": [hit]}), encoding="utf-8")
+    duplicate = dict(hit)
+    kept, stats, warning = _since_review([hit, duplicate], path)
+    assert kept == [duplicate] and kept[0] is duplicate
+    assert stats == {"state": "compared", "reference": 1, "current": 2, "matched": 1, "remaining": 1}
+    assert warning is None
+
+
+def test_window_counts_avoid_single_pass_and_shadowed_helpers(project_factory):
+    from roam.output.sarif import _finding_fingerprint
+
+    proj = project_factory(
+        {
+            "events.py": """\
+def once(values):
+    xs = sorted(values)
+    for t in xs:
+        n = sum(1 for x in xs if t <= x < t + 5)
+        break
+
+def outer(sum):
+    def enclosed(values):
+        xs = sorted(values)
+        for t in xs:
+            n = sum(1 for x in xs if t <= x < t + 5)
+    return enclosed
+
+def modified(values, enumerate):
+    xs = sorted(values)
+    for other in enumerate(xs):
+        pass
+    for t in xs:
+        n = sum(1 for x in xs if t <= x < t + 5)
+
+def starts(values):
+    xs = sorted(values)
+    for t in xs:
+        a = sum(1 for x in xs if t <= x < t + 5); b = sum(1 for x in xs if t <= x < t + 5)
+"""
+        }
+    )
+    rows = TestWindowCount.scan(proj)["findings"]
+    assert [r["symbol_name"] for r in rows] == ["starts", "starts"]
+    assert len({_finding_fingerprint(r) for r in rows}) == 2
+
+
+def test_nested_lookup_requires_equality_in_the_inner_loop(project_factory, monkeypatch):
+    from roam.catalog.detectors import detect_nested_lookup
+    from roam.db.connection import open_db
+
+    walk = """def grouped(values):
+    i = right = 0
+    size = len(values)
+    result = []
+    previous = None
+    while i < size:
+        key = values[i]
+        stop = i + 1
+        while stop < size and values[stop] == key:
+            stop += 1
+        while right < size and values[right] <= key:
+            right += 1
+        if key != previous:
+            result.append((i, right))
+            previous = key
+        i = stop
+    return result
+"""
+    # A decision after the inner walks can depend on outer state without
+    # comparing keys inside either walk. A separate join must still count.
+    after = walk.replace("grouped", "after").replace("key !=", "key ==")
+    join = """    for a in values:
+        for b in values:
+            if a[0] == b[0]:
+                result.append((a, b))
+    return result
+"""
+    also_join = walk.replace("grouped", "also_join").replace("    return result", join)
+    unequal = also_join.replace("also_join", "unequal").replace("a[0] ==", "a[0] !=")
+    combined = also_join.replace("also_join", "combined")
+    chain = also_join.replace("also_join", "chain").replace("a[0] == b[0]", "a[0] == 1 != b[0]")
+    annotated = also_join.replace("also_join", "annotated").replace(
+        "a[0] == b[0]", "(a[0]  # key\n                    == b[0])"
+    )
+    source = walk + after + also_join + unequal + combined + chain + annotated
+    proj = project_factory({"groups.py": source})
+    monkeypatch.chdir(proj)
+    with open_db(readonly=True, project_root=proj) as conn:
+        assert {hit["symbol_name"] for hit in detect_nested_lookup(conn)} == {"also_join", "combined", "annotated"}
+
+
+def test_nested_lookup_range_and_array_keys(project_factory, monkeypatch):
+    """Match loop bindings and array keys without treating the range source as a binding."""
+    from roam.catalog.detectors import detect_nested_lookup
+    from roam.db.connection import open_db
+
+    go = """package pairs
+func joinRows(rows [][]int, ref []int) map[int]int {
+    result := make(map[int]int)
+    for _, a := range rows {
+        for _, b := range rows {
+            if a[0] == b[0] {
+                if a[1] > 0 { result[a[1]] = b[1] }
+            }
+        }
+    }
+    return result
+}
+"""
+    java = """class Pairs {
+    int[] joinRows(int[][] rows) {
+        int[] result = {0};
+        for (int[] a : rows) {
+            for (int[] b : rows) {
+                if (a[0] == b[0]) {
+                    if (a[1] > 0) { result[0] = b[1]; }
+                }
+            }
+        }
+        return result;
+    }
+}
+"""
+    proj = project_factory(
+        {
+            "rows.go": go,
+            "Pairs.java": java,
+            "rows_other.go": go.replace("joinRows", "otherRows").replace("== b[0]", "== ref[0]"),
+            "rows_source.go": go.replace("joinRows", "sourceRows").replace("== b[0]", "== rows[0][0]"),
+            "Other.java": java.replace("Pairs", "Other").replace("joinRows", "otherRows").replace("==", "!="),
+        }
+    )
+    monkeypatch.chdir(proj)
+    with open_db(readonly=True, project_root=proj) as conn:
+        assert {hit["location"].split(":")[0] for hit in detect_nested_lookup(conn)} == {"rows.go", "Pairs.java"}

@@ -1103,7 +1103,7 @@ def build_replacements(counts: dict, languages: int) -> None:
     # Marketing-tone pages where the user has chosen the soft-count
     # framing ("200+ CLI capabilities", "130+ MCP tools", "28 language
     # families") deliberately, per the strategic-reframe directive on
-    # 2026-05-09. These pages are EXCLUDED from auto-sync; otherwise
+    # 2026-05-09. These pages skip the broad patterns below. Otherwise
     # the script would clobber the soft framing with hard counts and
     # contradict the positioning. Reference / docs / press surfaces
     # below still get hard counts.
@@ -1131,6 +1131,24 @@ def build_replacements(counts: dict, languages: int) -> None:
     ]
     for p in landing_pages:
         if p in SOFT_COUNT_PAGES:
+            # The homepage still quotes exact inventory in JSON-LD and the footer.
+            REPLACEMENTS.append(
+                (
+                    p,
+                    [
+                        (
+                            re.compile(r"MCP server \(\d+ core / \d+ full preset tools\)"),
+                            f"MCP server ({core} core / {mcp} full preset tools)",
+                        ),
+                        (
+                            re.compile(
+                                r"\b\d+ commands · \d+ MCP tools \(\d+ in the default core preset\) · \d+ languages\b"
+                            ),
+                            f"{cmds} commands · {mcp} MCP tools ({core} in the default core preset) · {langs} languages",
+                        ),
+                    ],
+                )
+            )
             continue
         REPLACEMENTS.append(
             (

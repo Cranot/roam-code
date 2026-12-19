@@ -30,8 +30,8 @@ Why a small set of tools skip this guard:
 * ``roam_doctor`` -- diagnoses install state, must work BEFORE init.
 * ``roam_catalog`` / ``roam_expand_toolset`` / ``roam_session_metrics``
   -- pure server-metadata tools, do not touch the index.
-* ``roam_evidence_doctor`` / ``roam_fetch_handle`` /
-  ``roam_pr_comment_render`` -- operate on file paths handed in by the
+* ``roam_evidence_doctor`` / ``roam_evidence_diff`` / ``roam_fetch_handle`` /
+  ``roam_pr_comment_render`` / ``roam_states`` / ``roam_cutover`` -- operate on file paths handed in by the
   caller, never read the index.
 
 The guard does NOT auto-trigger indexing. The user-facing model is
@@ -66,12 +66,15 @@ _NO_INDEX_NEEDED: frozenset[str] = frozenset(
         "roam_reindex",
         # Pre-init diagnostics: must work without an index.
         "roam_doctor",
+        "roam_states",
+        "roam_cutover",
         # Pure server-metadata tools (no DB access).
         "roam_catalog",
         "roam_expand_toolset",
         "roam_session_metrics",
         # Operate on caller-supplied file paths (envelope / handle / packet).
         "roam_evidence_doctor",
+        "roam_evidence_diff",
         "roam_fetch_handle",
         "roam_pr_comment_render",
     }
@@ -111,6 +114,18 @@ def index_is_built(repo_root: Path | str = ".") -> bool:
         return False
 
 
+def uvx_mcp_command(subcommand: str) -> str | None:
+    """Return a version-matched invocation when this package has a release version."""
+    import re
+
+    from roam import __version__
+
+    # An uninstalled source checkout reports "dev", which uvx cannot resolve.
+    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", __version__):
+        return None
+    return f'uvx --from "roam-code[mcp]=={__version__}" roam {subcommand}'
+
+
 def cold_start_envelope(tool_name: str) -> dict[str, Any]:
     """Return the structured "index not built" envelope.
 
@@ -121,8 +136,12 @@ def cold_start_envelope(tool_name: str) -> dict[str, Any]:
     Verdict terminal noun is ``tools`` -- in the LAW 4 concrete-noun
     anchor set -- so the lint at ``tests/test_law4_lint.py`` accepts it.
     """
-    # Terminal token: "tools" (concrete-noun anchor per CLAUDE.md LAW 4).
-    verdict = "Index not built. Run `roam init` in a terminal first, then retry MCP tools."
+    uvx_command = uvx_mcp_command("index")
+    if uvx_command:
+        alternative = f"for uvx, `{uvx_command}`"
+    else:
+        alternative = "from source, `python -m roam index`"
+    verdict = f"Index not built. In the project folder run `roam init` or, {alternative}. Then retry MCP tools."
     return {
         "command": tool_name,
         # Pattern-1 conformance — the cold-start envelope is a failure
@@ -137,6 +156,7 @@ def cold_start_envelope(tool_name: str) -> dict[str, Any]:
             "partial_success": False,
         },
         "next_command": "roam init",
+        **({"uvx_command": uvx_command} if uvx_command else {}),
         "expected_duration_seconds": 60,
         "retry_after_seconds": 60,
         "agent_contract": {
@@ -196,4 +216,6 @@ def maybe_decorate_description(tool_name: str, description: str) -> str:
         return INDEX_REQUIRED_HINT
     # Ensure a single space + period separator.
     sep = "" if description.rstrip().endswith(".") else "."
+    if tool_name == "roam_fingerprint":
+        return f"{description.rstrip()}{sep} Topology mode only. {INDEX_REQUIRED_HINT}"
     return f"{description.rstrip()}{sep} {INDEX_REQUIRED_HINT}"

@@ -401,3 +401,183 @@ def test_impact_total_agrees_with_preflight_over_cap(cli_runner, over_cap_projec
     # Top-level mirror present too.
     assert imp["affected_symbols"] == imp_summary["affected_symbols"]
     assert imp.get("affected_metric_definition") == BLAST_RADIUS_AFFECTED_TOTAL
+
+
+@pytest.mark.parametrize("external", [False, True])
+def test_impact_keeps_local_callers_but_counts_only_other_files(cli_runner, tmp_path, external):
+    (tmp_path / ".gitignore").write_text(".roam/\n")
+    (tmp_path / "hub.py").write_text("def hub():\n    return 42\n\ndef local():\n    return hub()\n")
+    if external:
+        (tmp_path / "other.py").write_text("from hub import hub\n\ndef outside():\n    return hub()\n")
+    git_init(tmp_path)
+    output, rc = index_in_process(tmp_path)
+    assert rc == 0, output
+
+    def query(command):
+        return parse_json_output(invoke_cli(cli_runner, [command, "hub"], cwd=tmp_path, json_mode=True), command)
+
+    impact = query("impact")
+    blast = query("preflight")["blast_radius"]
+    summary = impact["summary"]
+    assert summary["affected_symbols"] == blast["affected_symbols"] >= 1 + int(external)
+    assert summary["affected_files_total"] == blast["affected_files"] == int(external)
+    assert impact["affected_files"] == summary["affected_files"] == summary["displayed_files"] == int(external)
+    assert [row["path"] for row in impact["affected_file_list"]] == (["other.py"] if external else [])
+    assert summary["cap_applied"] is False
+
+
+@pytest.mark.parametrize(
+    ("limit", "extras", "state", "shown"),
+    [
+        (5, [], "ok", 5),
+        (4, ["--timeout", "0", "--max-callers", "0"], "depth_cap", 4),
+        (4, ["--timeout", "0"], "depth_cap", 4),
+        (6, ["--max-callers", "5"], "ok", 5),
+    ],
+)
+def test_depth_cap_reports_only_omitted_nodes(cli_runner, deep_chain_project, limit, extras, state, shown):
+    cmd = ["impact", "f0", "--depth", str(limit), *extras]
+    data = parse_json_output(invoke_cli(cli_runner, cmd, cwd=deep_chain_project, json_mode=True), "impact")
+    for result in (data, data["summary"]):
+        assert result["total"] == 5
+        assert result["displayed"] == shown
+        assert result["state"] == state
+        assert result["cap_applied"] is result["truncated"] is result["partial_success"] is (shown < 5)
+
+
+def test_depth_cap_handles_cycles_self_edges_and_converging_paths():
+    import networkx as nx
+
+    from roam.commands.cmd_impact import _bounded_bfs
+
+    reverse = nx.DiGraph([(0, 0), (0, 1), (0, 2), (1, 3), (2, 3), (3, 0), (3, 2), (3, 3)])
+    params = dict(max_depth=2, max_callers=3, deadline=None)
+    assert _bounded_bfs(reverse, 0, **params) == ({1, 2, 3}, False, False, False)
+    reverse.add_edge(3, 4)
+    assert _bounded_bfs(reverse, 0, **params) == ({1, 2, 3}, False, True, False)
+
+
+def test_impact_reuses_complete_walk_and_indexed_scores(cli_runner, project_factory, monkeypatch):
+    from contextlib import contextmanager
+
+    from roam.commands import cmd_impact
+    from roam.graph import pagerank
+
+    project = project_factory(
+        {
+            "core.py": "def payment_event(): pass\n",
+            "alpha.py": "from core import payment_event\ndef first(): payment_event()\n",
+            "beta.py": "from core import payment_event\ndef second(): payment_event()\n",
+            "unrelated.py": "def unrelated(): pass\n",
+        }
+    )
+    totals, rank_calls, statements = [], [], []
+    original = cmd_impact._uncapped_blast_total
+    open_db = cmd_impact.open_db
+
+    @contextmanager
+    def observe_db(**kwargs):
+        with open_db(**kwargs) as conn:
+            conn.set_trace_callback(statements.append)
+            yield conn
+
+    def observe_walk(*args):
+        totals.append(args[2])
+        return original(*args)
+
+    monkeypatch.setattr(cmd_impact, "open_db", observe_db)
+    monkeypatch.setattr(cmd_impact, "_uncapped_blast_total", observe_walk)
+    monkeypatch.setattr(pagerank, "compute_pagerank", lambda graph: rank_calls.append(len(graph)) or {})
+    cmd = ["impact", "payment_event"]
+    data = parse_json_output(invoke_cli(cli_runner, cmd, cwd=project, json_mode=True), "impact")
+    text = invoke_cli(cli_runner, cmd, cwd=project).output
+    assert data["total"] == 2 and data["displayed_files"] == 2
+    assert "alpha.py" in text and "beta.py" in text
+    assert not totals and not rank_calls
+    bounded = parse_json_output(invoke_cli(cli_runner, [*cmd, "--max-callers", "1"], cwd=project, json_mode=True))
+    assert len(totals) == 1 and bounded["total"] == 2 and bounded["displayed_files"] == 1
+    queries = [q for q in statements if q.startswith("SELECT symbol_id, pagerank FROM graph_metrics")]
+    assert len(queries) == 3 and all("WHERE symbol_id IN (" in q for q in queries)
+    assert "," not in queries[-1].split(" IN (")[1]
+
+
+@pytest.mark.parametrize("fail_collect", [False, True])
+def test_impact_failing_total_never_promotes_a_partial_walk_to_low_risk(
+    cli_runner, deep_chain_project, monkeypatch, fail_collect
+):
+    from roam.commands import cmd_impact
+
+    def unavailable(*args, **kwargs):
+        raise RuntimeError("unavailable")
+
+    monkeypatch.setattr(cmd_impact, "_uncapped_blast_total", unavailable)
+    if fail_collect:
+        monkeypatch.setattr(cmd_impact, "_collect_dependents", unavailable)
+    cmd = ["impact", "f0", "--depth", "1"]
+    data = parse_json_output(invoke_cli(cli_runner, cmd, cwd=deep_chain_project, json_mode=True))
+    summary = data["summary"]
+    assert summary["partial_success"] is data["partial_success"] is True
+    assert summary["state"] == "incomplete"
+    assert summary["total_scope"] == data["total_scope"] == ("unknown" if fail_collect else "lower_bound")
+    assert summary["risk_classification"] == data["risk_classification"] == "unknown"
+    assert summary["displayed"] == (0 if fail_collect else 1)
+    assert "unavailable" in summary["verdict"]
+    assert "risk_level low" not in summary["verdict"]
+    assert "uncapped" not in summary["affected_metric_definition"]
+    assert "unavailable" in invoke_cli(cli_runner, cmd, cwd=deep_chain_project).output
+    assert any("impact_blast_total_failed" in w for w in data["warnings_out"])
+
+
+def test_impact_failed_graph_does_not_claim_a_missing_symbol(cli_runner, deep_chain_project, monkeypatch):
+    from roam.commands import cmd_impact
+
+    def unavailable(*args, **kwargs):
+        raise RuntimeError("unavailable")
+
+    monkeypatch.setattr(cmd_impact, "build_symbol_graph", unavailable)
+    data = parse_json_output(invoke_cli(cli_runner, ["impact", "f0"], cwd=deep_chain_project, json_mode=True))
+    assert data["summary"]["partial_success"] is data["partial_success"] is True
+    assert data["summary"]["risk_classification"] == data["risk_classification"] == "unknown"
+    assert "unavailable" in data["summary"]["verdict"]
+    assert "risk_level low" not in data["summary"]["verdict"]
+
+
+def test_impact_keeps_exact_counts_on_weighting_failure(cli_runner, deep_chain_project, monkeypatch):
+    from roam.graph import pagerank
+
+    def unavailable(*args, **kwargs):
+        raise RuntimeError("unavailable")
+
+    monkeypatch.setattr(pagerank, "personalized_pagerank", unavailable)
+    cmd = ["impact", "f0", "--depth", "10"]
+    data = parse_json_output(invoke_cli(cli_runner, cmd, cwd=deep_chain_project, json_mode=True))
+    assert data["summary"]["partial_success"] is data["partial_success"] is True
+    assert data["summary"]["risk_classification"] == "classified"
+    assert data["summary"]["total_scope"] == "exact"
+    assert data["total"] == 5
+    assert data["summary"]["weighted_impact_scope"] == "unavailable"
+    assert any("impact_personalized_pagerank_failed" in w for w in data["warnings_out"])
+
+
+def test_impact_hops_hint_overrides_depth(cli_runner, deep_chain_project):
+    cmd = ["impact", "f0", "--depth", "7", "--hops", "2"]
+    data = parse_json_output(invoke_cli(cli_runner, cmd, cwd=deep_chain_project, json_mode=True))
+    assert data["displayed"] == 2 and data["total"] == 5
+    assert "raise --hops" in data["summary"]["verdict"]
+    assert "--depth" not in data["summary"]["verdict"]
+
+
+def test_impact_capped_registry_scan_excludes_all_graph_files(cli_runner, project_factory):
+    project = project_factory(
+        {
+            "core.py": "def payment_event(): pass\n",
+            "alpha.py": "from core import payment_event\ndef first(): payment_event()\nNAME = 'payment_event'\n",
+            "beta.py": "from core import payment_event\ndef second(): payment_event()\nNAME = 'payment_event'\n",
+            "registry.py": "EVENT = 'payment_event'\n",
+        }
+    )
+    for size in (1, 2):
+        cmd = ["impact", "payment_event", "--max-callers", str(size)]
+        data = parse_json_output(invoke_cli(cli_runner, cmd, cwd=project, json_mode=True))
+        assert data["displayed"] == size and data["total"] == 2
+        assert [ref["file"] for ref in data["indirect_refs"]] == ["registry.py"]

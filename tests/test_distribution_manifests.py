@@ -111,7 +111,7 @@ def test_plugin_manifest_states_the_pip_prerequisite() -> None:
     there.
     """
     description = _json(".claude-plugin/plugin.json")["description"]
-    assert "pip install roam-code" in description, (
+    assert 'pip install "roam-code[mcp]"' in description, (
         "plugin.json description must name the install prerequisite; without it a "
         "plugin-only install fails on every tool call with an unexplained exit 127"
     )
@@ -177,6 +177,92 @@ def _contains_mcp_name_token(content: str, server_name: str) -> bool:
             return True
         start = idx + 1
     return False
+
+
+def test_registry_namespace_preserves_the_github_owner_spelling() -> None:
+    server = _json("server.json")
+    # Two lowercased strings can agree with each other and still be outside
+    # the publisher's GitHub namespace.
+    owner, project = server["repository"]["url"].removeprefix("https://github.com/").split("/")
+    assert server["name"] == f"io.github.{owner}/{project}"
+
+
+def test_registry_package_exposes_the_inferred_executable() -> None:
+    import tomllib
+
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+    (package,) = _json("server.json")["packages"]
+    assert project["name"] == package["identifier"] == "roam-code"
+    assert project["scripts"][package["identifier"]] == project["scripts"]["roam"] == "roam.cli:cli"
+    assert "mcp" in project["optional-dependencies"]
+
+
+def test_registry_launch_requests_mcp_and_stdio() -> None:
+    # VS Code inserts identifier@version between the runtime and package
+    # arguments. The package version independently follows the last release.
+    (package,) = _json("server.json")["packages"]
+    assert package["registryType"] == "pypi"
+    assert package["runtimeHint"] == "uvx"
+    assert package["transport"] == {"type": "stdio"}
+    assert package["runtimeArguments"] == [{"type": "named", "name": "--with", "value": "roam-code[mcp]"}]
+    assert package["packageArguments"] == [{"type": "positional", "value": "mcp"}]
+    (preset,) = package["environmentVariables"]
+    assert preset["name"] == "ROAM_MCP_PRESET" and preset["default"] == "core"
+
+
+def test_registry_uvx_launch(tmp_path: Path) -> None:
+    """Opt in to a real tool install. A local simple index can rehearse an unpublished wheel."""
+    import asyncio
+    import os
+    import sys
+
+    source = os.environ.get("ROAM_TEST_UVX_MCP")
+    if not source:
+        pytest.skip("Set ROAM_TEST_UVX_MCP to pypi or an isolated simple index directory")
+
+    import anyio
+    from mcp import ClientSession, StdioServerParameters
+    from mcp.client.stdio import stdio_client
+
+    server = _json("server.json")
+    (package,) = server["packages"]
+    version = package["version"]
+    assert version == server["version"] and re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version)
+    (runtime,) = package["runtimeArguments"]
+    (argument,) = package["packageArguments"]
+    args = [runtime["name"], runtime["value"], f"{package['identifier']}@{version}", argument["value"]]
+    assert args == ["--with", "roam-code[mcp]", f"roam-code@{version}", "mcp"]
+    assert package["runtimeHint"] == "uvx"
+    env = {
+        "UV_NO_CONFIG": "1",
+        "UV_CACHE_DIR": str(tmp_path / "cache"),
+        "UV_PYTHON": sys.executable,
+        "UV_PYTHON_DOWNLOADS": "never",
+        "ROAM_MCP_PRESET": "core",
+    }
+    if source != "pypi":
+        index = Path(source).resolve(strict=True)
+        assert (index / "roam-code" / "index.html").is_file()
+        env["UV_INDEX"] = index.as_uri() + "/"
+
+    params = StdioServerParameters(command="uvx", args=args, cwd=str(tmp_path), env=env)
+
+    async def connect() -> None:
+        with anyio.fail_after(150):
+            async with stdio_client(params) as (read, write):
+                async with ClientSession(read, write) as session:
+                    info = (await session.initialize()).serverInfo
+                    assert (info.name, info.version) == ("roam-code", version)
+                    assert "roam_search_symbol" in {tool.name for tool in (await session.list_tools()).tools}
+
+    asyncio.run(connect())
+
+
+def test_registry_description_fits_the_declared_schema() -> None:
+    """The 2025-12-11 MCP server schema limits the description to 100 characters."""
+    server = _json("server.json")
+    assert server["description"].strip()
+    assert len(server["description"]) <= 100
 
 
 def test_readme_carries_the_registry_ownership_token() -> None:

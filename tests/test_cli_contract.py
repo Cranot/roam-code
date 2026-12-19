@@ -446,6 +446,80 @@ def test_explain_command_table_scan_ignores_docstrings_and_comments(tmp_path):
     assert _scan_module_for_tables(module_path) == ["files", "symbols"]
 
 
+def test_explain_command_tracks_static_sql_around_interpolation(tmp_path):
+    from roam.commands.cmd_explain_command import _scan_module_for_tables
+
+    path = tmp_path / "consumer.py"
+    path.write_text(
+        '"""SELECT * FROM example"""\n'
+        'help = "Delete the index DB and rebuild from scratch"\n'
+        'tip = "Update CODEOWNERS from the results"\n'
+        'q = f"SELECT {metric}, {version_col} FROM Snapshots ORDER BY timestamp DESC"\n'
+        'rows = db.execute("SELECT \'JOIN ghost\' FROM main.\\"Files\\" f, [edges] e WHERE e.id=f.id")\n'
+        'sql = "WITH picked AS (SELECT id FROM symbols) SELECT * FROM picked JOIN refs USING(id)"\n'
+        'db.execute(f"SELECT * FROM cache_{year} JOIN {table} AS x ON x.id=1")\n'
+        'db.execute("INSERT OR REPLACE INTO cache SELECT * FROM results -- JOIN unused")\n',
+        encoding="utf-8",
+    )
+    assert _scan_module_for_tables(path) == ["cache", "edges", "main.files", "refs", "results", "snapshots", "symbols"]
+
+
+def test_explain_command_separates_sql_from_cli_help(cli_runner, empty_dir):
+    for name in ("fitness", "forecast", "reset"):
+        result = cli_runner.invoke(cli, ["--json", "explain-command", name])
+        assert result.exit_code == 0, result.output
+        data = _parse_json_strict(result, f"explain-command {name} --json")
+        tables = data["command_info"]["db_tables_referenced"]
+        if name == "reset":
+            assert "scratch" not in tables
+        else:
+            assert "snapshots" in tables
+
+
+def test_explain_command_keeps_cte_column_lists_local(tmp_path):
+    from roam.commands.cmd_explain_command import _scan_module_for_tables
+
+    path = tmp_path / "consumer.py"
+    path.write_text(
+        'q = f"WITH requested(src, dst) AS (VALUES {values}), chosen AS (SELECT * FROM requested) "\n'
+        'q2 = f"WITH requested(src, dst) AS (VALUES {values}) SELECT * FROM requested JOIN edges ON src=1"\n'
+        'q3 = "SELECT * FROM cache_" + suffix\n'
+        'q4 = "SELECT * FROM main.%%s" % table\n',
+        encoding="utf-8",
+    )
+    assert _scan_module_for_tables(path) == ["edges"]
+
+
+def test_explain_command_reports_unavailable_sql_read(cli_runner, empty_dir, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from roam.commands import cmd_explain_command
+
+    module_path = tmp_path / "broken.py"
+    module_path.write_text("def unsupported(:", encoding="utf-8")
+    monkeypatch.setattr(cmd_explain_command, "inspect", SimpleNamespace(getfile=lambda _: str(module_path)))
+    result = cli_runner.invoke(cli, ["--json", "explain-command", "reset"])
+    data = _parse_json_strict(result, "explain-command reset --json")
+    assert data["summary"]["partial_success"] and data["summary"]["state"] == "degraded"
+    assert data["command_info"]["db_table_scan"]["status"] == "unavailable"
+    assert "partially" in data["summary"]["verdict"]
+
+
+def test_explain_command_keeps_static_tables_before_dynamic_filter(tmp_path):
+    from roam.commands.cmd_explain_command import _scan_module_for_tables
+
+    path = tmp_path / "consumer.py"
+    path.write_text(
+        'filtered = "SELECT * FROM symbols WHERE id NOT IN (SELECT target_id FROM edges) " + exclude_sql\n'
+        'joined = "SELECT * FROM files " + condition\n'
+        'other = f"SELECT * FROM snapshots {condition}"\n'
+        'broken = "SELECT * FROM unrelated_" + year\n'
+        'nested = "SELECT " + names + " FROM results"\n',
+        encoding="utf-8",
+    )
+    assert _scan_module_for_tables(path) == ["edges", "files", "results", "snapshots", "symbols"]
+
+
 def test_explain_command_complexity_tables_are_sql_tables(cli_runner, empty_dir):
     """Complexity command metadata should not include prose false positives."""
     result = cli_runner.invoke(cli, ["--json", "explain-command", "complexity"])

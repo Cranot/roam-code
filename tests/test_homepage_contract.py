@@ -180,7 +180,8 @@ def test_homepage_leads_with_agent_workflow_and_setup(page):
     hero_text = normalized(hero.text()).lower()
     assert "coding agents" in hero_text
     assert "free static checks" in hero_text
-    assert "agent" in normalized(next(hero.find("h1")).text()).lower()
+    lede = next(n for n in hero.find("p") if n.attrs.get("class") == "home-lede")
+    assert "agent" in normalized(lede.text()).lower()
     primary_action = next(link for link in hero.find("a") if link.attrs.get("class") == "home-button")
     assert "agent" in primary_action.text().lower()
     assert primary_action.attrs["href"] == "#install"
@@ -216,7 +217,8 @@ def test_homepage_hero_shows_one_real_atlas_with_native_fallback_and_full_page_l
 
 def test_homepage_preserves_the_illustrative_example_below_the_real_atlas(page):
     hero = next(page.root.find("header"))
-    assert "four-function fixture" in normalized(hero.text())
+    checkout = next(node for node in page.elements if "home-example-section" in node.attrs.get("class", "").split())
+    assert "four-function fixture" in normalized(checkout.text())
     atlas = next(node for node in hero.find("figure") if "home-hero-atlas" in node.attrs.get("class", ""))
     assert "calculate_total" not in atlas.text(), "Keep the real checkout result distinct from the Roam import map"
     example = next(node for node in page.root.find("figure") if node.attrs.get("class") == "home-map")
@@ -262,10 +264,13 @@ def test_homepage_opening_keeps_agent_purpose_mechanism_and_cost_boundary(page):
     # one use; requiring that exact headline hid navigation and quality work.
     hero = next(page.root.find("header"))
     headline = normalized(next(hero.find("h1")).text()).lower()
-    assert "agent" in headline
+    eyebrow = next(node for node in hero.find("p") if node.attrs.get("class") == "home-eyebrow")
+    assert "coding agents" in normalized(eyebrow.text()).lower()
+    assert "change" in headline and "stay true" in headline
     opening = next(node for node in hero.find("div") if node.attrs.get("class") == "home-intro")
     text = normalized(opening.text()).lower()
-    assert all(word in text for word in ("files", "functions", "connections", "query"))
+    assert all(word in text for word in ("local checks", "code index", "trace", "saved results"))
+    assert "your tests run both versions" in text and "field by field" in text
     assert "free static checks" in text
     assert "model usage is separate" in text
     assert "could affect" in text, "Static connections are not a complete runtime prediction"
@@ -290,7 +295,7 @@ def test_homepage_shows_algorithm_alternatives_beyond_navigation(page):
     assert "restart the server" in normalized(algorithm.text())
     metadata = {node.attrs.get("name", node.attrs.get("property")): node.attrs for node in page.root.find("meta")}
     for key in ("description", "og:description", "twitter:description"):
-        assert all(term in metadata[key]["content"] for term in ("patterns", "alternatives", "catalog"))
+        assert all(term in metadata[key]["content"] for term in ("dependencies", "algorithm", "saved test results"))
 
 
 def test_homepage_algorithm_summary_names_the_source_of_alternatives(page):
@@ -303,10 +308,13 @@ def test_homepage_algorithm_summary_names_the_source_of_alternatives(page):
         if script.attrs.get("type") == "application/ld+json"
         and json.loads(script.text())["@type"] == "SoftwareApplication"
     )
-    for text in (normalized(lede.text()), software["description"]):
-        assert all(term in text for term in ("patterns", "alternatives", "catalog"))
+    assert all(term in normalized(lede.text()) for term in ("algorithm catalog", "alternatives"))
+    assert all(
+        term in software["description"] for term in ("files", "functions", "patterns", "alternatives", "catalog")
+    )
     algorithm = next(node for node in page.elements if node.attrs.get("id") == "compiler")
     text = normalized(algorithm.text()).lower()
+    assert all(term in text for term in ("patterns", "alternatives", "algorithm catalog"))
     assert "keep the existing code" in text, "Comparing alternatives need not result in a rewrite"
 
 

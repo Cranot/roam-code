@@ -3535,6 +3535,34 @@ footer a { color: #fff; }
   .route-check { background:#e1f4ec; border-radius:.6rem; padding:1.2rem; margin-block:1.25rem; }
   .route-check summary { font-weight:600; cursor:pointer; }
   .route-check p { margin-block:1rem; }
+  .docs-page .rollout-paths {
+    display:grid;
+    grid-template-columns:repeat(auto-fit,minmax(min(100%,17rem),1fr));
+    gap:.75rem;
+    margin:1.5rem 0;
+  }
+  .rollout-paths > div {
+    padding:1.3rem;
+    color:#f3fff7;
+    background:#102827;
+    border-radius:.65rem;
+    counter-reset:step;
+  }
+  .rollout-paths dt { font-weight:600; color:#b4ff80; margin-bottom:.6rem; }
+  .rollout-paths dd {
+    display:flex;
+    align-items:baseline;
+    gap:.8rem;
+    margin:0;
+    padding:.6rem 0;
+    border-top:1px solid #42605a;
+  }
+  .rollout-paths dd::before {
+    counter-increment:step;
+    content:counter(step,decimal-leading-zero);
+    color:#7de0ce;
+    font:500 .9rem var(--font-mono);
+  }
 }
 @media screen and (max-width: 56rem) {
   .route-hero .hero-inner { grid-template-columns:minmax(0,1fr); max-width:42rem; }
@@ -3575,6 +3603,28 @@ footer a { color: #fff; }
 .route-intro .compare-links { display:flex; flex-wrap:wrap; gap:.75rem 1rem; align-items:center; }
 .route-intro .compare-links .btn-primary { flex-basis:100%; max-width:100%; }
 .route-intro .compare-links a:not(.btn-primary) { font-size:.95rem; text-decoration:underline; text-underline-offset:.2em; }
+
+.stock-lab { color:var(--ink); background:var(--bg); }
+.stock-lab .eyebrow, .stock-lab a { color:#006450; }
+.stock-lab p { margin-top:1rem; }
+.stock-lab .lookup-console { color:#effff9; }
+.stock-lab .lookup-console p { color:#c8dfd9; }
+.stock-lab .lookup-console strong { color:white; }
+.stock-lab .lookup-picker { grid-template-columns:repeat(3,minmax(0,1fr)); }
+.stock-lab .lookup-replay { border-color:#90b3a9; }
+.stock-lab .lookup-replay > p { margin:0; }
+#supplier-check { grid-column:1/-1; }
+.stock-lab a { text-decoration:underline; text-underline-offset:.2em; }
+.stock-lab :is(a,summary):focus-visible { outline:3px solid #006450; outline-offset:.28rem; }
+#uvx-mcp pre { background:#102f2c; padding:1rem; border-radius:.5rem; white-space:pre-wrap; overflow-wrap:anywhere; }
+#uvx-mcp pre code { color:#effff9; background:none; padding:0; white-space:inherit; }
+@media (max-width:36rem) {
+  .stock-lab .lookup-picker label { flex-direction:column; gap:.3rem; }
+  .stock-lab .lookup-readout dd { font-size:1.04rem; }
+}
+@media print {
+  .stock-lab, .stock-lab *, #uvx-mcp pre, #uvx-mcp pre code { color:black !important; background:white !important; box-shadow:none !important; }
+}
 
 /* A fixed checkout example. Without :has() all four worked cases remain visible. */
 .lookup-lab { color:#effff9; background:#0a201f; }
@@ -3617,6 +3667,9 @@ footer a { color: #fff; }
   @media screen {
     .lookup-console fieldset { display:block; }
     .lookup-readout > div { display:none; }
+    .stock-lab:has([value="3"]:checked) [data-stock="3"],
+    .stock-lab:has([value="1"]:checked) [data-stock="1"],
+    .stock-lab:has([value="0"]:checked) [data-stock="0"],
     .lookup-console:has([value="single"]:checked) [data-lookup="single"],
     .lookup-console:has([value="duplicate"]:checked) [data-lookup="duplicate"],
     .lookup-console:has([value="reverse"]:checked) [data-lookup="reverse"],

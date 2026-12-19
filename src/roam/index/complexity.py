@@ -544,6 +544,7 @@ _SUBSCRIPT_NODES = {
     "index_expression",
     "element_access_expression",
     "bracket_access",
+    "array_access",  # Java arrays
 }
 
 # Comparison operator tokens. ``===`` / ``!==`` are PHP/JS strict-
@@ -641,13 +642,9 @@ class _MathSignalState:
     loop_lookup_calls: list[str] = field(default_factory=list)
     front_ops_in_loop: bool = False
     loop_bound_small: bool = False
-    # Discriminator for the nested-lookup detector: True iff some loop
-    # body contains an `if` whose condition is an equality comparing two
-    # DIFFERENT per-iteration variables and whose then-branch contains a
-    # write (assignment or call) that references at least one of those
-    # variables. This is the structural fingerprint of an O(n*m) hash-
-    # joinable lookup; streaming-output and matrix-traversal patterns
-    # never match. See `detect_nested_lookup` for usage.
+    # A nested loop contains an equality on distinct loop-bound names,
+    # with a dependent assignment or call. This is a review candidate.
+    # The names may still come from the same loop or alias each other.
     loop_eq_with_dependent_write: bool = False
 
 
@@ -933,13 +930,9 @@ def _record_node_signals(
     """Record algorithmic signals for one non-loop, non-function node."""
     if loop_depth > 0:
         _record_loop_node(node, source, loop_vars, string_vars, state)
-        # Nested-lookup discriminator: when we see an ``if`` inside a
-        # loop body, check whether its condition compares two
-        # different loop iter vars for equality and whether the
-        # then-branch writes to one of them. This is the structural
-        # tell that separates a real hash-joinable lookup from a
-        # streaming-output O(n*m) (e.g. CSV row*col emission).
-        if ntype == "if_statement" and not state.loop_eq_with_dependent_write:
+        # Require the gate inside a nested loop. A decision after a cursor
+        # walk belongs to the outer iteration alone, even if it writes a result.
+        if loop_depth >= 2 and ntype == "if_statement" and not state.loop_eq_with_dependent_write:
             _check_equality_with_dependent_write(node, source, loop_vars, state)
     if loop_depth == 0 and ntype in ("call_expression", "call"):
         _record_self_call(node, source, state)
@@ -1210,8 +1203,13 @@ def _extract_loop_vars(loop_node, source: bytes) -> set[str]:
     """
     result: set[str] = set()
     for child in loop_node.children:
-        # Python: for x in ..., Go: for i, v := range ...
-        if child.type in ("identifier",):
+        # Go binds the left side only. A range without an assignment
+        # has no left field, and the blank identifier has no value.
+        if child.type == "range_clause":
+            left = child.child_by_field_name("left")
+            if left is not None:
+                result.update(_extract_pattern_list_vars(left, source) - {"_"})
+        elif child.type == "identifier":
             result.update(_extract_identifier_var(child, source))
         # PHP: foreach ($templates as $t) — the iter var is a
         # variable_name whose `name` field is the bare identifier.
@@ -1319,12 +1317,14 @@ def _call_arg_texts(call_node, source: bytes) -> list[str]:
 # distinguish a real lookup pattern from streaming output.
 _WRITE_NODES = {
     "assignment",
+    "assignment_statement",  # Go
     "assignment_expression",
     "augmented_assignment",
 }
 _CALL_NODES = {"call", "call_expression"}
-# Equality operator tokens. PHP includes the strict variants ``===``/``!==``.
-_EQ_OPS = {"==", "===", "!=", "!==", "<>", "eq", "ne", "is", "is not"}
+# Inequality can emit almost every pair. A hash lookup for equal keys
+# would answer a different question. Keep the general comparison signal.
+_EQ_OPS = {"==", "===", "eq", "is"}
 
 
 def _equality_operands(cmp_node, source: bytes):
@@ -1334,17 +1334,17 @@ def _equality_operands(cmp_node, source: bytes):
     ntype = cmp_node.type
     if ntype not in ("binary_expression", "comparison_operator"):
         return None
-    named = [c for c in cmp_node.children if c.is_named]
+    # Tree-sitter includes comments as named extra children between operands.
+    children = [c for c in cmp_node.children if not c.is_extra]
+    named = [c for c in children if c.is_named]
     # Find the operator token among the unnamed children.
     op_tokens = [
-        source[c.start_byte : c.end_byte].decode("utf-8", errors="replace") for c in cmp_node.children if not c.is_named
+        source[c.start_byte : c.end_byte].decode("utf-8", errors="replace") for c in children if not c.is_named
     ]
-    has_eq = any(t in _EQ_OPS for t in op_tokens)
-    if not has_eq:
+    # In a chained comparison the first and last names need never match.
+    if len(named) != 2 or len(op_tokens) != 1 or op_tokens[0] not in _EQ_OPS:
         return None
-    if len(named) < 2:
-        return None
-    return named[0], named[-1]
+    return named[0], named[1]
 
 
 def _root_var_name(node, source: bytes) -> str:

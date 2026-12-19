@@ -142,6 +142,11 @@ def _save_baseline(path: Path, bundle: dict) -> None:
     path.write_text(_json.dumps(out, indent=2), encoding="utf-8")
 
 
+def _risk_text(summary: dict) -> str:
+    score = summary.get("pr_risk_score", summary.get("blast_radius"))
+    return f"{score}/100" if score is not None else "unavailable"
+
+
 def _compute_drift(current: dict, baseline: dict | None) -> dict | None:
     """Compute deltas between current envelope and baseline envelope.
 
@@ -162,7 +167,12 @@ def _compute_drift(current: dict, baseline: dict | None) -> dict | None:
     def _pair(key: str) -> tuple[int, int]:
         return int(cur_summary.get(key) or 0), int(base_summary.get(key) or 0)
 
-    blast_now, blast_before = _pair("blast_radius")
+    # Legacy envelopes stored the composite under blast_radius. A missing
+    # measurement cannot establish improvement or regression in that score.
+    def risk_value(summary):
+        return summary.get("pr_risk_score", summary.get("blast_radius"))
+
+    blast_now, blast_before = risk_value(cur_summary), risk_value(base_summary)
     ai_now, ai_before = _pair("ai_likelihood")
 
     cur_violations = current.get("rule_violations") or []
@@ -179,14 +189,15 @@ def _compute_drift(current: dict, baseline: dict | None) -> dict | None:
     new_violations = [v for v in cur_violations if _vkey(v) in new_keys]
     resolved_violations = [v for v in base_violations if _vkey(v) in resolved_keys]
 
-    blast_delta = blast_now - blast_before
+    blast_delta = int(blast_now) - int(blast_before) if blast_now is not None and blast_before is not None else None
     ai_delta = ai_now - ai_before
     new_count = len(new_violations)
     resolved_count = len(resolved_violations)
 
-    regression = blast_delta > 0 or ai_delta > 0 or new_count > 0
-    improvement = (blast_delta < 0 and ai_delta <= 0 and new_count == 0 and resolved_count > 0) or (
-        blast_delta <= 0 and ai_delta < 0 and new_count == 0
+    regression = (blast_delta is not None and blast_delta > 0) or ai_delta > 0 or new_count > 0
+    improvement = blast_delta is not None and (
+        (blast_delta < 0 and ai_delta <= 0 and new_count == 0 and resolved_count > 0)
+        or (blast_delta <= 0 and ai_delta < 0 and new_count == 0)
     )
 
     # B6 (C.1.ll) — per-rule drift breakdown.
@@ -1178,13 +1189,9 @@ def _concern_high_blast(blast_radius: int) -> dict | None:
     if blast_radius < 60:
         return None
     return {
-        "concern": "high blast radius",
+        "concern": "high pr-risk score",
         "score": blast_radius,
-        "evidence": (
-            f"pr-risk composite scored {blast_radius}/100 — the change touches "
-            f"high fan-in or high-churn files. Changes at this radius tend to "
-            f"trigger cross-team coordination."
-        ),
+        "evidence": f"pr-risk scored {blast_radius}/100. Check the score breakdown and affected files.",
     }
 
 
@@ -1465,6 +1472,24 @@ def _inspect_prep_subcommand_failures(prep_payload: dict) -> tuple[list[str], st
                     f"{step_name}: {step_summary.get('verdict') or step_summary.get('state')}"
                 )
 
+    # pr-prep also validates the metrics it receives. A structured but
+    # incomplete step can have no error object for the loop above to see.
+    prep_summary = prep_payload.get("summary") or {}
+    for step in prep_summary.get("failed_subcommands") or []:
+        name = "pr_risk" if step == "pr-risk" else step
+        child = prep_payload.get(name) or {}
+        if name == "pr_risk" and child.get("skipped"):
+            # External patches deliberately have no local Git score.
+            continue
+        if (
+            name == "critique"
+            and (prep_payload.get("pr_risk") or {}).get("skipped")
+            and _critique_partial_is_benign(child.get("summary") or {})
+        ):
+            continue
+        if name not in failed:
+            failed.append(name)
+
     if diff_failed:
         return failed, "diff_failed", f"diff step failed: {diff_reason}".strip()
 
@@ -1501,9 +1526,11 @@ def _determine_verdict(
     if block_rules:
         block_reasons.append(f"{len(block_rules)} BLOCK-severity rule violation(s)")
     if blast_radius >= block_threshold:
-        block_reasons.append(f"blast radius {blast_radius} ≥ threshold {block_threshold}")
+        block_reasons.append(f"pr-risk score {blast_radius}/100 ≥ threshold {block_threshold}")
     if ai_likelihood >= 90 and blast_radius >= 60:
-        block_reasons.append(f"high AI-likelihood ({ai_likelihood}) combined with high blast radius ({blast_radius})")
+        block_reasons.append(
+            f"high AI-likelihood ({ai_likelihood}) combined with high pr-risk score ({blast_radius}/100)"
+        )
     if block_reasons:
         return "BLOCK", block_reasons
 
@@ -1516,7 +1543,7 @@ def _determine_verdict(
     if warn_rules:
         review_reasons.append(f"{len(warn_rules)} WARN-severity rule violation(s)")
     if blast_radius >= 60:
-        review_reasons.append(f"blast radius {blast_radius} ≥ 60")
+        review_reasons.append(f"pr-risk score {blast_radius}/100 ≥ 60")
     if ai_likelihood >= 70:
         review_reasons.append(f"AI-likelihood {ai_likelihood} ≥ 70")
     if review_reasons:
@@ -1625,7 +1652,7 @@ def _serve_from_cache(
         click.echo(to_json(pr_analyze_cached_envelope))
     elif quiet:
         click.echo(
-            f"VERDICT: {s.get('verdict', '?')} (cached, blast {s.get('blast_radius', '?')}, "
+            f"VERDICT: {s.get('verdict', '?')} (cached, pr-risk {_risk_text(s)}, "
             f"ai {s.get('ai_likelihood', '?')}, rules {s.get('rule_violations', 0)})"
         )
     else:
@@ -1657,10 +1684,12 @@ def _apply_drift(
     if not drift:
         return verdict, reasons
     bundle["drift"] = drift
+    delta = drift["blast_radius_delta"]
     if drift["regression"] and verdict == "SAFE":
         verdict = "REVIEW"
+        risk_change = f"{delta:+d}" if delta is not None else "unavailable"
         reasons.append(
-            f"Drift regression vs baseline: blast {drift['blast_radius_delta']:+d}, "
+            f"Drift regression vs baseline: pr-risk {risk_change}, "
             f"ai {drift['ai_likelihood_delta']:+d}, +{drift['new_violation_count']} violations"
         )
         bundle["summary"]["verdict"] = verdict
@@ -1668,7 +1697,7 @@ def _apply_drift(
     elif (
         drift["regression"]
         and verdict == "REVIEW"
-        and (drift["blast_radius_delta"] >= 20 or drift["new_violation_count"] >= 3)
+        and ((delta is not None and delta >= 20) or drift["new_violation_count"] >= 3)
     ):
         verdict = "BLOCK"
         reasons.append("Drift regression severe enough to escalate REVIEW → BLOCK")
@@ -2070,11 +2099,11 @@ def _emit_batch(
         if cache and per_file:
             click.echo(f"  cache hits:      {cache_hits}/{len(per_file)} ({summary['cache_hit_rate']:.0%})")
         click.echo()
-        click.echo(f"{'File':<40}  {'Verdict':<12}  {'Blast':>5}  {'AI':>5}  {'Rules':>5}")
+        click.echo(f"{'File':<40}  {'Verdict':<12}  {'Risk':>5}  {'AI':>5}  {'Rules':>5}")
         click.echo("-" * 80)
         for row in per_file:
             v = row.get("verdict", "?")
-            b = row.get("blast_radius", "?")
+            b = row.get("blast_radius") if row.get("blast_radius") is not None else "?"
             a = row.get("ai_likelihood", "?")
             r = row.get("rule_violations", "?")
             err = row.get("error", "")
@@ -2592,14 +2621,10 @@ def pr_analyze_command(
     if prep_state == "no_changes":
         verdict = "NOCHANGES"
         reasons = [prep_state_reason or "no changes to analyze"]
-    elif prep_state in ("diff_failed", "url_invalid", "fetch_failed"):
-        # Promote to at least REVIEW so the failure surfaces to humans.
+    elif prep_state in ("diff_failed", "url_invalid", "fetch_failed", "subcommand_failed"):
         if verdict in ("SAFE", "INTENTIONAL"):
             verdict = "REVIEW"
-        reasons = [prep_state_reason] + list(reasons)
-    elif prep_state == "subcommand_failed":
-        if verdict in ("SAFE", "INTENTIONAL"):
-            verdict = "REVIEW"
+            reasons = []
         reasons = [prep_state_reason] + list(reasons)
 
     reviewers_payload: dict | None = None
@@ -2640,7 +2665,11 @@ def pr_analyze_command(
 
     bundle_summary: dict = {
         "verdict": verdict,
-        "blast_radius": blast_radius,
+        # Legacy consumers treat blast_radius as the composite score.
+        "blast_radius": summary.get("pr_risk_score"),
+        "blast_radius_definition": "pr_risk_score_0_to_100",
+        "pr_risk_score": summary.get("pr_risk_score"),
+        "blast_radius_pct": (prep_payload.get("pr_risk") or {}).get("blast_radius_pct"),
         "ai_likelihood": ai["score"],
         "rule_violations": len(rule_violations),
         "high_severity_critique": high_severity,
@@ -2924,12 +2953,16 @@ def pr_analyze_command(
     elif quiet:
         echo_text_warnings(list(_w607aa_warnings_out) + list(_w607by_warnings_out))
         # CI-friendly mode: 1-line summary + reason if any. No tables, no breakdowns.
-        click.echo(f"VERDICT: {verdict} (blast {blast_radius}, ai {ai['score']}, rules {len(rule_violations)})")
+        click.echo(
+            f"VERDICT: {verdict} (pr-risk {_risk_text(bundle_summary)}, ai {ai['score']}, rules {len(rule_violations)})"
+        )
     else:
         echo_text_warnings(list(_w607aa_warnings_out) + list(_w607by_warnings_out))
         click.echo(f"VERDICT: {verdict}")
         click.echo()
-        click.echo(f"  blast radius:    {blast_radius}/100")
+        click.echo(f"  pr-risk:         {_risk_text(bundle_summary)}")
+        if bundle_summary["blast_radius_pct"] is not None:
+            click.echo(f"  blast radius:    {bundle_summary['blast_radius_pct']}%")
         click.echo(f"  ai-likelihood:   {ai['score']}/100")
         click.echo(f"  rule violations: {len(rule_violations)}")
         click.echo(f"  critique high:   {high_severity}")

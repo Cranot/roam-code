@@ -15,7 +15,7 @@ import click
 
 from roam.capability import roam_capability
 from roam.commands.resolve import ensure_index
-from roam.db.connection import open_db
+from roam.db.connection import batched_in, find_project_root, open_db
 from roam.output._severity import severity_to_confidence_level
 from roam.output.confidence import (
     confidence_distribution,
@@ -34,7 +34,7 @@ from roam.output.metric_definitions import COGNITIVE_COMPLEXITY_DEFINITION
 # row's ``claim`` and confidence tier are derived from.
 COMPLEXITY_DETECTOR_VERSION: str = "1.1.0"
 
-# Registry-emit threshold: only symbols with cognitive_complexity >= 15
+# Registry-emit threshold: only symbols with cognitive_complexity > 15
 # are emitted as findings. This mirrors the existing ``_severity``
 # cutoff: 15 is the floor for ``high`` severity (refactor-target tier
 # in the canonical W547 lowercase vocabulary; W761 migrated this
@@ -79,7 +79,7 @@ def _emit_complexity_findings(conn, rows) -> None:
     )
 
     rows = list(rows)
-    fix_hints = _complexity_fix_hints(rows, threshold=COMPLEXITY_FINDING_THRESHOLD)
+    _, fix_hints = _complexity_hints(rows)
     for r in rows:
         symbol_id = r["symbol_id"]
         if symbol_id is None:
@@ -192,6 +192,28 @@ def _complexity_to_sarif_payload(symbols, *, threshold, warnings):
     return write_sarif(sarif)
 
 
+def _metric_scope(target, threshold):
+    """Match literal path or name fragments consistently across ranking modes."""
+    conditions = []
+    params = []
+    if target:
+        escaped = target.replace("!", "!!").replace("%", "!%").replace("_", "!_")
+        fields = ("f.path", "s.name", "s.qualified_name")
+        conditions.append("(" + " OR ".join(f"{key} LIKE ? ESCAPE '!'" for key in fields) + ")")
+        params.extend([f"%{escaped}%"] * len(fields))
+    if threshold is not None:
+        conditions.append("sm.cognitive_complexity >= ?")
+        params.append(threshold)
+    return " AND ".join(conditions) or "1=1", params
+
+
+# Match whole wrapper names. Roam itself has real work in
+# _scan_file_imports and _sort_by_importance that a substring would hide.
+_IMPORT_WRAPPERS = frozenset(
+    {"import", "importBridge", "importDefault", "importStar", "interopRequireDefault", "interopRequireWildcard"}
+)
+
+
 def _apply_role_filters(
     rows,
     *,
@@ -207,20 +229,41 @@ def _apply_role_filters(
     independent and degrade together -- a failure in one is a substrate-
     layer failure for the whole filter stage).
     """
-    out = list(rows)
+    out = rows
     if not include_tooling:
         from roam.output.file_role_hints import is_excluded_path
 
-        out = [r for r in out if not is_excluded_path(r["file_path"])]
+        paths = {r["file_path"] for r in out}
+        excluded = {path for path in paths if is_excluded_path(path)}
+        out = [r for r in out if r["file_path"] not in excluded]
     if no_framework:
         from roam.commands.cmd_health import _FRAMEWORK_NAMES
 
         out = [r for r in out if (r["name"] or "") not in _FRAMEWORK_NAMES]
     if no_imports:
         out = [
-            r for r in out if r["kind"] not in {"import", "module_import"} and "import" not in (r["name"] or "").lower()
+            r
+            for r in out
+            if r["kind"] not in {"import", "module_import"} and (r["name"] or "").lstrip("_") not in _IMPORT_WRAPPERS
         ]
     return out
+
+
+def _load_ranked_metrics(conn, selected):
+    """Hydrate just the display slice and restore rank order across SQL batches."""
+    ids = [row["symbol_id"] for row in selected]
+    details = batched_in(
+        conn,
+        """SELECT sm.*, s.name, s.qualified_name, s.kind,
+                  s.line_start, s.line_end, f.path as file_path
+           FROM symbol_metrics sm
+           JOIN symbols s ON sm.symbol_id = s.id
+           JOIN files f ON s.file_id = f.id
+           WHERE sm.symbol_id IN ({ph})""",
+        ids,
+    )
+    by_id = {row["symbol_id"]: row for row in details}
+    return [by_id[symbol_id] for symbol_id in ids]
 
 
 def _severity(score: float) -> str:
@@ -301,8 +344,8 @@ def _severity_icon(sev: str) -> str:
     "-n",
     "limit",
     default=20,
-    type=int,
-    help="Number of results to show (alias: --limit, -n)",
+    type=click.IntRange(min=1),
+    help="Show up to N symbols or files. In --by-file text also limit each file to N symbol details.",
 )
 @click.option(
     "--threshold",
@@ -314,7 +357,7 @@ def _severity_icon(sev: str) -> str:
 @click.option(
     "--by-file",
     is_flag=True,
-    help="Group results by file and show per-file summary",
+    help="Rank files by total complexity of all matching symbols before applying --top.",
 )
 @click.option(
     "--bumpy-road",
@@ -340,7 +383,7 @@ def _severity_icon(sev: str) -> str:
 @click.option(
     "--no-imports",
     is_flag=True,
-    help="Filter import/interop wrapper symbols from rankings",
+    help="Exclude import symbols and recognized import/interop wrappers from rankings.",
 )
 @click.option(
     "--persist",
@@ -348,12 +391,12 @@ def _severity_icon(sev: str) -> str:
     is_flag=True,
     default=False,
     help=(
-        "Mirror complexity hotspots (cognitive_complexity >= 15) into the "
+        "Mirror complexity hotspots (cognitive_complexity > 15) into the "
         "central findings registry — visible via "
         "``roam findings list --detector complexity``. The detector-specific "
         "output is unchanged; the registry rows are the denormalised "
         "cross-detector surface. Persisted rows ignore --top/-n display "
-        "limits — all HIGH/CRITICAL symbols are written so re-running with "
+        "limits — all symbols above 15 are written so re-running with "
         "a smaller --top doesn't truncate the registry."
     ),
 )
@@ -380,6 +423,7 @@ def complexity(
     estimates remediation effort), this command ranks individual symbols by
     cognitive complexity.
 
+    TARGET matches a literal substring of a file path or a symbol name.
     Ranks symbols by a multi-factor complexity score that accounts for
     nesting depth, boolean operators, callback depth, and control-flow
     breaks. Use --bumpy-road to find files where many functions are
@@ -424,10 +468,10 @@ def complexity(
     # The substrate boundaries we wrap:
     #
     #   * query_symbol_metrics       -- main symbol_metrics JOIN with WHERE/
-    #                                   ORDER/LIMIT for the ranking
+    #                                   ORDER for the ranking and display hydration
     #   * apply_filters              -- in-Python role-filter chain (tooling,
     #                                   framework, imports)
-    #   * compute_distribution_stats -- the full-table cognitive_complexity
+    #   * compute_distribution_stats -- the scoped cognitive_complexity
     #                                   scan used for avg/p90/critical/high
     #   * classify_severity          -- the wrap_findings + confidence
     #                                   distribution layer
@@ -506,54 +550,39 @@ def complexity(
                 json_mode,
                 limit,
                 threshold,
+                target=target,
                 include_tooling=include_tooling,
                 no_framework=no_framework,
                 no_imports=no_imports,
             )
             return
 
-        # Build query
-        where_parts = []
-        params = []
+        where_clause, params = _metric_scope(target, threshold)
 
-        if target:
-            # Filter by file path or symbol name
-            where_parts.append("(f.path LIKE ? OR s.name LIKE ? OR s.qualified_name LIKE ?)")
-            pattern = f"%{target}%"
-            params.extend([pattern, pattern, pattern])
-
-        if threshold is not None:
-            where_parts.append("sm.cognitive_complexity >= ?")
-            params.append(threshold)
-
-        where_clause = " AND ".join(where_parts) if where_parts else "1=1"
-
-        # Pull more rows than ``limit`` when default-excluding tooling
-        # so the displayed top-N still has the requested count after
-        # filtering. 5x is comfortable for typical exclusion shares.
-        fetch_limit = limit * 5 if not include_tooling else limit
+        # Filter the complete ranking once. A fixed overfetch can miss every
+        # eligible symbol, and unfiltered scores describe a different population.
+        # Fetch wide symbol metrics only for the final display slice.
+        group_files = by_file and not sarif_mode
+        fields = ["sm.symbol_id", "sm.cognitive_complexity"]
+        if group_files or not include_tooling:
+            fields.append("f.path AS file_path")
+        if no_framework or no_imports or (group_files and not json_mode):
+            fields.append("s.name")
+        if no_imports:
+            fields.append("s.kind")
         rows = _run_check_bj(
             "query_symbol_metrics",
             lambda: conn.execute(
-                f"""SELECT sm.*, s.name, s.qualified_name, s.kind,
-                           s.line_start, s.line_end, f.path as file_path
+                f"""SELECT {", ".join(fields)}
                     FROM symbol_metrics sm
                     JOIN symbols s ON sm.symbol_id = s.id
                     JOIN files f ON s.file_id = f.id
                     WHERE {where_clause}
-                    ORDER BY sm.cognitive_complexity DESC
-                    LIMIT ?""",
-                params + [fetch_limit],
+                    ORDER BY sm.cognitive_complexity DESC, sm.symbol_id""",
+                params,
             ).fetchall(),
             default=[],
         )
-        if rows is None:
-            rows = []
-        # Cap-as-census (finding #62): the ranking fetch is itself bounded
-        # by ``fetch_limit`` — when it fills up, the qualifying population
-        # extends beyond anything measured here.
-        _fetch_hit = fetch_limit > 0 and len(rows) >= fetch_limit
-
         rows = _run_check_bj(
             "apply_filters",
             _apply_role_filters,
@@ -597,13 +626,10 @@ def complexity(
             except Exception as _emit_exc:  # noqa: BLE001 -- W607-BJ disclosure
                 _w607bj_warnings_out.append(f"complexity_emit_findings_failed:{type(_emit_exc).__name__}:{_emit_exc}")
 
-        # Cap-as-census (finding #62): record the post-filter, pre-cap row
-        # count BEFORE the display slice so the SARIF channel can disclose
-        # its own cap. When ``_fetch_hit`` is set the true qualifying
-        # population may be larger still, so the disclosure says "N+"
-        # rather than claiming an exact denominator it never measured.
-        total_rows_full = len(rows)
-        rows = rows[:limit]
+        ranked = rows
+        total_rows_full = len(ranked)
+        if not group_files:
+            rows = _run_check_bj("query_symbol_metrics", _load_ranked_metrics, conn, ranked[:limit], default=[])
         rows_truncated = total_rows_full > len(rows)
 
         # W607-BJ: merge substrate-CALL markers into the top-level
@@ -695,9 +721,8 @@ def complexity(
             # the document — disclose the cap and the pre-cap denominator
             # in the document itself (via toolExecutionNotifications).
             if rows_truncated:
-                _denominator = f"{total_rows_full}{'+' if _fetch_hit else ''}"
                 _all_w = [
-                    f"SARIF results truncated to top {len(rows)} of {_denominator} "
+                    f"SARIF results truncated to top {len(rows)} of {total_rows_full} "
                     f"qualifying symbols — pass -n larger to see more"
                 ] + _all_w
             _sarif_payload = _run_check_bj(
@@ -733,46 +758,19 @@ def complexity(
             return
 
         if by_file:
-            _by_file_output(conn, rows, json_mode, warnings=_merged_warnings())
+            _by_file_output(ranked, json_mode, limit=limit, warnings=_merged_warnings())
             return
 
         # --suggest: deterministic helper-extraction hints for each hotspot.
         # Opt-in — parses the shown files on demand — so it's off the happy
         # path and the envelope stays byte-identical when the flag is absent.
-        hint_map = _complexity_extraction_hints(rows) if suggest else {}
-        fix_hint_map = _complexity_fix_hints(rows, threshold=COMPLEXITY_FINDING_THRESHOLD)
+        hint_map, fix_hint_map = _complexity_hints(rows, suggest=suggest, warnings=warnings)
 
-        # Compute distribution stats (W607-BJ: substrate boundary).
-        # When a `target`/`threshold` filter is active, the distribution must
-        # be scoped to the SAME filter as `rows` — otherwise a per-file query
-        # reported REPO-WIDE avg/p90/critical/high (Pattern-3 scope mismatch:
-        # `roam complexity <file>` showed identical critical_count across
-        # every file). No filter → fast whole-table path (unchanged).
-        if target or threshold is not None:
-            all_scores = _run_check_bj(
-                "compute_distribution_stats",
-                lambda: conn.execute(
-                    f"""SELECT sm.cognitive_complexity
-                        FROM symbol_metrics sm
-                        JOIN symbols s ON sm.symbol_id = s.id
-                        JOIN files f ON s.file_id = f.id
-                        WHERE {where_clause}
-                        ORDER BY sm.cognitive_complexity DESC""",
-                    params,
-                ).fetchall(),
-                default=[],
-            )
-        else:
-            all_scores = _run_check_bj(
-                "compute_distribution_stats",
-                lambda: conn.execute(
-                    "SELECT cognitive_complexity FROM symbol_metrics ORDER BY cognitive_complexity DESC"
-                ).fetchall(),
-                default=[],
-            )
-        if all_scores is None:
-            all_scores = []
-        scores = [r[0] for r in all_scores]
+        scores = _run_check_bj(
+            "compute_distribution_stats",
+            lambda: [r["cognitive_complexity"] for r in ranked],
+            default=[],
+        )
         total = len(scores)
         avg = sum(scores) / total if total else 0
         p90 = scores[int(total * 0.1)] if total > 10 else (scores[0] if scores else 0)
@@ -934,110 +932,103 @@ def complexity(
                     f"(L{h['line_start']}–{h['line_end']}, {h['line_count']} lines) "
                     f"→ CC ~{h['parent_after']:.0f} + helper ~{h['helper_cc']:.0f}"
                 )
-        if suggest and not any(hint_map.get(r["symbol_id"]) for r in rows):
+        if suggest and not _all_w and not any(hint_map.get(r["symbol_id"]) for r in rows):
             click.echo(
                 "\n  (no single-block extraction found — complexity is diffuse; "
                 "simplify conditionals / flatten branches instead)"
             )
 
 
-def _complexity_extraction_hints(rows, *, max_per: int = 2) -> dict:
-    """Compute deterministic helper-extraction hints for each ranked row.
+def _complexity_hints(rows, *, suggest=False, warnings=None):
+    """Share each original parse and node lookup between both hint types.
 
-    Parses each distinct file at most once (hotspots cluster in the same
-    files), locates each symbol's function node, and asks
-    :func:`roam.index.complexity_extract.suggest_extractions` where the
-    cheapest high-value cut is. Returns ``{symbol_id: [hint_dict, ...]}``;
-    symbols whose file can't be parsed or whose node can't be located are
-    simply absent (best-effort — never raises).
+    Hold only one file's tree at a time, even during a whole-repo persist.
+    Scoring candidate rewrites still requires independent parses.
     """
-    from roam.commands.changed_files import parse_source_with_grammar
-    from roam.index.complexity import _find_function_node
-    from roam.index.complexity_extract import suggest_extractions
-    from roam.index.parser import detect_language
-
-    parsed: dict[str, tuple] = {}
-    out: dict = {}
-    for r in rows:
-        path = r["file_path"]
-        line_start = r["line_start"]
-        line_end = r["line_end"]
-        if not path or line_start is None or line_end is None:
-            continue
-        if path not in parsed:
-            try:
-                with open(path, "rb") as handle:
-                    src = handle.read()
-                lang = detect_language(path)
-                parsed[path] = parse_source_with_grammar(src, lang)[:2] if lang else (None, None)
-            except OSError:
-                parsed[path] = (None, None)
-        tree, source = parsed[path]
-        if tree is None or source is None:
-            continue
-        func_node = _find_function_node(tree, line_start, line_end)
-        if func_node is None:
-            continue
-        hints = suggest_extractions(func_node, source, max_hints=max_per)
-        if hints:
-            out[r["symbol_id"]] = [
-                {
-                    "block": h.label,
-                    "line_start": h.line_start,
-                    "line_end": h.line_end,
-                    "line_count": h.line_count,
-                    "reduction": h.reduction,
-                    "parent_after": h.parent_after,
-                    "helper_cc": h.helper_cc,
-                }
-                for h in hints
-            ]
-    return out
-
-
-def _complexity_fix_hints(rows, *, threshold: float) -> dict:
-    """Return ``{symbol_id: fix_hint}``, parsing each source file once."""
     from roam.commands.changed_files import parse_source_with_grammar
     from roam.index.complexity import _find_function_node
     from roam.index.complexity_extract import build_complexity_fix_hint
     from roam.index.parser import detect_language
 
-    parsed: dict[str, tuple] = {}
-    hints: dict = {}
+    threshold = COMPLEXITY_FINDING_THRESHOLD
+    by_path: dict[str, list] = {}
     for row in rows:
-        score = float(row["cognitive_complexity"] or 0)
-        if score <= threshold:
-            continue
         path = row["file_path"]
-        line_start = row["line_start"]
-        line_end = row["line_end"]
-        if not path or line_start is None or line_end is None:
+        if not path or row["line_start"] is None or row["line_end"] is None:
             continue
-        if path not in parsed:
-            try:
-                with open(path, "rb") as handle:
-                    source = handle.read()
-                language = detect_language(path)
-                tree, parsed_source, _ = parse_source_with_grammar(source, language) if language else (None, None, None)
-                parsed[path] = (tree, parsed_source, language)
-            except OSError:
-                parsed[path] = (None, None, None)
-        tree, source, language = parsed[path]
-        if tree is None or source is None or language is None:
-            continue
-        function = _find_function_node(tree, line_start, line_end)
-        if function is None:
-            continue
-        try:
-            hint = build_complexity_fix_hint(function, source, threshold=threshold, language=language)
-        except Exception as exc:  # noqa: BLE001 — additive enrichment preserves the ranking
-            from roam.observability import log_swallowed
+        if suggest or float(row["cognitive_complexity"] or 0) > threshold:
+            by_path.setdefault(path, []).append(row)
 
-            log_swallowed("complexity:fix_hint", exc)
+    extractions: dict = {}
+    fixes: dict = {}
+    failures: dict[str, int] = {}
+
+    def record_failure(phase, exc):
+        from roam.observability import log_swallowed
+
+        log_swallowed(f"complexity:hint_{phase}", exc)
+        marker = f"complexity_hint_{phase}_failed:{type(exc).__name__}"
+        failures[marker] = failures.get(marker, 0) + 1
+
+    if not by_path:
+        return extractions, fixes
+    root = find_project_root()
+    for path, group in by_path.items():
+        try:
+            language = detect_language(path)
+            if not language:
+                continue
+            with open(root / path, "rb") as handle:
+                tree, source, _ = parse_source_with_grammar(handle.read(), language)
+        except Exception as exc:  # noqa: BLE001 — isolate one unavailable source
+            record_failure("parse", exc)
             continue
-        if hint is not None:
-            hints[row["symbol_id"]] = hint
-    return hints
+        if tree is None or source is None:
+            marker = "complexity_hint_parse_failed:unavailable"
+            failures[marker] = failures.get(marker, 0) + 1
+            continue
+        for row in group:
+            try:
+                function = _find_function_node(tree, row["line_start"], row["line_end"])
+            except Exception as exc:  # noqa: BLE001 — preserve other symbols
+                record_failure("locate", exc)
+                continue
+            if function is None:
+                continue
+            if suggest:
+                try:
+                    extractions[row["symbol_id"]] = _extraction_candidates(function, source)
+                except Exception as exc:  # noqa: BLE001 — keep the independent fix hint
+                    record_failure("suggest", exc)
+            if float(row["cognitive_complexity"] or 0) <= threshold:
+                continue
+            try:
+                hint = build_complexity_fix_hint(function, source, threshold=threshold, language=language)
+            except Exception as exc:  # noqa: BLE001 — additive enrichment preserves the ranking
+                record_failure("fix", exc)
+                continue
+            if hint is not None:
+                fixes[row["symbol_id"]] = hint
+    if warnings is not None:
+        warnings.extend(f"{marker}:{count}" for marker, count in failures.items())
+    return extractions, fixes
+
+
+def _extraction_candidates(function, source):
+    from roam.index.complexity_extract import suggest_extractions
+
+    return [
+        {
+            "block": h.label,
+            "line_start": h.line_start,
+            "line_end": h.line_end,
+            "line_count": h.line_count,
+            "reduction": h.reduction,
+            "parent_after": h.parent_after,
+            "helper_cc": h.helper_cc,
+        }
+        for h in suggest_extractions(function, source, max_hints=2)
+    ]
 
 
 def _persist_complexity_findings(
@@ -1050,7 +1041,7 @@ def _persist_complexity_findings(
     """Run the persist-side query and emit findings for every hotspot.
 
     Independent of the display query so re-running with a smaller --top
-    doesn't truncate the registry. We pull every symbol at or above
+    doesn't truncate the registry. We pull every symbol above
     ``COMPLEXITY_FINDING_THRESHOLD``, apply the same role filters the
     display query applies (tooling/framework/imports), then emit one
     finding per surviving row. The caller is responsible for opening
@@ -1067,29 +1058,16 @@ def _persist_complexity_findings(
            FROM symbol_metrics sm
            JOIN symbols s ON sm.symbol_id = s.id
            JOIN files f ON s.file_id = f.id
-           WHERE sm.cognitive_complexity >= ?
+           WHERE sm.cognitive_complexity > ?
            ORDER BY sm.cognitive_complexity DESC""",
         (COMPLEXITY_FINDING_THRESHOLD,),
     ).fetchall()
-    if not include_tooling:
-        from roam.output.file_role_hints import is_excluded_path
-
-        rows = [r for r in rows if not is_excluded_path(r["file_path"])]
-    if no_framework:
-        from roam.commands.cmd_health import _FRAMEWORK_NAMES
-
-        rows = [r for r in rows if (r["name"] or "") not in _FRAMEWORK_NAMES]
-    if no_imports:
-        rows = [
-            r
-            for r in rows
-            if r["kind"] not in {"import", "module_import"} and "import" not in (r["name"] or "").lower()
-        ]
+    rows = _apply_role_filters(rows, include_tooling=include_tooling, no_framework=no_framework, no_imports=no_imports)
     _emit_complexity_findings(conn, rows)
     conn.commit()
 
 
-def _by_file_output(conn, rows, json_mode, *, warnings: list[str] | None = None):
+def _by_file_output(rows, json_mode, *, limit, warnings: list[str] | None = None):
     """Group complexity results by file.
 
     *warnings* (W1086): when supplied, the JSON envelope surfaces the list on
@@ -1105,7 +1083,7 @@ def _by_file_output(conn, rows, json_mode, *, warnings: list[str] | None = None)
         by_file[r["file_path"]].append(r)
 
     file_summaries = []
-    for fpath, syms in sorted(by_file.items()):
+    for fpath, syms in by_file.items():
         scores = [s["cognitive_complexity"] for s in syms]
         file_summaries.append(
             {
@@ -1118,15 +1096,19 @@ def _by_file_output(conn, rows, json_mode, *, warnings: list[str] | None = None)
             }
         )
 
-    file_summaries.sort(key=lambda f: f["total_complexity"], reverse=True)
+    file_summaries.sort(key=lambda f: (-f["total_complexity"], f["file"]))
+    total_files = len(file_summaries)
+    file_summaries = file_summaries[:limit]
 
     if json_mode:
         _bf_max = file_summaries[0]["max_complexity"] if file_summaries else 0
         _bf_file = file_summaries[0]["file"].split("/")[-1] if file_summaries else "none"
-        _bf_verdict = f"{len(file_summaries)} files analyzed, worst file: {_bf_file} (max={_bf_max:.0f})"
+        noun = "file" if total_files == 1 else "files"
+        _bf_verdict = f"{total_files} {noun} analyzed, highest total: {_bf_file} (max={_bf_max:.0f})"
         summary_bf: dict = {
             "verdict": _bf_verdict,
-            "files": len(file_summaries),
+            "files": total_files,
+            "showing": len(file_summaries),
             # W331: by-file rollups still rank by cognitive complexity.
             "complexity_definition": COGNITIVE_COMPLEXITY_DEFINITION,
         }
@@ -1162,30 +1144,36 @@ def _by_file_output(conn, rows, json_mode, *, warnings: list[str] | None = None)
             f"max={fs['max_complexity']:.0f}, avg={fs['avg_complexity']:.1f}, "
             f"total={fs['total_complexity']:.0f}"
         )
-        for s in sorted(fs["items"], key=lambda x: x["cognitive_complexity"], reverse=True):
+        # The input already follows descending score and stable symbol-ID order.
+        if fs["symbols"] > limit:
+            click.echo(f"    showing {limit} of {fs['symbols']} functions")
+        for s in fs["items"][:limit]:
             sev = _severity(s["cognitive_complexity"])
             icon = _severity_icon(sev)
             click.echo(f"    {icon}{s['cognitive_complexity']:5.0f}  {s['name']}")
         click.echo()
 
 
-def _bumpy_road(conn, json_mode, limit, threshold, *, include_tooling=False, no_framework=False, no_imports=False):
+def _bumpy_road(
+    conn, json_mode, limit, threshold, *, target=None, include_tooling=False, no_framework=False, no_imports=False
+):
     """Detect bumpy-road pattern: files with many moderate-complexity functions.
 
     A file with 10 functions at complexity 8 is harder to maintain than
     a file with 1 function at complexity 20, even though the single
     function scores higher. The bumpy road score captures this.
     """
-    min_score = threshold or 5  # Minimum per-function complexity to count
+    min_score = 5 if threshold is None else threshold
+    where_clause, params = _metric_scope(target, min_score)
 
     symbol_rows = conn.execute(
-        """SELECT f.path AS file_path, s.name, s.kind,
+        f"""SELECT f.path AS file_path, s.name, s.kind,
                   sm.cognitive_complexity, sm.nesting_depth
            FROM symbol_metrics sm
            JOIN symbols s ON sm.symbol_id = s.id
            JOIN files f ON s.file_id = f.id
-           WHERE sm.cognitive_complexity >= ?""",
-        (min_score,),
+           WHERE {where_clause}""",
+        params,
     ).fetchall()
     symbol_rows = _apply_role_filters(
         symbol_rows, include_tooling=include_tooling, no_framework=no_framework, no_imports=no_imports
@@ -1209,7 +1197,10 @@ def _bumpy_road(conn, json_mode, limit, threshold, *, include_tooling=False, no_
                 "max_nest": max(nesting) if nesting else None,
             }
         )
+    files_found = len(rows)
     rows = sorted(rows, key=lambda row: (-row["total"], row["path"]))[:limit]
+    noun = "file" if files_found == 1 else "files"
+    verdict = f"{files_found} bumpy-road {noun} found (3+ functions with complexity >= {min_score:g})"
 
     if not rows:
         verdict = "No bumpy-road files found."
@@ -1218,7 +1209,14 @@ def _bumpy_road(conn, json_mode, limit, threshold, *, include_tooling=False, no_
                 to_json(
                     json_envelope(
                         "complexity",
-                        summary={"verdict": verdict, "total": 0},
+                        summary={
+                            "verdict": verdict,
+                            "total": 0,
+                            "files_found": 0,
+                            "showing": 0,
+                            "mode": "bumpy-road",
+                            "threshold": min_score,
+                        },
                         bumpy_road=[],
                     )
                 )
@@ -1228,16 +1226,16 @@ def _bumpy_road(conn, json_mode, limit, threshold, *, include_tooling=False, no_
         return
 
     if json_mode:
-        _br_verdict = f"{len(rows)} bumpy-road files found (3+ functions with complexity >= {min_score})"
         click.echo(
             to_json(
                 json_envelope(
                     "complexity",
                     summary={
-                        "verdict": _br_verdict,
+                        "verdict": verdict,
                         "mode": "bumpy-road",
                         "threshold": min_score,
-                        "files_found": len(rows),
+                        "files_found": files_found,
+                        "showing": len(rows),
                         # W331: bumpy-road also thresholds on cognitive complexity.
                         "complexity_definition": COGNITIVE_COMPLEXITY_DEFINITION,
                     },
@@ -1258,8 +1256,7 @@ def _bumpy_road(conn, json_mode, limit, threshold, *, include_tooling=False, no_
         )
         return
 
-    _br_verdict_txt = f"{len(rows)} bumpy-road files found (3+ functions with complexity >= {min_score})"
-    click.echo(f"VERDICT: {_br_verdict_txt}")
+    click.echo(f"VERDICT: {verdict}")
     click.echo()
     click.echo(f"Bumpy-road files (3+ functions with complexity >= {min_score}):\n")
     for r in rows:

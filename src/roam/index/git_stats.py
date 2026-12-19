@@ -128,11 +128,9 @@ def collect_git_stats(
     """Collect all git statistics and store them in the database.
 
     Silently skips if *project_root* is not inside a git repository.
-    Skip-the-pass optimisation (audit B5): if the manifest's recorded
-    HEAD matches the live HEAD, the commits / cochange / file_stats
-    / complexity tables are already current — re-running parse_git_log
-    + the four downstream passes is wasted work. Saves 1-10s per warm
-    ``roam index`` run on big-history repos.
+    On a matching HEAD reuse the cached history. Reindexing a dirty
+    path can replace its file ID or remove a partner even when the
+    commit history is unchanged.
 
     Shallow-history default (W405): on the first index we restrict
     ``git log`` to a ~365-day window unless ``ROAM_GIT_SINCE`` says
@@ -146,6 +144,10 @@ def collect_git_stats(
         return
 
     if not force and _head_unchanged_since_last_run(conn, project_root):
+        if _cached_partners_changed(conn):
+            compute_file_stats(conn)
+            compute_cochange(conn)
+            return
         # W985-followup: surface BOTH the recorded HEAD AND the --force opt-out
         # so an operator running `roam health` / `roam index` and expecting
         # fresh metrics can disambiguate "nothing to do" from "broken / stale
@@ -188,9 +190,31 @@ def collect_git_stats(
         log.info("Parsed %d commits from git log (full history)", len(commits))
 
     store_commits(conn, commits)
-    compute_cochange(conn)
+    # Build the aggregate rows before co-change fills in their entropy.
     compute_file_stats(conn)
+    compute_cochange(conn)
     compute_complexity(conn, project_root)
+
+
+def _cached_partners_changed(conn: sqlite3.Connection) -> bool:
+    """Restore replaced file IDs and detect members removed by a dirty reindex."""
+    if not conn.execute(
+        "SELECT 1 FROM git_file_changes g JOIN files f ON f.path = g.path WHERE g.file_id IS NULL LIMIT 1"
+    ).fetchone():
+        # A deletion cascades to the members but leaves the group size intact.
+        return bool(
+            conn.execute(
+                "SELECT COALESCE(SUM(file_count), 0) != (SELECT COUNT(*) FROM git_hyperedge_members) "
+                "FROM git_hyperedges"
+            ).fetchone()[0]
+        )
+
+    with conn:
+        conn.execute(
+            "UPDATE git_file_changes SET file_id = (SELECT id FROM files WHERE path = git_file_changes.path) "
+            "WHERE file_id IS NULL AND path IN (SELECT path FROM files)"
+        )
+    return True
 
 
 def _recorded_head_for_log(conn: sqlite3.Connection) -> str:
@@ -273,8 +297,12 @@ def _head_unchanged_since_last_run(conn: sqlite3.Connection, project_root: Path)
     # in git_commits; otherwise the next full index must refill git-derived
     # metrics instead of trusting a timestamp-only claim.
     try:
+        # Older indexes could retain the pairs but lose every entropy
+        # value. Replay that incomplete cache once, even on the same HEAD.
         cached = conn.execute(
-            "SELECT 1 FROM git_commits WHERE hash = ? LIMIT 1",
+            "SELECT 1 FROM git_commits WHERE hash = ? "
+            "AND (NOT EXISTS (SELECT 1 FROM git_cochange) "
+            "OR EXISTS (SELECT 1 FROM file_stats WHERE cochange_entropy IS NOT NULL))",
             (recorded_head,),
         ).fetchone()
     except sqlite3.DatabaseError:
@@ -476,29 +504,41 @@ def store_commits(conn: sqlite3.Connection, commits: list[dict]):
                 hsh = row[1] if not isinstance(row, sqlite3.Row) else row["hash"]
                 hash_to_id[hsh] = rid
 
-        # Batch insert all file changes.
-        change_params = []
+        # A new HEAD replays many cached commits. Keep identical numstats,
+        # but refresh rows if an indexed file acquired a different file_id.
+        # Commits outside the parsed history window stay untouched.
+        changes = {}
         for commit in commits:
-            commit_id = hash_to_id.get(commit["hash"])
-            if commit_id is None:
-                continue
-            for fc in commit["files"]:
-                file_id = path_to_id.get(fc["path"])
-                change_params.append(
-                    (
-                        commit_id,
-                        file_id,
-                        fc["path"],
-                        fc["lines_added"],
-                        fc["lines_removed"],
-                    )
-                )
-        if change_params:
+            cid = hash_to_id.get(commit["hash"])
+            if cid is not None and commit["files"]:
+                changes[cid] = [
+                    (cid, path_to_id.get(fc["path"]), fc["path"], fc["lines_added"], fc["lines_removed"])
+                    for fc in commit["files"]
+                ]
+
+        stored = defaultdict(list)
+        for row in batched_in(
+            conn,
+            "SELECT commit_id, file_id, path, lines_added, lines_removed FROM git_file_changes "
+            "WHERE commit_id IN ({ph}) ORDER BY commit_id, id",
+            list(changes),
+        ):
+            stored[row[0]].append(tuple(row))
+        replace_ids = []
+        for cid, rows in stored.items():
+            if rows == changes[cid]:
+                del changes[cid]
+            else:
+                replace_ids.append(cid)
+
+        if replace_ids:
+            batched_in(conn, "DELETE FROM git_file_changes WHERE commit_id IN ({ph})", replace_ids)
+        if changes:
             conn.executemany(
                 "INSERT INTO git_file_changes "
                 "(commit_id, file_id, path, lines_added, lines_removed) "
                 "VALUES (?, ?, ?, ?, ?)",
-                change_params,
+                (row for rows in changes.values() for row in rows),
             )
 
 
@@ -684,14 +724,15 @@ def compute_file_stats(conn: sqlite3.Connection):
         """
     ).fetchall()
 
-    stat_rows = [(row[0], row[1], row[2] or 0, row[3], row[0]) for row in rows]
     with conn:
+        # Keep coverage and complexity owned by other passes. Clear the
+        # previous entropy even for files that have lost their last partner.
         conn.executemany(
-            "INSERT OR REPLACE INTO file_stats "
-            "(file_id, commit_count, total_churn, distinct_authors, complexity) "
-            "VALUES (?, ?, ?, ?, COALESCE("
-            "  (SELECT complexity FROM file_stats WHERE file_id = ?), 0))",
-            stat_rows,
+            "INSERT INTO file_stats (file_id, commit_count, total_churn, distinct_authors) "
+            "VALUES (?, ?, ?, ?) ON CONFLICT(file_id) DO UPDATE SET "
+            "commit_count = excluded.commit_count, total_churn = excluded.total_churn, "
+            "distinct_authors = excluded.distinct_authors, cochange_entropy = NULL",
+            ((row[0], row[1], row[2] or 0, row[3]) for row in rows),
         )
 
     log.info("Computed file stats for %d files", len(rows))

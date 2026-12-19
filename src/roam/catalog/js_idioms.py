@@ -51,6 +51,7 @@ from functools import partial
 from roam.catalog.python_idioms import (
     _enclosing_symbol,
     _file_text,
+    _idiom_files,
     _idiom_finding,
     _line_to_symbol,
     _separator_digest,
@@ -87,15 +88,7 @@ set_js_idiom_scope = partial(_set_idiom_scope_value, globals())
 def _js_files(conn: sqlite3.Connection) -> list[tuple[int, str]]:
     """Return ``(file_id, path)`` for every JS/TS-family file in the index
     (or only the files in the active ``_SCOPE_FILE_IDS`` when a scope is set)."""
-    placeholders = ",".join("?" for _ in JS_FAMILY_LANGUAGES)
-    rows = conn.execute(
-        f"SELECT id, path FROM files WHERE language IN ({placeholders})",
-        JS_FAMILY_LANGUAGES,
-    ).fetchall()
-    out = [(int(r[0]), r[1]) for r in rows]
-    if _SCOPE_FILE_IDS is not None:
-        out = [(fid, p) for fid, p in out if fid in _SCOPE_FILE_IDS]
-    return out
+    return _idiom_files(conn, JS_FAMILY_LANGUAGES, _SCOPE_FILE_IDS)
 
 
 def _lookup_path(node) -> tuple[str, ...]:

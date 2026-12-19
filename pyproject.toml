@@ -9,7 +9,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "roam-code"
 version = "14.4.0"
-description = "Local codebase intelligence for AI coding agents: structural repo map, change-safety gates, MCP security receipts, and tamper-evident ChangeEvidence packets. Local analysis, zero API keys, no automatic source-code upload."
+description = "Local code intelligence for coding agents. Trace dependencies, explore algorithm choices, review patches and compare saved test results. CLI and MCP server. Local analysis needs no API keys and makes no automatic source-code upload."
 readme = "README.md"
 requires-python = ">=3.11"
 license = "Apache-2.0"
@@ -55,6 +55,8 @@ Security = "https://roam-code.com/security"
 
 [project.scripts]
 roam = "roam.cli:cli"
+# Registry clients infer the executable from the distribution name.
+roam-code = "roam.cli:cli"
 
 [project.optional-dependencies]
 mcp = [

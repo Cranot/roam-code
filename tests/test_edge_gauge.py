@@ -59,3 +59,29 @@ def test_python_decoys_never_receive_js_edges(gauge):
     """A JavaScript call may never resolve into the same-named Python decoys."""
     leaked = [fp for fp in gauge["calls"]["false_positives"] if "py/helpers.py" in fp]
     assert not leaked, leaked
+
+
+@pytest.mark.parametrize("ambient", [None, "original-index"])
+def test_failed_measurement_restores_only_its_index_override(tmp_path, monkeypatch, ambient):
+    import os
+
+    from roam.testing import edge_gauge
+
+    if ambient is None:
+        monkeypatch.delenv("ROAM_DB_DIR", raising=False)
+    else:
+        monkeypatch.setenv("ROAM_DB_DIR", ambient)
+    monkeypatch.delenv("GAUGE_TEST_MARKER", raising=False)
+
+    def fail_index(args, cwd):
+        assert os.environ["ROAM_DB_DIR"] == str(tmp_path.resolve() / "index")
+        monkeypatch.setenv("GAUGE_TEST_MARKER", "changed-by-caller")
+        return "intentional failure", 1
+
+    monkeypatch.setattr(edge_gauge, "_git_init", lambda path: None)
+    monkeypatch.setattr(edge_gauge, "_invoke", fail_index)
+    with pytest.raises(RuntimeError, match="intentional failure"):
+        measure(workdir=tmp_path)
+    assert os.environ.get("ROAM_DB_DIR") == ambient
+    marker = os.environ.get("GAUGE_TEST_MARKER")
+    assert marker == "changed-by-caller"

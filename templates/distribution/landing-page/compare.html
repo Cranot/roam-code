@@ -23,10 +23,10 @@
   <meta property="og:image" content="https://roam-code.com/og-code-analysis.png">
   <meta property="og:image:width" content="1731">
   <meta property="og:image:height" content="909">
-  <meta property="og:image:alt" content="Roam — Give your agent a code map.">
+  <meta property="og:image:alt" content="Roam — What changes? What must stay true?">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:image" content="https://roam-code.com/og-code-analysis.png">
-  <meta name="twitter:image:alt" content="Roam — Give your agent a code map.">
+  <meta name="twitter:image:alt" content="Roam — What changes? What must stay true?">
 
   <script type="application/ld+json">
   {
@@ -77,17 +77,16 @@
       <div class="route-intro">
       <p class="eyebrow">Comparison</p>
       <h1 class="hero-headline">
-        Keep the tools you like.<br>
-        <strong>Add code connections and local checks.</strong>
+        Same change. Same agent.<br>
+        <strong>What does Roam add?</strong>
       </h1>
       <p class="hero-subhead">
-        Ask your agent which callers a change could affect. Repeat with
-        Roam’s local code index and free static checks. Did you find a
-        missed caller or choose a different test?
-        Try the <a href="#saved-field">saved field</a> and <a href="#lookup-example">discount lookup</a>
-        examples without installing anything.
-        Vendor tables were last checked <time datetime="2026-06-12">June 12, 2026</time>:
-        not a current buying guide. See the <a href="#methodology">sources and limits</a>.
+        Compare your usual workflow with Roam’s local checks. Did you
+        find a caller you missed, choose a different test or keep a
+        better implementation? Try the <a href="#saved-field">saved field</a>,
+        <a href="#lookup-example">discount lookup</a> and <a href="#stock-check">stock update</a> without installing anything.
+        Vendor tables reflect <time datetime="2026-06-12">June 12, 2026</time>.
+        This is not a current buying guide. See <a href="#methodology">sources and limits</a>.
       </p>
       <p class="hero-ctas compare-links">
         <a href="/setup" class="btn-primary">Set up your agent for free</a>
@@ -284,6 +283,88 @@ roam --json algo --task nested-lookup --path discounts.py</code></pre>
           <p>The catalog suggests indexing one collection. We wrote the <code>setdefault</code> example and assertions to check that suggestion. Confidence can vary by version. The label describes the pattern match. It cannot tell you which discount should win.</p>
           <p>Check <code>summary.scoped_paths</code> for <code>discounts.py</code>. If <code>summary.partial_success</code> or <code>summary.truncated</code> is true, inspect the gaps. If the finding is missing, check your version and index. You can still run the Python comparison on its own.</p>
           <p><a href="/docs/command-reference#algorithm-choices">Try the JavaScript membership example</a> or <a href="/docs/agent-contract#handoff">hand the result to your agent</a>.</p>
+        </details>
+      </div>
+    </div>
+  </section>
+
+  <section id="stock-check" class="stock-lab" aria-labelledby="stock-heading">
+    <div class="lookup-layout">
+      <div class="lookup-story">
+        <p class="eyebrow">Inventory · Try a failing case</p>
+        <h2 id="stock-heading">Both refused the update. Did both get it right?</h2>
+        <p>A shop read <strong>0</strong> units on the shelf. It wants to set stock to <strong>7</strong> only if the count is still zero. One connector sends the wrong number to check.</p>
+        <p>Start with 3 units. Then try 1. Which test would catch the mistake?</p>
+        <p class="lookup-guide">These are worked examples. No shop is connected.</p>
+      </div>
+      <div class="lookup-console">
+        <fieldset>
+          <legend>Stock when the request arrives</legend>
+          <div class="lookup-picker">
+            <label><input type="radio" name="stock" value="3" checked>3 units</label>
+            <label><input type="radio" name="stock" value="1">1 unit</label>
+            <label><input type="radio" name="stock" value="0">0 units</label>
+          </div>
+        </fieldset>
+        <div class="lookup-readout" aria-live="polite" aria-atomic="true">
+          <div data-stock="3">
+            <p class="lookup-input">Current stock · 3</p>
+            <dl>
+              <div><dt>A · Checks for 0</dt><dd>Keeps 3</dd></div>
+              <div><dt>B · Checks for 1</dt><dd>Keeps 3</dd></div>
+            </dl>
+            <p class="lookup-result"><strong>The mistake stays hidden.</strong>Both requests fail. Checking only the saved stock would let both connectors pass.</p>
+          </div>
+          <div data-stock="1">
+            <p class="lookup-input">Current stock · 1</p>
+            <dl>
+              <div><dt>A · Checks for 0</dt><dd>Keeps 1</dd></div>
+              <div class="lookup-wrong"><dt>B · Checks for 1</dt><dd>Writes 7</dd></div>
+            </dl>
+            <p class="lookup-result"><strong>The wrong request goes through.</strong>B overwrites a newer count. This one extra case catches the mistake.</p>
+          </div>
+          <div data-stock="0">
+            <p class="lookup-input">Current stock · 0</p>
+            <dl>
+              <div><dt>A · Checks for 0</dt><dd>Writes 7</dd></div>
+              <div class="lookup-wrong"><dt>B · Checks for 1</dt><dd>Keeps 0</dd></div>
+            </dl>
+            <p class="lookup-result"><strong>A valid update gets refused.</strong>B misses the update even though the count matches the original reading.</p>
+          </div>
+        </div>
+      </div>
+      <div class="lookup-replay">
+        <p><strong>Try your existing test first.</strong> In a local test, change the outgoing zero to one. If the test fails for the right reason, keep it. Also check which location changed by reading the saved stock back.</p>
+        <details>
+          <summary>Check the outgoing request in Python</summary>
+          <p>Capture the request your connector sends to a test double. Adapt the field names below. Take the expected count and location from your test fixture, independently of the request.</p>
+          <pre><code>def check_request(sent, last_read, location):
+    value = sent.get("expected")
+    assert type(value) is int
+    assert value == last_read
+    assert sent.get("location") == location
+
+check_request({"expected": 0, "location": "A"}, 0, "A")</code></pre>
+          <p>Change the first zero to one. Expect an assertion failure. Repeat with a nonzero starting count to catch a connector that always sends zero. Run with assertions enabled.</p>
+          <p>This checks two request fields. It cannot confirm what was saved. For a replacement connector, <a href="/docs/command-reference#refund-example">compare both implementations on the same inputs</a> and include the readback.</p>
+        </details>
+        <details id="supplier-check">
+          <summary>Give two suppliers the same test</summary>
+          <p>Copy this brief into a demo request. Keep the results and repeat the same test on delivery or when switching tools. Use a test environment and reset both locations before each row.</p>
+          <pre><code>Show one item in locations A and B. Accept a matching request even when the quantity stays the same.
+
+Read each row from left to right. Start with counts for A and B. Update only the target bin. Set its new count (Set) only if its current count still matches the last reading (Was). Check the decision and the final A and B counts.
+
+A,B|Bin|Was|Set|Result|A,B
+0,0| A | 0 | 7 |Accept|7,0
+3,3| A | 0 | 7 |Refuse|3,3
+1,1| A | 0 | 7 |Refuse|1,1
+5,5| B | 5 | 9 |Accept|5,9
+0,6| B | 5 | 9 |Refuse|0,6
+2,0| B | 0 | 0 |Accept|2,0
+
+For each row, show the outgoing request and response. Reload both locations, then show both in the next export with no intervening edits. Mark any missing evidence as unknown.</code></pre>
+          <p>In the first row, <strong>7 at A and 0 at B</strong> has the same total as <strong>0 at A and 7 at B</strong>. A total alone cannot tell you where the stock went. Agree on the rule and the export timing before you compare answers.</p>
         </details>
       </div>
     </div>

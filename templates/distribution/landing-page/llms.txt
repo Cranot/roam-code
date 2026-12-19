@@ -1,13 +1,15 @@
 # roam-code
 
-> Roam gives coding agents local codebase intelligence through the CLI and Model Context Protocol (MCP). Query an index of callers and dependencies, compare implementation choices and check the intended patch. Report the observations a reviewer can reproduce. People define the required behavior and decide what ships.
+> Roam gives coding agents a reusable library of local code analysis and checks through the CLI and Model Context Protocol (MCP). Trace dependencies, explore algorithm choices and review a patch. For a rewrite, run both versions in your own harness and use the CLI to compare saved results by case ID. Report which behavior changed, what remains unknown and how to repeat the check. People set the requirement and decide what ships.
 
 ## Check the available tools
 
 - Python 3.11+. Install the CLI with `pip install roam-code` or include the MCP server with `pip install "roam-code[mcp]"`. Static checks make no model calls. A connected agent's model usage and data handling are separate.
-- Run `roam --json surface` to inspect the installed inventory. The source snapshot lists 288 CLI commands and 259 MCP tools (17 in the default `core` preset) across 28 languages. Check `roam <command> --help` for flags on your installation.
+- Run `roam --json surface` to inspect the installed inventory. The source snapshot lists 290 CLI commands and 261 MCP tools (17 in the default `core` preset) across 28 languages. Check `roam <command> --help` for flags on your installation.
 - In an MCP client, inspect the connected server's tools and parameter schemas. Start with `roam_search_symbol` and `roam_uses` in `core`. For direct access to `roam_impact` and `roam_algo`, use the `review` preset or run the corresponding CLI commands. See [connection checks](https://roam-code.com/docs/integration-tutorials#validate-connection).
 - To inspect algorithm checks before indexing, run `roam --json --budget 0 algo --list-tasks`. Find `nested-lookup` in `tasks` and check its `languages`. This lists checks without scanning code.
+
+For a worked example, [compare two refunds](https://roam-code.com/docs/command-reference#refund-example). The card amounts match. Compare the restored credit separately.
 
 ## First task in a repository
 
@@ -34,8 +36,15 @@ For an aggregate on an indexed project, check support for `--counts-only` before
 2. Follow `context_hints` to missing PHP methods. Include confirmed files in `context` and rerun. Read `summary.context_search_limited` and `summary.partial_success`. Even `unchanged_inputs` cannot establish behavior.
 3. For an [equal-count comparison](https://roam-code.com/docs/command-reference#review-claims), declare the full population and identity fields. Check `membership_report.different_members` and `membership_report.unknown`. If supported, `--emit-test` returns Python source for a complete keyed comparison. Review it before saving. Keep the original test and regenerate observations after a repair.
 
+## Check a rollout and its return paths
+
+1. Use the [reader and cache example](https://roam-code.com/docs/command-reference#rollout) to prepare a local `roam-transition-v1` file. Keep untested combinations in scope. Verify the cited runs against the intended build. These checks read observations without executing a rollout.
+2. Run `roam --json --budget 0 states rollout.json --using count`, replacing `count` with your check. Compare `outcomes.missed_by_selection` with `outcomes.opposing_pairs`. Review `outcomes.unseparated`, `pass_boundary` and missing readings before choosing checks for fresh cases.
+3. Run `roam --json --budget 0 cutover rollout.json`. Inspect `summary.status`, `summary.partial_success` and `issues` even on exit zero. For `supported`, read `goal_return_path` in order and [trace intermediate returns by endpoint](https://roam-code.com/docs/agent-contract#return-paths) in `return_steps`. Report failed shortcuts separately. For `unknown` or `blocked`, report what is missing or failed. Leave deployment to the team.
+
 ## Check the behavior and hand it over
 
+- For a conditional stock update, check the exact value and location sent, then read the result back. Try the [two requests that both fail](https://roam-code.com/compare#stock-check) before adapting the test locally. Use a test double. Repeat the [six supplier cases](https://roam-code.com/compare#supplier-check) in isolation. Record each location again at export and leave missing observations unknown.
 - For a saved field, search for endpoint tests independently of the call graph. In a test environment, repeat the same edit from two different starting values and reload both records. See the [Django CRM example and our proposed second case](https://roam-code.com/compare#saved-field).
 - For an optimization, check the proposed implementation against a valid case and a case that a plausible alternative would get wrong. Try the [first-match example](https://roam-code.com/compare#lookup-example). Measure the original and candidate under a representative workload before claiming a speedup.
 - For a tracked patch in a trusted checkout, inspect `git diff HEAD` and confirm `summary.review_source` from `roam --json critique --working-tree` describes the intended patch. Inspect untracked files separately. Run `roam --json verify --auto` only when project commands are appropriate. Check `summary.checks_run` and individual outcomes for skips or failures.
@@ -109,6 +118,7 @@ deployment is a separately scoped enquiry, not a packaged hosted-product edition
 - PyPI: https://pypi.org/project/roam-code/
 - Landing page: https://roam-code.com/
 - Setup (agent integration): https://roam-code.com/setup
+- [VS Code with uvx](https://roam-code.com/setup#uvx-mcp) uses the roam command from the roam-code package with MCP dependencies. Check a known symbol in the indexed project.
 - Pricing: https://roam-code.com/pricing
 - PR Replay (free sample and report availability): https://roam-code.com/audit
 - Compare coding agents, review tools and local code graphs: https://roam-code.com/compare
@@ -135,7 +145,7 @@ have separate costs and data paths.
 ## Current product snapshot
 
 <!-- product-block:snapshot -->
-Source version: 14.4.0; 288 CLI commands; 259 MCP tools; 17 default core tools; 28 languages; Apache-2.0.
+Source version: 14.4.0; 290 CLI commands; 261 MCP tools; 17 default core tools; 28 languages; Apache-2.0.
 Product states: cli: AVAILABLE; mcp: AVAILABLE; prReplay: AVAILABLE; review: PLANNED; cloud: PLANNED.
 PR Replay tiers: sample: OPEN; team: PAUSED; deep: PAUSED.
 Local code analysis and mechanical checks for coding agents.

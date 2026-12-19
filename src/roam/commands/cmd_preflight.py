@@ -34,8 +34,10 @@ from roam.commands.changed_files import (
 )
 from roam.commands.cmd_affected_tests import (
     DISPATCH_CACHE_DEFINITION,
+    _exact_symbol_in_file,
     _gather_affected_tests,
     _looks_like_file,
+    _qualified_file_target,
     _report_dispatch_cache_errors,
     _resolve_file_symbols,
     count_kinds,
@@ -242,33 +244,17 @@ def _severity_tag(sev: str) -> str:
 
 def _check_blast_radius(conn, sym_ids, file_paths):
     """Compute blast radius: affected symbols and files via reverse edges."""
-    try:
-        import networkx as nx
+    from roam.commands.graph_helpers import affected_symbols
+    from roam.graph.builder import build_symbol_graph
 
-        from roam.graph.builder import build_symbol_graph
-    except ImportError:
-        return {
-            "affected_symbols": 0,
-            "affected_files": 0,
-            "affected_file_list": [],
-            "severity": "low",
-        }
-
-    G = build_symbol_graph(conn)
-    RG = G.reverse(copy=False)
-
-    all_affected_syms = set()
-    all_affected_files = set()
-
-    for sid in sym_ids:
-        if sid in RG:
-            deps = nx.descendants(RG, sid)
-            all_affected_syms.update(deps)
-            for d in deps:
-                node = G.nodes.get(d, {})
-                fp = node.get("file_path")
-                if fp and fp not in file_paths:
-                    all_affected_files.add(fp)
+    # A caller shared by many changed symbols needs at most two visits.
+    # Preserve strict ancestors: a cycle back to the same seed does not
+    # count the seed, but reaching a different seed does.
+    graph = build_symbol_graph(conn)
+    all_affected_syms = affected_symbols(graph, sym_ids)
+    all_affected_files = {
+        path for sid in all_affected_syms if (path := graph.nodes[sid].get("file_path")) and path not in file_paths
+    }
 
     severity = _blast_severity(len(all_affected_syms), len(all_affected_files))
 
@@ -367,19 +353,22 @@ def _check_complexity(conn, sym_ids):
             "severity": "low",
         }
 
-    ph = ",".join("?" for _ in sym_ids)
-    rows = conn.execute(
-        f"""SELECT sm.cognitive_complexity, sm.nesting_depth,
-                   sm.param_count, sm.line_count, sm.return_count,
-                   sm.bool_op_count, sm.callback_depth,
-                   s.name, s.kind, s.line_start, f.path as file_path
-            FROM symbol_metrics sm
-            JOIN symbols s ON sm.symbol_id = s.id
-            JOIN files f ON s.file_id = f.id
-            WHERE sm.symbol_id IN ({ph})
-            ORDER BY sm.cognitive_complexity DESC""",
-        list(sym_ids),
-    ).fetchall()
+    from heapq import nlargest
+
+    # Keep ties in symbol ID order across batches. Rank once across the
+    # complete selection so a later batch can supply the highest score.
+    rows = batched_in(
+        conn,
+        """SELECT sm.cognitive_complexity, sm.nesting_depth,
+                  s.name, s.kind, s.line_start, f.path as file_path
+           FROM symbol_metrics sm
+           JOIN symbols s ON sm.symbol_id = s.id
+           JOIN files f ON s.file_id = f.id
+           WHERE sm.symbol_id IN ({ph})
+           ORDER BY sm.symbol_id""",
+        sorted(sym_ids),
+        batch_size=400,
+    )
 
     if not rows:
         return {
@@ -403,8 +392,9 @@ def _check_complexity(conn, sym_ids):
             "cognitive_complexity": r["cognitive_complexity"],
             "nesting_depth": r["nesting_depth"],
         }
-        for r in rows
-        if r["cognitive_complexity"] >= 8
+        for r in nlargest(
+            10, (r for r in rows if r["cognitive_complexity"] >= 8), key=lambda r: r["cognitive_complexity"]
+        )
     ]
 
     severity = _complexity_severity(max_cc, max_nest)
@@ -413,7 +403,7 @@ def _check_complexity(conn, sym_ids):
         "symbols_measured": len(rows),
         "max_cognitive_complexity": round(max_cc, 1),
         "max_nesting_depth": max_nest,
-        "high_complexity_symbols": high[:10],
+        "high_complexity_symbols": high,
         "severity": severity,
     }
     # W805-L Bug 3: cc=0 with no high-complexity symbols is no-data, not low.
@@ -439,48 +429,60 @@ def _check_coupling(conn, file_ids, file_paths):
 
     change_set = set(file_ids)
 
-    # Build lookups
-    id_to_path = {}
-    file_commits = {}
-    for f in conn.execute("SELECT id, path FROM files").fetchall():
-        id_to_path[f["id"]] = f["path"]
-    for fs in conn.execute("SELECT file_id, commit_count FROM file_stats").fetchall():
-        file_commits[fs["file_id"]] = fs["commit_count"] or 1
+    # A per-file OR query can repeat a full co-change scan for each
+    # staged path. Read both endpoints in batches, then replay in input
+    # order to preserve tie breaking for equal-strength partners.
+    pairs = batched_in(
+        conn,
+        """SELECT file_id_a, file_id_b, cochange_count
+           FROM git_cochange
+           WHERE cochange_count >= 2 AND (file_id_a IN ({ph}) OR file_id_b IN ({ph}))""",
+        list(change_set),
+        batch_size=400,
+    )
+    partners = {}
+    relevant = set()
+    for a, b, count in pairs:
+        if a in change_set and b in change_set:
+            continue
+        fid, partner = (a, b) if a in change_set else (b, a)
+        # SQLite can switch from two index probes to a table scan as
+        # the batch grows. Reproduce the indexed ordering for strength ties:
+        # forward partners first, then reverse, both by partner ID.
+        partners.setdefault(fid, []).append((a != fid, partner, count))
+        relevant.update((fid, partner))
+
+    ids = list(relevant)
+    id_to_path = {
+        row["id"]: row["path"]
+        for row in batched_in(conn, "SELECT id, path FROM files WHERE id IN ({ph})", ids, batch_size=400)
+    }
+    file_commits = {
+        row["file_id"]: row["commit_count"] or 1
+        for row in batched_in(
+            conn, "SELECT file_id, commit_count FROM file_stats WHERE file_id IN ({ph})", ids, batch_size=400
+        )
+    }
 
     missing = []
     min_strength = 0.3
-    min_cochanges = 2
-
     for fid in file_ids:
-        partners = conn.execute(
-            """SELECT file_id_a, file_id_b, cochange_count
-               FROM git_cochange
-               WHERE file_id_a = ? OR file_id_b = ?""",
-            (fid, fid),
-        ).fetchall()
-
-        for p in partners:
-            partner_fid = p["file_id_b"] if p["file_id_a"] == fid else p["file_id_a"]
-            cochanges = p["cochange_count"]
-            if cochanges < min_cochanges:
-                continue
-
+        for _, partner_fid, cochanges in sorted(partners.get(fid, ())):
             avg = (file_commits.get(fid, 1) + file_commits.get(partner_fid, 1)) / 2
             strength = cochanges / avg if avg > 0 else 0
             if strength < min_strength:
                 continue
 
-            if partner_fid not in change_set:
-                partner_path = id_to_path.get(partner_fid, f"file_id={partner_fid}")
-                source_path = id_to_path.get(fid, f"file_id={fid}")
-                missing.append(
-                    {
-                        "path": partner_path,
-                        "strength": round(strength, 2),
-                        "cochanges": cochanges,
-                        "partner_of": source_path,
-                    }
-                )
+            partner_path = id_to_path.get(partner_fid, f"file_id={partner_fid}")
+            source_path = id_to_path.get(fid, f"file_id={fid}")
+            missing.append(
+                {
+                    "path": partner_path,
+                    "strength": round(strength, 2),
+                    "cochanges": cochanges,
+                    "partner_of": source_path,
+                }
+            )
 
     # Deduplicate by path (keep highest strength)
     seen = {}
@@ -544,14 +546,16 @@ def _check_conventions(conn, sym_ids, min_majority_pct: float = 70.0):
     # is no real convention to violate.
     expected_by_kind: dict[str, str] = {kind: info["style"] for kind, info in by_kind.items() if info["has_majority"]}
 
-    ph = ",".join("?" for _ in sym_ids)
-    target_syms = conn.execute(
-        f"""SELECT s.name, s.kind, s.line_start, f.path as file_path
-            FROM symbols s
-            JOIN files f ON s.file_id = f.id
-            WHERE s.id IN ({ph})""",
-        list(sym_ids),
-    ).fetchall()
+    target_syms = batched_in(
+        conn,
+        """SELECT s.name, s.kind, s.line_start, f.path as file_path
+           FROM symbols s
+           JOIN files f ON s.file_id = f.id
+           WHERE s.id IN ({ph})
+           ORDER BY s.id""",
+        sorted(sym_ids),
+        batch_size=400,
+    )
 
     violations = []
     for sym in target_syms:
@@ -829,11 +833,12 @@ def _resolve_targets(conn, target, staged_paths):
     - file_ids: list of file IDs (int)
     - label: human-readable label for the target
     - resolution: W1241 Pattern-2 variant-D state — one of
-      ``{"symbol", "file", "file_substring", "fuzzy", "unresolved", "staged"}``.
+      ``{"symbol", "file", "file_substring", "fuzzy", "unresolved", "ambiguous", "staged"}``.
       The ``"staged"`` value is preflight-specific (not in the canonical
       ``_RESOLUTION_KINDS`` enum) and signals that the caller should
       omit the W1241 disclosure block — preflight on staged changes
-      isn't a single-target resolution. The other five pass through to
+      isn't a single-target resolution. Ambiguous scoped targets are disclosed
+      as unresolved with a request to disambiguate. The other five pass through to
       ``resolution_disclosure()`` directly. Pattern-1 Variant D Wave B
       added the ``file_substring`` distinction so substring-LIKE
       fallback matches surface separately from exact-path resolutions
@@ -856,7 +861,12 @@ def _resolve_targets(conn, target, staged_paths):
 
     if target:
         target_norm = target.replace("\\", "/")
-        if _looks_like_file(target_norm):
+        path, name = _qualified_file_target(target_norm)
+        if path is not None:
+            sym, alternatives = _exact_symbol_in_file(conn, path, name)
+            if alternatives:
+                return sym_ids, file_paths, file_ids, target, "ambiguous"
+        elif _looks_like_file(target_norm):
             sids, fpaths, file_tier = _resolve_file_symbols(conn, target_norm)
             # Pattern-1 Variant D Wave B: gate the not-found branch on
             # tier=None rather than ``not sids`` so a file indexed with
@@ -874,7 +884,8 @@ def _resolve_targets(conn, target, staged_paths):
                     file_ids.append(row["id"])
             label = target_norm
             return sym_ids, file_paths, file_ids, label, file_tier
-        sym = find_symbol(conn, target)
+        else:
+            sym = find_symbol(conn, target)
         if sym is None:
             return sym_ids, file_paths, file_ids, f"{target} (not found)", "unresolved"
         sym_ids.add(sym["id"])
@@ -1183,7 +1194,11 @@ def preflight(ctx, target, staged):
             # so the verdict / next-step hint show the bare query text.
             display_label = label.removesuffix(" (not found)")
             verdict = f"target not found — `{display_label}` is not in the index"
-            if staged_message:
+            ambiguous = resolution == "ambiguous"
+            if ambiguous:
+                resolution = "unresolved"
+                verdict = f"Ambiguous target {display_label}. Use file:qualified_name to select one declaration."
+            elif staged_message:
                 verdict = staged_message
             # W1243 — Pattern-2 variant-D disclosure on the unresolved
             # path. ``_resolve_targets`` stamps ``"unresolved"`` for the
@@ -1206,6 +1221,8 @@ def preflight(ctx, target, staged):
                 "error": staged_message or "No symbols found",
                 **staged_status,
             }
+            if ambiguous:
+                not_found_summary.update(error="Ambiguous target", state="ambiguous")
             if disclosure is not None:
                 not_found_summary["resolution"] = disclosure["resolution"]
             not_found_envelope_kwargs: dict = {"summary": not_found_summary}
@@ -1243,7 +1260,7 @@ def preflight(ctx, target, staged):
                 click.echo(to_json(not_found_envelope))
             else:
                 click.echo(f"VERDICT: {verdict}")
-                if staged_message:
+                if staged_message or ambiguous:
                     return
                 click.echo()
                 click.echo(f"  Try `roam search {display_label}` to find similar names,")

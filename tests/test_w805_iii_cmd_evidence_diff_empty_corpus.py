@@ -1,53 +1,4 @@
-"""W805-III: Empty-corpus Pattern-2 + Pattern-1-V-D smoke test on ``cmd_evidence_diff``.
-
-Sixty-first-in-batch W805 sweep. Predicate-producer-family peer of
-cmd_cga (W805-FFF -- 6 REAL BUGS, empty merkle equals SHA-256(empty)).
-Where cmd_cga produces a ``ChangeEvidence``-adjacent in-toto predicate
-over the indexed graph, cmd_evidence_diff CONSUMES two
-``ChangeEvidence`` packets from disk and diffs them. Same evidence-
-compiler axis, opposite verb (produce vs. compare).
-
-W978 first-hypothesis discipline: empirical probe across (truly empty
-packets = ``{}`` on both sides) and (clean packet pair = realistic
-``ChangeEvidence`` fixtures) shows cmd_evidence_diff DOES exhibit a
-Pattern-2 + Pattern-1-V-D bug:
-
-  * Two ``{}`` empty packets -> ``verdict: "no drift between packets"``
-    with ``partial_success: false``, NO ``state`` field, NO
-    ``resolution`` field. The verdict is BYTE-IDENTICAL to the verdict
-    emitted when the user diffs two valid, identical packets (e.g. a
-    re-run of the same PR). An agent consuming the envelope cannot tell:
-      (a) both packets are valid + identical (real "no drift"), vs.
-      (b) both packets are empty/degenerate stubs (no real comparison
-          was performed -- the empty packets agree on having no
-          structured evidence at all, which is trivially "no drift").
-
-This is a real Pattern-2 silent-SAFE bug AND a Pattern-1-V-D silent-
-success-on-degraded-resolution bug. The "no drift" verdict masks
-degenerate input -- a reviewer reading the envelope is told the two
-packets are equivalent when in fact neither packet carried any
-structured evidence to begin with.
-
-BUG class: Pattern-2 (silent fallback) + Pattern-1-V-D (silent success
-on degraded resolution). file:line --
-``src/roam/commands/cmd_evidence_diff.py:280-304`` (``_build_verdict``
-returns "no drift between packets" without checking input-packet
-degeneracy) + ``cmd_evidence_diff.py:434-454`` (summary lacks
-``state`` / ``resolution`` / ``partial_success: True`` when both
-packets are degenerate).
-
-This test pins via xfail-strict on the bug assertions and positive
-regression pins on the disclosure-shape invariants that SHOULD hold.
-
-W805 sweep tally update (incl. this entry):
-  * Aggregator-family bugs: ~6+ (cmd_brief / cmd_audit / cmd_dogfood
-    etc., all _compound_envelope-rooted) -- unchanged.
-  * Predicate-producer family: cmd_cga (W805-FFF) -- producer.
-  * Predicate-consumer family: cmd_evidence_diff (W805-III) -- NEW.
-    First evidence-CONSUMER bug. Producer + consumer are now BOTH
-    pinned, completing the empty-input audit symmetry across the
-    evidence-compiler thesis (W170/W174).
-"""
+"""Empty evidence comparisons must remain distinguishable from identical supported packets."""
 
 from __future__ import annotations
 
@@ -196,25 +147,13 @@ def test_empty_corpus_envelope_has_verdict(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# 4. State is explicit on empty packets  (xfail-strict: real bug)
+# 4. State is explicit on empty packets
 #
 #     Pattern-2 invariant: degenerate input (both packets are ``{}``)
-#     must disclose ``summary.state``. cmd_evidence_diff CURRENTLY
-#     emits no state field -- pinned via xfail-strict.
+#     must disclose summary.state.
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "W805-III Pattern-2 bug: cmd_evidence_diff emits no `state` field when "
-        "both input packets are degenerate (empty `{}`). Verdict reads 'no drift "
-        "between packets' indistinguishable from a valid identical-packet "
-        "comparison. Fix: cmd_evidence_diff.py:280-304 must set "
-        "summary.state='empty_packets' (or similar) when both packets are "
-        "structurally empty."
-    ),
-)
 def test_empty_corpus_state_explicit(tmp_path):
     """Empty packets -> ``summary.state`` MUST be explicitly set (e.g.
     ``"empty_packets"`` / ``"degenerate_input"``), NOT a silent green
@@ -228,20 +167,10 @@ def test_empty_corpus_state_explicit(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# 5. partial_success must be True on empty packets  (xfail-strict: real bug)
+# 5. partial_success must be True on empty packets
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "W805-III Pattern-2 bug: cmd_evidence_diff emits partial_success=false on "
-        "two empty `{}` packets. The diff compared nothing against nothing -- "
-        "trivially 'no drift'. Fix: set partial_success=True whenever both packets "
-        "have no structured evidence (no schema_version, no content_hash, no refs, "
-        "no findings, no completeness data)."
-    ),
-)
 def test_empty_corpus_partial_success_set(tmp_path):
     """Pattern-2: degenerate input flips ``partial_success``."""
     p1 = _write_empty(tmp_path / "old.json")
@@ -258,16 +187,6 @@ def test_empty_corpus_partial_success_set(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "W805-III Pattern-2 bug: empty-packet verdict reads 'no drift between "
-        "packets'. LAW 6 requires the verdict to stand alone; an agent reading "
-        "just this string cannot tell the inputs were empty stubs. Fix: include "
-        "'empty packets' / 'degenerate' / '(no evidence)' in the verdict when "
-        "both packets carry no structured evidence."
-    ),
-)
 def test_empty_corpus_law6_verdict_standalone(tmp_path):
     """LAW 6 (compression forces domain neutrality): the verdict alone
     must signal degeneracy on empty input."""
@@ -314,7 +233,7 @@ def test_missing_packet_disclosure(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# 8. No silent "no drift" verdict on empty packets  (xfail-strict)
+# 8. No silent "no drift" verdict on empty packets
 #
 #     The Pattern-2 invariant pin: empty-packet input MUST NOT emit a
 #     verdict indistinguishable from a real valid-identical-packets
@@ -324,17 +243,6 @@ def test_missing_packet_disclosure(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "W805-III Pattern-2 bug (W805-FFF empty-hash family analog on consumer "
-        "side): empty-packet verdict reads 'no drift between packets' exactly "
-        "like a valid identical-packet diff. An agent reading the verdict cannot "
-        "tell which one ran. Fix: prefix with 'EMPTY PACKETS:' / 'degenerate "
-        "input' / 'no evidence to diff' when both packets have no structured "
-        "evidence."
-    ),
-)
 def test_no_silent_no_diff_on_empty(tmp_path):
     """The verdict MUST NOT collapse to the same green 'no drift' string
     used for valid identical packets. Agent-safety: a silent 'no drift'
@@ -381,3 +289,30 @@ def test_clean_corpus_emits_real_diff(tmp_path):
     # And the verdict must NOT be the empty-input "no drift" string.
     verdict = summary["verdict"].lower()
     assert "no drift" not in verdict, f"real-diff verdict regressed to empty-input string: {verdict!r}"
+
+
+def test_no_false_success_in_text_or_one_sided_packets(tmp_path):
+    old = _write_empty(tmp_path / "old.json")
+    new = _write_empty(tmp_path / "new.json")
+    text = _invoke_diff(old, new, json_mode=False).output.lower()
+    assert "empty packets" in text and "no drift" not in text
+    new = _write_real(new)
+    summary = _parse_envelope(_invoke_diff(old, new))["summary"]
+    assert summary["partial_success"] and summary["state"] == "empty_packet"
+    assert summary["identity_lineage"]["commit_sha"] == "unknown"
+    summary = _parse_envelope(_invoke_diff(new, new))["summary"]
+    assert not summary["partial_success"] and "no drift" in summary["verdict"]
+
+
+def test_unreadable_packet_does_not_invent_drift_from_the_readable_packet(tmp_path):
+    broken = tmp_path / "broken.json"
+    broken.write_text("{", encoding="utf-8")
+    good = _write_real(tmp_path / "good.json")
+    for old, new in ((broken, good), (good, broken)):
+        result = _parse_envelope(_invoke_diff(old, new))
+        summary = result["summary"]
+        assert summary["partial_success"] and summary["state"] == "packet_unavailable"
+        assert not summary["hash_drift"] and not summary["schema_drift"]
+        assert not summary["changed_verdicts"]
+        assert "changed" not in summary["verdict"]
+        assert "no drift" not in summary["verdict"]

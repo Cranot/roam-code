@@ -1,7 +1,7 @@
 {
   "name": "Roam Code — Local code analysis for coding agents",
   "short_name": "Roam",
-  "description": "Local code analysis and checks for coding agents. Query code relationships, explore implementation choices, and check changes with free CLI and MCP tools.",
+  "description": "Free local tools for coding agents. Trace dependencies, explore algorithm choices and review a change with the CLI and MCP. Compare saved results with the CLI.",
   "start_url": "/",
   "scope": "/",
   "display": "browser",

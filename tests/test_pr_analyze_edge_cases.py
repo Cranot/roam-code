@@ -186,9 +186,9 @@ def test_drift_handles_baseline_without_summary():
         "rule_violations": [],
     }
     drift = _compute_drift(cur, base)
-    # Should default missing baseline values to 0 — no crash.
+    # No prior score exists to establish a 30-point regression.
     assert drift is not None
-    assert drift["blast_radius_delta"] == 30
+    assert drift["blast_radius_delta"] is None
     assert drift["ai_likelihood_delta"] == 20
 
 
@@ -199,9 +199,10 @@ def test_drift_handles_current_without_summary():
     }
     cur = {"rule_violations": []}
     drift = _compute_drift(cur, base)
-    # Defaults to 0 for missing fields → improvement signal.
+    # Losing a measurement cannot establish a 50-point improvement.
     assert drift is not None
-    assert drift["blast_radius_delta"] == -50
+    assert drift["blast_radius_delta"] is None
+    assert not drift["improvement"]
 
 
 def test_detect_primary_language_resolves_ambiguity():

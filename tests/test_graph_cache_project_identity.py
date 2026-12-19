@@ -160,3 +160,56 @@ def test_cache_invalidates_when_the_index_changes(tmp_path):
 
     assert second is not first, "stale graph served after the index changed"
     assert "alpha_added" in _names(second)
+
+
+class _StreamingIndex(sqlite3.Connection):
+    """Fail if a graph query buffers its entire result alongside the graph."""
+
+    def execute(self, sql, *args):
+        cursor = super().execute(sql, *args)
+        if sql.lstrip().upper().startswith("SELECT"):
+            return (row for row in cursor)
+        return cursor
+
+
+def test_symbol_graph_streams_ordered_rows_and_skips_orphans(tmp_path):
+    db = _make_index(tmp_path / "symbols.db", ALPHA)
+    with sqlite3.connect(db, factory=_StreamingIndex) as conn:
+        conn.row_factory = sqlite3.Row
+        conn.executescript(
+            """
+            INSERT INTO symbols VALUES (0, 'start', 'function', NULL, 1);
+            INSERT INTO symbols VALUES (3, 'orphan', 'function', NULL, 99);
+            INSERT INTO edges VALUES (1, 2, 'calls'), (1, 0, 'reads'), (1, 2, 'writes'),
+                                     (0, 0, 'calls'), (3, 0, 'calls'), (0, 3, 'calls');
+            """
+        )
+        graph = build_symbol_graph(conn)
+        assert list(graph) == [0, 1, 2]
+        assert list(graph.edges(data="kind")) == [(0, 0, "calls"), (1, 0, "reads"), (1, 2, "writes")]
+        assert graph.nodes[0] == dict(name="start", kind="function", qualified_name=None, file_path="symbols.py")
+        assert graph.nodes[1]["file_path"] is graph.nodes[2]["file_path"]
+        assert graph.nodes[1]["kind"] is graph.nodes[2]["kind"]
+        assert build_symbol_graph(conn) is graph
+    conn.close()
+
+
+def test_file_graph_streams_ordered_rows_and_skips_orphans(tmp_path):
+    db = _make_index(tmp_path / "files.db", ALPHA)
+    with sqlite3.connect(db, factory=_StreamingIndex) as conn:
+        conn.executescript(
+            """
+            INSERT INTO files VALUES (2, 'two.py', 'python');
+            CREATE TABLE file_edges (source_file_id, target_file_id, kind, symbol_count);
+            INSERT INTO file_edges VALUES (1, 2, 'calls', 4), (2, 1, 'imports', 1),
+                                          (1, 2, 'reads', 7), (2, 3, 'imports', 1);
+            """
+        )
+        graph = builder.build_file_graph(conn)
+        assert list(graph) == [1, 2]
+        assert list(graph.edges(data=True)) == [
+            (1, 2, {"kind": "reads", "symbol_count": 7}),
+            (2, 1, {"kind": "imports", "symbol_count": 1}),
+        ]
+        assert builder.build_file_graph(conn) is graph
+    conn.close()

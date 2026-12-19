@@ -36,6 +36,7 @@ def launches(monkeypatch):
 
     def run(argv, **kwargs):
         calls.append((argv, kwargs))
+        Path(argv[argv.index("--junitxml") + 1]).with_name("targets.bin").write_bytes(b"\x01")
         Path(argv[argv.index("--junitxml") + 1]).write_text(
             '<testsuites><testsuite tests="1" failures="0" errors="0" skipped="0">'
             '<testcase name="test_app"/></testsuite></testsuites>',

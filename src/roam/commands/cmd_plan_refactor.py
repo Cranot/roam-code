@@ -29,7 +29,7 @@ from roam.commands.context_helpers import (
 from roam.commands.context_helpers import (
     summarize_tests as _summarize_tests,
 )
-from roam.commands.resolve import ensure_index, find_symbol, symbol_not_found
+from roam.commands.resolve import ensure_index, find_symbol, symbol_ambiguity, symbol_not_found
 from roam.db.connection import open_db
 from roam.output.formatter import (
     budget_truncate,
@@ -355,7 +355,10 @@ def plan_refactor(ctx, symbol, operation, target_file, max_steps):
             else:
                 click.echo(f"VERDICT: {verdict}")
             return
-        sym = find_symbol(conn, symbol)
+        sym = find_symbol(conn, symbol, scoped_candidates=True)
+        if sym and "_scoped_candidates" in sym:
+            click.echo(symbol_ambiguity("plan-refactor", symbol, sym, json_mode=json_mode))
+            return
         if sym is None:
             # W1280 — Pattern-2c Convention (c): unresolved exits 0 with a
             # resolution=unresolved + partial_success disclosure so agents

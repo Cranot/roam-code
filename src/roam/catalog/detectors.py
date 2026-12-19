@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import ast
 import functools
+import hashlib
 import json
 import logging
 import os
@@ -645,7 +646,7 @@ def _dedupe(seq: list[str]) -> list[str]:
 # `roam math` on a 50K-file monorepo would hold every loop-bearing file's
 # full source in memory simultaneously. Eviction by insertion order
 # (Python dict invariant) keeps the cap honest with O(1) overhead.
-_FILE_LINES_CACHE: dict[tuple[str, float], list[str]] = {}
+_FILE_LINES_CACHE: dict[tuple[str, int, int], list[str]] = {}
 _FILE_LINES_CACHE_MAX = 4096  # entries; ~10MB at a typical 2.5KB/file avg
 
 # File-scope for catalog detectors (set by run_detectors when scope_file_ids is
@@ -658,16 +659,14 @@ _DETECTOR_SCOPE_PATHS: set[str] | None = None
 
 
 def _file_lines_cached(path: str) -> list[str]:
-    # key by (path, mtime). Without the mtime guard,
-    # a relative path like "svc.py" could collide across test fixtures
-    # that monkeypatch.chdir into different temp dirs but write the same
-    # filename. Cache survives within one process but never returns stale
-    # bytes after the file has been rewritten.
+    # Relative paths and rounded mtimes can coincide across independent checkouts.
+    # run_detectors clears this cache between assessments.
+    path = os.path.abspath(path)
     try:
-        mtime = os.path.getmtime(path)
+        info = os.stat(path)
     except OSError:
-        mtime = 0.0
-    cache_key = (path, mtime)
+        return []
+    cache_key = (path, info.st_mtime_ns, info.st_size)
     cached = _FILE_LINES_CACHE.get(cache_key)
     if cached is not None:
         return cached
@@ -683,6 +682,11 @@ def _file_lines_cached(path: str) -> list[str]:
         del _FILE_LINES_CACHE[first_key]
     _FILE_LINES_CACHE[cache_key] = lines
     return lines
+
+
+def _skip_symbol_path(path: str) -> bool:
+    """Skip local-only work before reading source or classifying calls."""
+    return (_DETECTOR_SCOPE_PATHS is not None and path not in _DETECTOR_SCOPE_PATHS) or _is_test_path(path)
 
 
 def _read_symbol_source(path: str, line_start: int | None, line_end: int | None) -> str:
@@ -964,6 +968,320 @@ _RE_REDUCE_SPREAD_OBJ = re.compile(
 )
 
 
+def _same_expr(a: ast.AST, b: ast.AST) -> bool:
+    """Compare two read expressions, independent of source positions."""
+    return ast.dump(a) == ast.dump(b)
+
+
+def _guarded_bucket(loop: ast.AST, call: ast.Call) -> bool:
+    """A missing-key guard creates the same bucket that receives the item."""
+    method = call.func
+    if not (isinstance(method, ast.Attribute) and method.attr == "append" and len(call.args) == 1):
+        return False
+    bucket = method.value
+    if not isinstance(bucket, ast.Subscript) or not isinstance(bucket.value, ast.Name):
+        return False
+    body = loop.body
+    for guard, use in zip(body, body[1:]):
+        if not (isinstance(use, ast.Expr) and use.value is call and isinstance(guard, ast.If)):
+            continue
+        test = guard.test
+        if not (
+            isinstance(test, ast.Compare)
+            and len(test.ops) == 1
+            and isinstance(test.ops[0], ast.NotIn)
+            and _same_expr(test.left, bucket.slice)
+            and _same_expr(test.comparators[0], bucket.value)
+            and len(guard.body) == 1
+            and not guard.orelse
+        ):
+            continue
+        init = guard.body[0]
+        if (
+            isinstance(init, ast.Assign)
+            and len(init.targets) == 1
+            and isinstance(init.value, ast.List)
+            and not init.value.elts
+        ):
+            target = init.targets[0]
+            return (
+                isinstance(target, ast.Subscript)
+                and _same_expr(target.value, bucket.value)
+                and _same_expr(target.slice, bucket.slice)
+            )
+    return False
+
+
+def _extreme_update(node: ast.If) -> bool:
+    test = node.test
+    if not (
+        isinstance(test, ast.Compare)
+        and len(test.ops) == 1
+        and isinstance(test.ops[0], (ast.Lt, ast.Gt, ast.LtE, ast.GtE))
+    ):
+        return False
+    for statement in node.body:
+        if isinstance(statement, ast.Assign) and len(statement.targets) == 1:
+            target = statement.targets[0]
+            if isinstance(target, ast.Name):
+                for left, right in ((test.left, test.comparators[0]), (test.comparators[0], test.left)):
+                    if isinstance(left, ast.Name) and target.id == left.id and _same_expr(right, statement.value):
+                        return True
+    return False
+
+
+def _moves_indexed_item(node: ast.Assign) -> bool:
+    """Match a shift or exchange within one collection, ignoring metadata writes."""
+    if len(node.targets) != 1:
+        return False
+    dest, source = node.targets[0], node.value
+
+    def indexed(part):
+        return (
+            isinstance(part, ast.Subscript)
+            and isinstance(part.value, ast.Name)
+            and not isinstance(part.slice, ast.Slice)
+        )
+
+    def same_slot(left, right):
+        return _same_expr(left.value, right.value) and _same_expr(left.slice, right.slice)
+
+    if indexed(dest) and indexed(source):
+        return _same_expr(dest.value, source.value) and not _same_expr(dest.slice, source.slice)
+    if not (
+        isinstance(dest, (ast.List, ast.Tuple))
+        and isinstance(source, (ast.List, ast.Tuple))
+        and len(dest.elts) == len(source.elts) == 2
+        and all(indexed(n) for n in (*dest.elts, *source.elts))
+    ):
+        return False
+    a, b = dest.elts
+    return (
+        _same_expr(a.value, b.value)
+        and not _same_expr(a.slice, b.slice)
+        and same_slot(a, source.elts[1])
+        and same_slot(b, source.elts[0])
+    )
+
+
+def _repeated_text_update(loop, node, acc):
+    """Reject a fresh receiver per iteration and a single addition on an exit path."""
+    if isinstance(loop, (ast.For, ast.AsyncFor)) and any(
+        isinstance(n, ast.Name) and n.id == acc for n in ast.walk(loop.target)
+    ):
+        return False
+    # Stay in this loop. In particular a break in a nested search cannot
+    # establish that the outer text update happens just once.
+    from roam.catalog.python_idioms import _loop_context
+
+    for other, owner in _loop_context(loop):
+        if owner is not None or other is node:
+            continue
+        if isinstance(other, (ast.Assign, ast.AnnAssign, ast.NamedExpr)):
+            targets = other.targets if isinstance(other, ast.Assign) else [other.target]
+            if any(isinstance(t, ast.Name) and t.id == acc for t in targets):
+                return False
+    # A literal pair of fields cannot grow with input length. A starred
+    # expansion can, even if its list display has just one expression.
+    if (
+        isinstance(loop, ast.For)
+        and isinstance(loop.iter, (ast.Tuple, ast.List))
+        and len(loop.iter.elts) <= 2
+        and not any(isinstance(x, ast.Starred) for x in loop.iter.elts)
+    ):
+        return False
+
+    # Climb through nested branches. An exit after the enclosing branch
+    # also bounds this update. Stop at unfamiliar control flow.
+    parents = {
+        child: (parent, body, idx)
+        for parent in ast.walk(loop)
+        if isinstance(parent, (ast.If, ast.For, ast.While, ast.AsyncFor))
+        for body in (parent.body, parent.orelse)
+        for idx, child in enumerate(body)
+    }
+    current = node
+    while current is not loop and current in parents:
+        current, body, idx = parents[current]
+        for following in body[idx + 1 :]:
+            if isinstance(following, (ast.Break, ast.Return)):
+                return False
+            if not isinstance(following, (ast.Expr, ast.Assign, ast.AnnAssign, ast.Pass)):
+                return True
+    return True
+
+
+def _python_loop_site(conn, row, task):
+    """Check shortlisted symbols against the indexed source before interpreting loop roles."""
+    from roam.catalog.python_idioms import _SCAN_REPORTS, SourceMismatch, _file_text, _loop_context
+
+    if _DETECTOR_SCOPE_PATHS is not None and row["file_path"] not in _DETECTOR_SCOPE_PATHS:
+        return None
+    reports = _SCAN_REPORTS.get()
+    stats = dict(selected=0, checked=0, stale=0, unreadable=0, unparsed=0, missing_hash=0)
+    if reports is not None:
+        stats = reports.setdefault("python_symbol_scans", {}).setdefault(task, stats)
+    stats["selected"] += 1
+    if not row["source_hash"]:
+        stats["missing_hash"] += 1
+        return None
+    try:
+        text = _file_text(conn, row["file_id"], expected_hash=row["source_hash"])
+    except SourceMismatch:
+        stats["stale"] += 1
+        return None
+    if text is None:
+        stats["unreadable"] += 1
+        return None
+    snippet = "\n".join(text.split("\n", row["line_end"])[row["line_start"] - 1 : row["line_end"]])
+    if (task == "groupby" and ("not" not in snippet or "append" not in snippet)) or (
+        task in {"quadratic-string", "string-concat"} and "+" not in snippet
+    ):
+        stats["checked"] += 1
+        return None
+    try:
+        tree = ast.parse(textwrap.dedent(snippet))
+    except (SyntaxError, ValueError, RecursionError):
+        stats["unparsed"] += 1
+        return None
+    if (
+        not tree.body
+        or not isinstance(fn := tree.body[0], (ast.FunctionDef, ast.AsyncFunctionDef))
+        or fn.name != row["name"]
+    ):
+        stats["unparsed"] += 1
+        return None
+    stats["checked"] += 1
+    name = re.sub(r"([a-z])([A-Z])", r"\1_\2", fn.name).casefold().split("_")
+    if task == "accumulation" and not set(name).intersection({"sum", "total", "accumulate", "totals"}):
+        return None
+    if task == "manual-power" and not set(name).intersection({"pow", "power", "exp", "exponent", "exponentiate"}):
+        return None
+
+    # A name alone is not proof of a scalar, an ordering or a container type.
+    initial = {}
+    for statement in fn.body:
+        if (
+            isinstance(statement, ast.Assign)
+            and len(statement.targets) == 1
+            and isinstance(statement.targets[0], ast.Name)
+        ):
+            initial[statement.targets[0].id] = statement
+        elif isinstance(statement, ast.AnnAssign) and isinstance(statement.target, ast.Name) and statement.value:
+            initial[statement.target.id] = statement
+
+    def matches(node, loop):
+        if task == "busy-wait":
+            return isinstance(node, ast.Call) and _short_sleep(node, loop)
+        if task == "groupby":
+            return isinstance(node, ast.Expr) and isinstance(node.value, ast.Call) and _guarded_bucket(loop, node.value)
+        if task == "max-min":
+            return isinstance(node, ast.If) and _extreme_update(node)
+        if task == "sorting":
+            return isinstance(node, ast.Assign) and _moves_indexed_item(node)
+        if task == "manual-gcd":
+            return isinstance(node, (ast.BinOp, ast.AugAssign)) and isinstance(node.op, ast.Mod)
+        if task == "unique":
+            return (
+                isinstance(node, ast.If)
+                and isinstance(node.test, ast.Compare)
+                and any(isinstance(op, ast.Eq) for op in node.test.ops)
+                and any(isinstance(s, ast.Break) for s in node.body)
+                and isinstance(loop, ast.For)
+                and isinstance(loop.iter, ast.Name)
+                and any(
+                    isinstance(s, ast.Expr)
+                    and isinstance(s.value, ast.Call)
+                    and isinstance(s.value.func, ast.Attribute)
+                    and s.value.func.attr == "append"
+                    and _same_expr(s.value.func.value, loop.iter)
+                    for s in loop.orelse
+                )
+            )
+
+        if isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name):
+            acc, op, term = node.target.id, node.op, node.value
+        elif (
+            isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+            and isinstance(node.value, ast.BinOp)
+        ):
+            acc, op, term = node.targets[0].id, node.value.op, node.value.right
+            if task == "string-reverse":
+                init = initial.get(acc)
+                return (
+                    init is not None
+                    and init.lineno < loop.lineno
+                    and isinstance(init.value, ast.Constant)
+                    and init.value.value == ""
+                    and isinstance(op, ast.Add)
+                    and isinstance(term, ast.Name)
+                    and term.id == acc
+                    and isinstance(loop, ast.For)
+                    and isinstance(loop.target, ast.Name)
+                    and isinstance(node.value.left, ast.Name)
+                    and loop.target.id == node.value.left.id
+                )
+            if not isinstance(node.value.left, ast.Name) or node.value.left.id != acc:
+                return False
+        else:
+            return False
+        init = initial.get(acc)
+        if init is None or init.lineno >= loop.lineno:
+            return False
+        if task in {"quadratic-string", "string-concat"}:
+            return (
+                isinstance(op, ast.Add)
+                and (
+                    isinstance(init.value, ast.JoinedStr)
+                    or (isinstance(init.value, ast.Constant) and isinstance(init.value.value, str))
+                )
+                and (task == "string-concat" or isinstance(node, ast.AugAssign))
+                and _repeated_text_update(loop, node, acc)
+            )
+        if not isinstance(init.value, ast.Constant):
+            return False
+        if task == "accumulation":
+            return type(init.value.value) in (int, float) and isinstance(op, ast.Add)
+        if task == "manual-power" and isinstance(op, ast.Mult):
+            if (
+                type(init.value.value) not in (int, float)
+                or init.value.value != 1
+                or not isinstance(loop, ast.For)
+                or not isinstance(loop.iter, ast.Call)
+                or not isinstance(loop.iter.func, ast.Name)
+                or loop.iter.func.id != "range"
+            ):
+                return False
+            # A product of successive loop elements is not a power of one base.
+            return (
+                isinstance(term, ast.Constant)
+                and type(term.value) in (int, float)
+                or isinstance(term, ast.Name)
+                and not any(
+                    isinstance(n, ast.Name) and n.id == term.id and isinstance(n.ctx, (ast.Store, ast.Del))
+                    for n in ast.walk(loop)
+                )
+            )
+        return False
+
+    # Modulo and sleep calls can occur inside expressions. A guarded
+    # append must be a direct statement in the loop body.
+    nodes = _loop_context(fn, statements_only=task not in {"manual-gcd", "busy-wait"})
+    line = min(
+        (n.value.lineno if task == "groupby" else n.lineno for n, loop in nodes if loop and matches(n, loop)),
+        default=None,
+    )
+    if line is None:
+        return None
+    return {
+        "match_line": row["line_start"] + line - 1,
+        "snippet": snippet,
+        "matched_patterns": [snippet.splitlines()[line - 1].strip()[:140]],
+    }
+
+
 @algorithm_detector(
     task_id="sorting",
     languages=(),
@@ -974,8 +1292,8 @@ def detect_manual_sort(conn: sqlite3.Connection) -> list[dict]:
     """Symbols named *sort* with nested loops, comparisons, and subscript
     access (swap pattern).  No call to built-in sort."""
     rows = conn.execute(
-        "SELECT s.id, s.name, s.qualified_name, s.kind, f.path as file_path, "
-        "s.line_start, ms.has_nested_loops, ms.calls_in_loops, "
+        "SELECT s.id, s.name, s.qualified_name, s.kind, f.path as file_path, f.id AS file_id, f.hash AS source_hash, "
+        "s.line_start, s.line_end, f.language, ms.has_nested_loops, ms.calls_in_loops, "
         "ms.loop_with_compare, ms.subscript_in_loops "
         "FROM symbols s "
         "JOIN files f ON s.file_id = f.id "
@@ -995,13 +1313,19 @@ def detect_manual_sort(conn: sqlite3.Connection) -> list[dict]:
             continue
         # Subscript access in loops strengthens the signal (swap pattern)
         conf = "high" if r["subscript_in_loops"] else "medium"
+        site = {}
+        if r["language"] == "python":
+            site = _python_loop_site(conn, r, "sorting")
+            if site is None:
+                continue
         results.append(
             _finding(
                 "sorting",
                 "manual-sort",
                 r,
-                "Nested loops with comparisons in sort-named function",
+                "Nested comparisons in a sort candidate. Check stability and in-place mutation.",
                 conf,
+                **site,
             )
         )
     return results
@@ -1075,7 +1399,7 @@ def detect_manual_power(conn: sqlite3.Connection) -> list[dict]:
     """Loop-based exponentiation in power/exponent-named functions."""
     try:
         rows = conn.execute(
-            "SELECT s.id, s.name, s.qualified_name, s.kind, f.path as file_path, "
+            "SELECT s.id, s.name, s.qualified_name, s.kind, f.path as file_path, f.id AS file_id, f.hash AS source_hash, "
             "s.line_start, s.line_end, f.language, ms.loop_depth, ms.loop_with_multiplication, "
             "ms.calls_in_loops, ms.calls_in_loops_qualified "
             "FROM symbols s "
@@ -1090,7 +1414,7 @@ def detect_manual_power(conn: sqlite3.Connection) -> list[dict]:
         ).fetchall()
     except sqlite3.Error:
         rows = conn.execute(
-            "SELECT s.id, s.name, s.qualified_name, s.kind, f.path as file_path, "
+            "SELECT s.id, s.name, s.qualified_name, s.kind, f.path as file_path, f.id AS file_id, f.hash AS source_hash, "
             "s.line_start, s.line_end, f.language, ms.loop_depth, 0 as loop_with_multiplication, "
             "ms.calls_in_loops, '' as calls_in_loops_qualified "
             "FROM symbols s "
@@ -1111,12 +1435,26 @@ def detect_manual_power(conn: sqlite3.Connection) -> list[dict]:
         calls = _iter_loop_calls(r)
         if _call_in(calls, {"pow", "Math.pow", "std::pow", "math.pow", "BigInteger.modPow"}):
             continue
+        if r["language"] == "python":
+            site = _python_loop_site(conn, r, "manual-power")
+            if site:
+                results.append(
+                    _finding(
+                        "manual-power",
+                        "loop-multiply",
+                        r,
+                        "Repeated multiplication by a fixed expression. Check exponent bounds and numeric precision.",
+                        "medium",
+                        **site,
+                    )
+                )
+            continue
         snippet = _read_symbol_source(r["file_path"], r["line_start"], r["line_end"])
         pattern = re.compile(r"\b(\w+)\s*(?:\*=|=\s*\1\s*\*)")
         language = r["language"]
         # A product is not exponentiation. Require repeated multiplication of
         # the same accumulator in a loop, not a single per-item calculation.
-        if language not in {"python", "javascript", "typescript", "tsx", "go", "rust", "java", "c", "cpp"}:
+        if language not in {"javascript", "typescript", "tsx", "go", "rust", "java", "c", "cpp"}:
             continue
         match = next((m for m in pattern.finditer(snippet) if _match_is_in_loop(snippet, m.start(), language)), None)
         if match is None:
@@ -1127,7 +1465,7 @@ def detect_manual_power(conn: sqlite3.Connection) -> list[dict]:
                 "manual-power",
                 "loop-multiply",
                 r,
-                "Loop multiplication used for exponentiation",
+                "Multiplication loop in a power candidate. Check that the factor stays fixed.",
                 conf,
                 match_line=(r["line_start"] or 1) + snippet[: match.start()].count("\n"),
                 snippet=snippet,
@@ -1147,8 +1485,8 @@ def detect_manual_gcd(conn: sqlite3.Connection) -> list[dict]:
     """Manual GCD loops where built-in/standard helpers are available."""
     try:
         rows = conn.execute(
-            "SELECT s.id, s.name, s.qualified_name, s.kind, f.path as file_path, "
-            "s.line_start, ms.loop_depth, ms.loop_with_modulo, "
+            "SELECT s.id, s.name, s.qualified_name, s.kind, f.path as file_path, f.id AS file_id, f.hash AS source_hash, "
+            "s.line_start, s.line_end, f.language, ms.loop_depth, ms.loop_with_modulo, "
             "ms.calls_in_loops, ms.calls_in_loops_qualified "
             "FROM symbols s "
             "JOIN files f ON s.file_id = f.id "
@@ -1160,8 +1498,8 @@ def detect_manual_gcd(conn: sqlite3.Connection) -> list[dict]:
         ).fetchall()
     except sqlite3.Error:
         rows = conn.execute(
-            "SELECT s.id, s.name, s.qualified_name, s.kind, f.path as file_path, "
-            "s.line_start, ms.loop_depth, 0 as loop_with_modulo, "
+            "SELECT s.id, s.name, s.qualified_name, s.kind, f.path as file_path, f.id AS file_id, f.hash AS source_hash, "
+            "s.line_start, s.line_end, f.language, ms.loop_depth, 0 as loop_with_modulo, "
             "ms.calls_in_loops, '' as calls_in_loops_qualified "
             "FROM symbols s "
             "JOIN files f ON s.file_id = f.id "
@@ -1182,13 +1520,19 @@ def detect_manual_gcd(conn: sqlite3.Connection) -> list[dict]:
         conf = "medium"
         if _row_value(r, "loop_with_modulo", 0):
             conf = "high"
+        site = {}
+        if r["language"] == "python":
+            site = _python_loop_site(conn, r, "manual-gcd")
+            if site is None:
+                continue
         results.append(
             _finding(
                 "manual-gcd",
                 "manual-gcd",
                 r,
-                "Manual GCD loop can be replaced with standard gcd helper",
+                "Loop in a GCD candidate. Compare sign and zero behavior with the standard helper.",
                 conf,
+                **site,
             )
         )
     return results
@@ -1204,8 +1548,8 @@ def detect_string_reverse(conn: sqlite3.Connection) -> list[dict]:
     """Manual reversal loops in reverse-named functions."""
     try:
         rows = conn.execute(
-            "SELECT s.id, s.name, s.qualified_name, s.kind, f.path as file_path, "
-            "s.line_start, ms.loop_depth, ms.loop_with_accumulator, "
+            "SELECT s.id, s.name, s.qualified_name, s.kind, f.path as file_path, f.id AS file_id, f.hash AS source_hash, "
+            "s.line_start, s.line_end, f.language, ms.loop_depth, ms.loop_with_accumulator, "
             "ms.calls_in_loops, ms.calls_in_loops_qualified "
             "FROM symbols s "
             "JOIN files f ON s.file_id = f.id "
@@ -1216,8 +1560,8 @@ def detect_string_reverse(conn: sqlite3.Connection) -> list[dict]:
         ).fetchall()
     except sqlite3.Error:
         rows = conn.execute(
-            "SELECT s.id, s.name, s.qualified_name, s.kind, f.path as file_path, "
-            "s.line_start, ms.loop_depth, ms.loop_with_accumulator, "
+            "SELECT s.id, s.name, s.qualified_name, s.kind, f.path as file_path, f.id AS file_id, f.hash AS source_hash, "
+            "s.line_start, s.line_end, f.language, ms.loop_depth, ms.loop_with_accumulator, "
             "ms.calls_in_loops, '' as calls_in_loops_qualified "
             "FROM symbols s "
             "JOIN files f ON s.file_id = f.id "
@@ -1234,13 +1578,19 @@ def detect_string_reverse(conn: sqlite3.Connection) -> list[dict]:
         calls = _iter_loop_calls(r)
         if _call_in(calls, {"reverse", "reversed", "std::reverse", "StringBuilder.reverse", "strrev"}):
             continue
+        site = {}
+        if r["language"] == "python":
+            site = _python_loop_site(conn, r, "string-reverse")
+            if site is None:
+                continue
         results.append(
             _finding(
                 "string-reverse",
                 "manual-reverse",
                 r,
-                "Manual character-loop reversal in reverse-named function",
+                "Reversal candidate. Check the sequence type and character boundaries.",
                 "low",
+                **site,
             )
         )
     return results
@@ -1367,7 +1717,7 @@ _BOUNDED_NESTED_NAMES = {
     "pixel",
     "cell",
     "permut",
-    "combin",
+    "combination",
     "cartesian",
     "product",
     "transpose",
@@ -1435,7 +1785,7 @@ def detect_nested_lookup(conn: sqlite3.Connection) -> list[dict]:
 
     A real O(n*m) hash-joinable lookup contains BOTH
 
-      1. an equality comparison on per-iteration keys
+      1. an equality comparison on per-iteration keys inside a nested loop
          (``$a->id === $b->id`` / ``a['k'] == b['k']``), AND
       2. an accumulator write gated by that equality
          (``$matched[$t->id] = $e`` / ``results.append((a, b))``).
@@ -1520,34 +1870,134 @@ def _max_sleep_arg_seconds(snippet: str) -> float | None:
     return max_seen
 
 
-def _is_operator_paced_sleep(row) -> bool:
-    snippet = _read_symbol_source(
-        row["file_path"],
-        _row_value(row, "line_start", None),
-        _row_value(row, "line_end", None),
-    )
-    max_sleep = _max_sleep_arg_seconds(snippet)
-    return max_sleep is not None and max_sleep >= _SPIN_THRESHOLD_SECONDS
+def _clock_call(expr: ast.AST) -> bool:
+    match expr:
+        case ast.Call(func=ast.Attribute(value=ast.Name(id="time"), attr="monotonic" | "time"), args=[], keywords=[]):
+            return True
+        case _:
+            return False
 
 
-def _is_busy_wait_candidate(row) -> bool:
-    if _is_test_path(row["file_path"]):
+def _deadline_sleep(loop: ast.While, call: ast.Call) -> bool:
+    """Recognize a clock bound on this loop or a checked remaining-time backoff."""
+
+    def stable(name):
+        return not any(
+            isinstance(n, ast.Name) and n.id == name and isinstance(n.ctx, (ast.Store, ast.Del)) for n in ast.walk(loop)
+        )
+
+    # Only conjunctions make the clock check mandatory on every iteration.
+    condition = loop.test
+    terms = condition.values if isinstance(condition, ast.BoolOp) and isinstance(condition.op, ast.And) else [condition]
+    for term in terms:
+        match term:
+            case ast.Compare(left=clock, ops=[ast.Lt() | ast.LtE()], comparators=[ast.Name(id=end)]):
+                if _clock_call(clock) and stable(end):
+                    return True
+
+    # Require a local exit immediately before the sleep. Merely logging
+    # a timeout, or testing the deadline in another branch, is insufficient.
+    for i, use in enumerate(loop.body):
+        if i == 0 or not (isinstance(use, ast.Expr) and use.value is call):
+            continue
+        guard = loop.body[i - 1]
+        match guard:
+            case ast.If(
+                test=ast.Compare(left=clock, ops=[ast.GtE() | ast.Gt()], comparators=[ast.Name(id=end)]),
+                body=[ast.Break() | ast.Raise() | ast.Return()],
+                orelse=[],
+            ):
+                return _clock_call(clock) and stable(end)
+        if i < 2:
+            return False
+        # A capped backoff must recompute the remaining time on each visit.
+        match loop.body[i - 2]:
+            case ast.Assign(
+                targets=[ast.Name(id=left)], value=ast.BinOp(left=ast.Name(id=end), op=ast.Sub(), right=clock)
+            ):
+                if not _clock_call(clock) or not stable(end):
+                    continue
+            case _:
+                continue
+        match guard:
+            case ast.If(
+                test=ast.Compare(left=ast.Name(id=name), ops=[ast.LtE()], comparators=[ast.Constant(value=0)]),
+                body=[ast.Break()],
+                orelse=[],
+            ) if name == left:
+                limit = call.args[0]
+                return (
+                    isinstance(limit, ast.Call)
+                    and isinstance(limit.func, ast.Name)
+                    and limit.func.id == "min"
+                    and len(limit.args) == 2
+                    and any(isinstance(arg, ast.Name) and arg.id == left for arg in limit.args)
+                )
+    return False
+
+
+def _retry_sleep(loop: ast.For, call: ast.Call) -> bool:
+    """Identify a delay between failed attempts with a final-attempt re-raise."""
+    match loop.iter:
+        case ast.Call(
+            func=ast.Name(id="range"),
+            args=[ast.BinOp(left=ast.Name(id=limit), op=ast.Add(), right=ast.Constant(value=1))],
+        ) if isinstance(loop.target, ast.Name):
+            attempt = loop.target.id
+        case _:
+            return False
+    for statement in loop.body:
+        if not isinstance(statement, ast.Try):
+            continue
+        for handler in statement.handlers:
+            for guard, use in zip(handler.body, handler.body[1:]):
+                if not (isinstance(use, ast.Expr) and use.value is call):
+                    continue
+                match guard:
+                    case ast.If(
+                        test=ast.Compare(left=ast.Name(id=i), ops=[ast.GtE() | ast.Eq()], comparators=[ast.Name(id=n)]),
+                        body=[ast.Raise(exc=None)],
+                        orelse=[],
+                    ):
+                        return i == attempt and n == limit
+    return False
+
+
+def _short_sleep(call: ast.Call, loop: ast.AST) -> bool:
+    """Check each Python sleep independently, excluding unrelated methods."""
+    if len(call.args) != 1:
         return False
+    match call.func:
+        case ast.Name(id="sleep") | ast.Attribute(value=ast.Name(id="time"), attr="sleep"):
+            delay = call.args[0]
+            if isinstance(delay, ast.Constant) and (
+                type(delay.value) not in (float, int) or not 0 <= delay.value < _SPIN_THRESHOLD_SECONDS
+            ):
+                return False
+            if isinstance(loop, ast.While):
+                return not _deadline_sleep(loop, call)
+            return not (isinstance(loop, ast.For) and _retry_sleep(loop, call))
+        case _:
+            return False
+
+
+def _busy_wait_site(conn, row) -> dict | None:
+    if _skip_symbol_path(row["file_path"]):
+        return None
     calls = _iter_loop_calls(row)
     sleep_calls = {"sleep", "time.sleep", "Thread.sleep", "usleep", "nanosleep", "Sleep"}
     if not _call_in(calls, sleep_calls):
-        return False
+        return None
     name_lower = (row["name"] or "").lower()
     if any(kw in name_lower for kw in _POLL_NAMES):
-        return False
-    snippet = _read_symbol_source(
-        row["file_path"],
-        _row_value(row, "line_start", None),
-        _row_value(row, "line_end", None),
-    )
+        return None
+    if row["language"] == "python":
+        return _python_loop_site(conn, row, "busy-wait")
+    snippet = _read_symbol_source(row["file_path"], row["line_start"], row["line_end"])
     if re.search(r"\b(?:while|for)\b[^\n]*(?:deadline|timeout)\b", snippet, re.IGNORECASE):
-        return False
-    return not _is_operator_paced_sleep(row)
+        return None
+    longest = _max_sleep_arg_seconds(snippet)
+    return None if longest is not None and longest >= _SPIN_THRESHOLD_SECONDS else {}
 
 
 @algorithm_detector(
@@ -1563,18 +2013,20 @@ def detect_busy_wait(conn: sqlite3.Connection) -> list[dict]:
     *health_check*, *monitor*, *wait_for* — these are legitimate patterns.
     """
     rows = conn.execute(
-        "SELECT s.id, s.name, s.qualified_name, s.kind, f.path as file_path, "
-        "s.line_start, ms.loop_depth, ms.calls_in_loops "
+        "SELECT s.id, s.name, s.qualified_name, s.kind, f.path as file_path, f.id AS file_id, f.hash AS source_hash, "
+        "s.line_start, s.line_end, f.language, ms.loop_depth, ms.calls_in_loops "
         "FROM symbols s "
         "JOIN files f ON s.file_id = f.id "
         "JOIN math_signals ms ON ms.symbol_id = s.id "
         "WHERE s.kind IN ('function', 'method') "
-        "AND ms.loop_depth >= 1"
+        "AND ms.loop_depth >= 1 "
+        "AND (instr(ms.calls_in_loops, 'sleep') OR instr(ms.calls_in_loops, 'Sleep'))"
     ).fetchall()
 
     results = []
     for r in rows:
-        if not _is_busy_wait_candidate(r):
+        site = _busy_wait_site(conn, r)
+        if site is None:
             continue
         results.append(
             _finding(
@@ -1583,6 +2035,7 @@ def detect_busy_wait(conn: sqlite3.Connection) -> list[dict]:
                 r,
                 "sleep() called inside a loop (busy-wait pattern)",
                 "high",
+                **site,
             )
         )
     return results
@@ -2659,7 +3112,13 @@ def detect_io_in_loop(conn: sqlite3.Connection) -> list[dict]:
 
     results = []
     for r in rows:
-        if _is_test_path(r["file_path"]):
+        if _skip_symbol_path(r["file_path"]):
+            continue
+        calls = _io_loop_calls(r)
+        if not calls:
+            continue
+        name_lower = (r["name"] or "").lower()
+        if any(kw in name_lower for kw in _IO_WRAPPER_NAMES):
             continue
         language = _row_value(r, "language", "")
         snippet = _read_symbol_source(
@@ -2667,20 +3126,12 @@ def detect_io_in_loop(conn: sqlite3.Connection) -> list[dict]:
             _row_value(r, "line_start", None),
             _row_value(r, "line_end", None),
         )
-        guard_hints = _guard_hints_from_source(language, snippet)
-        calls = _io_loop_calls(r)
-        if not calls:
-            continue
 
         high_calls, medium_calls, ambiguous_calls, frameworks, fixes = _classify_loop_call_buckets(
             calls, language, conn, r, snippet
         )
 
         if not high_calls and not medium_calls and not ambiguous_calls:
-            continue
-
-        name_lower = (r["name"] or "").lower()
-        if any(kw in name_lower for kw in _IO_WRAPPER_NAMES):
             continue
 
         # D body-level: skip if the loop iterates chunks
@@ -2693,6 +3144,7 @@ def detect_io_in_loop(conn: sqlite3.Connection) -> list[dict]:
         # production-bound issue could still exist outside the gate, but it
         # sinks to the bottom of the verdict list.
         dev_gated = _is_dev_only_block(snippet)
+        guard_hints = _guard_hints_from_source(language, snippet)
         guard_applies = bool(frameworks and guard_hints)
         evidence_io_calls = _dedupe(high_calls + medium_calls + ambiguous_calls)[:6]
         level = _demote_dev_gated_level(_pick_io_level(high_calls, medium_calls), dev_gated)
@@ -2936,6 +3388,8 @@ def _python_selection_finding(row, snippet: str, call: ast.Call, sub: ast.Subscr
         check = "Try [] (IndexError versus ValueError) and two distinct records with equal keys. Compare identity."
 
     selection = {
+        # Capture key, direction, input and slice without shipping argument text.
+        "expression_digest": hashlib.sha256((ast.dump(call) + "|" + ast.dump(sub.slice)).encode()).hexdigest(),
         "position": position,
         "index": index,
         "in_place": in_place,
@@ -2963,6 +3417,9 @@ def _python_selection_finding(row, snippet: str, call: ast.Call, sub: ast.Subscr
 
 def _python_sort_selections(row, snippet: str) -> list[dict]:
     """Bind the subscript to its producer. No arbitrary alias or control-flow inference."""
+    # Python normalizes non-ASCII identifiers. Keep those on the AST path.
+    if snippet.isascii() and not re.search(r"\bsort(?:ed)?\b", snippet):
+        return []
     try:
         tree = ast.parse(textwrap.dedent(snippet))
     except (SyntaxError, ValueError, RecursionError):
@@ -2994,9 +3451,40 @@ def _python_sort_selections(row, snippet: str) -> list[dict]:
             not shadowed and isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name) and expr.func.id == "sorted"
         )
 
+    # A directly guarded negative slice keeps all but the tail. It cannot
+    # become nlargest(k) or nsmallest(k). Ignore more complex control flow.
+    negative_slices = set()
+    for branch in nodes:
+        if not isinstance(branch, ast.If) or not isinstance(branch.test, ast.Compare):
+            continue
+        test = branch.test
+        if len(test.ops) != 1 or not branch.body:
+            continue
+        limit, zero = test.left, test.comparators[0]
+        if isinstance(test.ops[0], ast.Gt):
+            limit, zero = zero, limit
+        elif not isinstance(test.ops[0], ast.Lt):
+            continue
+        if not (
+            isinstance(limit, ast.Name)
+            and isinstance(zero, ast.Constant)
+            and type(zero.value) is int
+            and zero.value == 0
+        ):
+            continue
+        first = branch.body[0]
+        if isinstance(first, (ast.Assign, ast.Return, ast.AnnAssign)):
+            value = first.value
+            if (
+                isinstance(value, ast.Subscript)
+                and isinstance(value.slice, ast.Slice)
+                and isinstance(value.slice.upper, ast.Name)
+                and value.slice.upper.id == limit.id
+            ):
+                negative_slices.add(value)
     hits: list[tuple[int, int, dict]] = []
     for node in nodes:
-        if isinstance(node, ast.Subscript) and builtin_sort(node.value):
+        if node not in negative_slices and isinstance(node, ast.Subscript) and builtin_sort(node.value):
             hit = _python_selection_finding(row, snippet, node.value, node, in_place=False)
             if hit:
                 hits.append((node.value.lineno, node.value.col_offset, hit))
@@ -3004,9 +3492,11 @@ def _python_sort_selections(row, snippet: str) -> list[dict]:
     # of this name. A subsequent projection such as rows[0][1] is fine.
     from collections import Counter
 
-    reads = Counter(n.id for n in ast.walk(fn) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load))
+    reads = None
     scopes = (ast.Lambda, ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
     for block in [fn, *nodes]:
+        if not isinstance(block, (ast.stmt, ast.ExceptHandler, ast.match_case)):
+            continue
         for field in ("body", "orelse", "finalbody"):
             body = getattr(block, field, None)
             if not isinstance(body, list):
@@ -3031,8 +3521,17 @@ def _python_sort_selections(row, snippet: str) -> list[dict]:
                 else:
                     continue
                 uses = list(ast.walk(consumer.value))
-                if any(isinstance(n, scopes) for n in uses) or (not in_place and reads[name] != 1):
+                if any(isinstance(n, scopes) for n in uses):
                     continue
+                if not in_place:
+                    # Only an adjacent assignment needs whole-function read
+                    # counts. Include args and nested scopes in that count.
+                    if reads is None:
+                        reads = Counter(
+                            n.id for n in ast.walk(fn) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)
+                        )
+                    if reads[name] != 1:
+                        continue
                 if sum(isinstance(n, ast.Name) and n.id == name for n in uses) != 1:
                     continue
                 sub = next(
@@ -3392,7 +3891,7 @@ def detect_sort_to_select(conn: sqlite3.Connection) -> list[dict]:
     results = []
     js_files = {}
     for r in rows:
-        if _is_test_path(r["file_path"]):
+        if _skip_symbol_path(r["file_path"]):
             continue
         if r["language"] in JS_FAMILY_LANGUAGES:
             js_files.setdefault(r["file_path"], []).append(r)
@@ -3688,6 +4187,10 @@ def _broad_handler_records_error(handler: ast.ExceptHandler) -> bool:
 
 def _own_broad_handlers(snippet: str) -> list[ast.ExceptHandler]:
     """Find handlers in this symbol, excluding nested function/class scopes."""
+    from roam.catalog.python_idioms import _suite_children
+
+    if "except" not in snippet:
+        return []
     try:
         tree = ast.parse(textwrap.dedent(snippet))
     except (SyntaxError, ValueError):
@@ -3703,7 +4206,7 @@ def _own_broad_handlers(snippet: str) -> list[ast.ExceptHandler]:
         if isinstance(node, ast.ExceptHandler) and isinstance(node.type, ast.Name):
             if node.type.id in {"Exception", "BaseException"}:
                 handlers.append(node)
-        pending.extend(reversed(list(ast.iter_child_nodes(node))))
+        pending.extend(reversed(list(_suite_children(node))))
     return handlers
 
 
@@ -3742,7 +4245,7 @@ def detect_broad_except_swallow(conn: sqlite3.Connection) -> list[dict]:
     )
     results = []
     for r in rows:
-        if _is_test_path(r["file_path"]):
+        if _skip_symbol_path(r["file_path"]):
             continue
         name_lower = (r["name"] or "").lower()
         if any(name_lower.startswith(p) for p in _RECOVERY_PREFIXES):
@@ -4862,12 +5365,10 @@ def detect_branching_recursion(conn: sqlite3.Connection) -> list[dict]:
     query_cost=QUERY_COST_LOW,
 )
 def detect_quadratic_string(conn: sqlite3.Connection) -> list[dict]:
-    """String concatenation via += inside a loop — O(n^2) due to
-    immutable string reallocation in Python/Java/Go.
-    """
+    """Review string growth. The indexed pattern does not establish copying costs."""
     rows = conn.execute(
-        "SELECT s.id, s.name, s.qualified_name, s.kind, f.path as file_path, "
-        "s.line_start, ms.str_concat_in_loop "
+        "SELECT s.id, s.name, s.qualified_name, s.kind, f.path as file_path, f.id AS file_id, f.hash AS source_hash, "
+        "s.line_start, s.line_end, f.language, ms.str_concat_in_loop "
         "FROM symbols s "
         "JOIN files f ON s.file_id = f.id "
         "JOIN math_signals ms ON ms.symbol_id = s.id "
@@ -4879,13 +5380,19 @@ def detect_quadratic_string(conn: sqlite3.Connection) -> list[dict]:
     for r in rows:
         if _is_test_path(r["file_path"]):
             continue
+        site = {}
+        if r["language"] == "python":
+            site = _python_loop_site(conn, r, "quadratic-string")
+            if site is None:
+                continue
         results.append(
             _finding(
                 "quadratic-string",
                 "augment-concat",
                 r,
-                "String += in loop (O(n^2) due to immutable reallocation)",
+                "String growth in a loop. Check whether each step copies a growing prefix and who reads it.",
                 "high",
+                **site,
             )
         )
     return results
@@ -4909,7 +5416,40 @@ _RE_MAP_FIND = re.compile(
 )
 
 
-def _python_hoist_sites(tree: ast.Module, candidates: set[str]) -> dict[str, int]:
+def _hoist_definitions(conn, file_id, path):
+    """Reuse the index for locations. Parse only the helpers actually called."""
+    locations = {}
+    for kind, name, start, end in conn.execute(
+        "SELECT kind, qualified_name, line_start, line_end FROM symbols "
+        "WHERE file_id = ? AND kind IN ('function', 'method', 'class')",
+        (file_id,),
+    ):
+        if name and start and end:
+            locations[name] = None if name in locations else (kind, start, end)
+
+    @functools.lru_cache(maxsize=32)
+    def lookup(name):
+        location = locations.get(name)
+        if not location:
+            return None
+        kind, start, end = location
+        if kind == "class":
+            header = _read_symbol_source(path, start, start)
+            return kind if re.match(rf"class\s+{re.escape(name)}\b", header) else None
+        try:
+            body = ast.parse(textwrap.dedent(_read_symbol_source(path, start, end))).body
+        except (SyntaxError, ValueError, RecursionError):
+            return None
+        if len(body) == 1 and isinstance(body[0], ast.FunctionDef):
+            fn = body[0]
+            if fn.name == name.rsplit(".", 1)[-1] and not fn.decorator_list:
+                return fn
+        return None
+
+    return lookup
+
+
+def _python_hoist_sites(tree: ast.Module, candidates: set[str], *, definitions=None, owner="") -> dict[str, int]:
     """Corroborate indexed names at actual loop sites in this function.
 
     The index deduplicates callees, losing the association with arguments.
@@ -4918,6 +5458,8 @@ def _python_hoist_sites(tree: ast.Module, candidates: set[str]) -> dict[str, int
     Consider each outer loop separately. This conservatively treats names
     bound by nested loops as varying throughout the enclosing loop.
     """
+    from roam.catalog.python_idioms import _suite_children
+
     scopes = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
     loops = (ast.For, ast.AsyncFor, ast.While)
     stream_methods = {"open", "read", "readline", "readlines", "read_text", "read_bytes"}
@@ -4929,8 +5471,74 @@ def _python_hoist_sites(tree: ast.Module, candidates: set[str]) -> dict[str, int
             if isinstance(node, scopes):
                 continue
             yield node
-            if not (stop_at_loop and isinstance(node, loops)):
+            if stop_at_loop:
+                if not isinstance(node, loops):
+                    pending.extend(_suite_children(node))
+            else:
                 pending.extend(ast.iter_child_nodes(node))
+
+    # A stable handle can read the next item or observe changing state.
+    # Require receiver evidence for ambiguous method names such as poll.
+    from roam.index.complexity import _VOLATILE_LOOP_CALLS
+
+    if not tree.body or not isinstance(tree.body[0], (ast.FunctionDef, ast.AsyncFunctionDef)):
+        return {}
+    fn = tree.body[0]
+    effects = {
+        "open",
+        "json.load",
+        "pickle.load",
+        "tomllib.load",
+        "next",
+        "heapq.heappop",
+        "time.time_ns",
+        "time.perf_counter_ns",
+        "time.monotonic_ns",
+        "datetime.now",
+        "datetime.utcnow",
+        "datetime.today",
+        "datetime.datetime.now",
+        "datetime.datetime.utcnow",
+        "datetime.datetime.today",
+        "date.today",
+        "datetime.date.today",
+        "secrets.token_hex",
+        "secrets.token_bytes",
+        "secrets.token_urlsafe",
+        "secrets.choice",
+        "secrets.randbelow",
+        "os.urandom",
+        "uuid.uuid4",
+        "random.choice",
+        "random.choices",
+        "random.sample",
+        "random.shuffle",
+        "os.waitpid",
+        "sys.exit",
+        "ctx.exit",
+        "ctx.abort",
+        "click.echo",
+        "click.secho",
+    }
+    socket_methods = ("recv", "recv_into", "recvfrom", "send", "sendall")
+    for arg in (*fn.args.posonlyargs, *fn.args.args, *fn.args.kwonlyargs):
+        annotation = ast.unparse(arg.annotation).removeprefix("_") if arg.annotation else ""
+        if annotation == "socket.socket":
+            effects.update(f"{arg.arg}.{method}" for method in socket_methods)
+        elif annotation == "subprocess.Popen":
+            effects.update(f"{arg.arg}.{method}" for method in ("poll", "kill", "wait", "terminate", "communicate"))
+    shadowed = {arg.arg for arg in (*fn.args.posonlyargs, *fn.args.args, *fn.args.kwonlyargs)}
+    shadowed.update(arg.arg for arg in (fn.args.vararg, fn.args.kwarg) if arg)
+    shadowed.update(n.name for n in fn.body if isinstance(n, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)))
+    for item in walk(fn.body):
+        if isinstance(item, ast.Name) and isinstance(item.ctx, (ast.Store, ast.Del)):
+            shadowed.add(item.id)
+        elif isinstance(item, ast.alias):
+            shadowed.add(item.asname or item.name.split(".")[0])
+        if isinstance(item, ast.withitem) and isinstance(item.optional_vars, ast.Name):
+            expr = item.context_expr
+            if isinstance(expr, ast.Call) and ast.unparse(expr.func) in {"socket.create_connection", "socket.socket"}:
+                effects.update(f"{item.optional_vars.id}.{method}" for method in socket_methods)
 
     def depends_on_iteration(call: ast.Call, varying: set[str]) -> bool:
         # A stable path or handle does not make the file contents or stream
@@ -4941,28 +5549,173 @@ def _python_hoist_sites(tree: ast.Module, candidates: set[str]) -> dict[str, int
             if isinstance(node, ast.Call):
                 if isinstance(node.func, ast.Attribute) and node.func.attr in stream_methods:
                     return True
-                if ast.unparse(node.func) in {"open", "json.load", "pickle.load", "tomllib.load"}:
+                name = ast.unparse(node.func)
+                qualified = name[1:] if name.startswith(("_time.", "_os.", "_secrets.")) else name
+                if name in effects or qualified in effects or qualified in _VOLATILE_LOOP_CALLS:
                     return True
         return False
 
+    # A stable callee and arguments do not imply a reusable object. Track
+    # writes through a receiver, including buckets[key].append(...) and
+    # conditional receivers. Do not infer identity through arbitrary calls.
+    mutators = {
+        "add",
+        "append",
+        "appendleft",
+        "clear",
+        "discard",
+        "extend",
+        "extendleft",
+        "insert",
+        "pop",
+        "popleft",
+        "popitem",
+        "remove",
+        "reverse",
+        "rotate",
+        "setdefault",
+        "sort",
+        "update",
+        "write",
+    }
+
+    def roots(expr):
+        while isinstance(expr, (ast.Attribute, ast.Subscript)):
+            expr = expr.value
+        if isinstance(expr, ast.Name):
+            yield expr.id
+        elif isinstance(expr, ast.IfExp):
+            yield from roots(expr.body)
+            yield from roots(expr.orelse)
+
+    def writes_result(helper, param, cls, local):
+        # Follow a single method on the actual constructed class. A
+        # different class can implement the same method as a pure read.
+        nodes = list(walk(helper.body))
+        if any(isinstance(n, ast.Name) and n.id == param and isinstance(n.ctx, ast.Store) for n in nodes):
+            return False
+        for n in nodes:
+            if isinstance(n, (ast.Attribute, ast.Subscript)) and isinstance(n.ctx, (ast.Store, ast.Del)):
+                if param in roots(n):
+                    return True
+            if not isinstance(n, ast.Call) or not isinstance(n.func, ast.Attribute):
+                continue
+            receiver = n.func.value
+            if param not in roots(receiver):
+                continue
+            if isinstance(receiver, ast.Attribute) and n.func.attr in mutators:
+                return True
+            if cls and isinstance(receiver, ast.Name):
+                method = local(f"{cls}.{n.func.attr}")
+                if isinstance(method, ast.FunctionDef):
+                    positional = method.args.posonlyargs or method.args.args
+                    if positional and writes_result(method, positional[0].arg, None, local):
+                        return True
+        return False
+
+    def output_arguments(calls, bindings, rebound):
+        """Recognize local constructors passed to helpers that fill them."""
+        outputs = {
+            target.id: ctor
+            for ctor, targets in bindings.items()
+            if isinstance(ctor.func, ast.Name) and ctor.func.id in candidates and ctor.func.id not in shadowed
+            for target in targets
+            if isinstance(target, ast.Name) and target.id not in rebound
+        }
+        if not outputs or definitions is None:
+            return set()
+        filled = set()
+        for call in calls:
+            func = call.func
+            if isinstance(func, ast.Name) and func.id not in shadowed:
+                key = ("", func.id)
+            elif (
+                owner
+                and isinstance(func, ast.Attribute)
+                and isinstance(func.value, ast.Name)
+                and func.value.id == "self"
+            ):
+                key = (owner, func.attr)
+            else:
+                continue
+            if any(isinstance(arg, ast.Starred) for arg in call.args):
+                continue
+            args = [*enumerate(call.args), *((kw.arg, kw.value) for kw in call.keywords)]
+            for index, value in args:
+                if not isinstance(value, ast.Name) or value.id not in outputs:
+                    continue
+                ctor = outputs[value.id]
+                if ctor.lineno >= call.lineno:
+                    continue
+                local = definitions()
+                cls = ctor.func.id
+                if local(cls) != "class":
+                    continue
+                helper = local(f"{key[0]}.{key[1]}" if key[0] else key[1])
+                if not isinstance(helper, ast.FunctionDef):
+                    continue
+                params = [*helper.args.posonlyargs, *helper.args.args]
+                if isinstance(index, int):
+                    index += bool(key[0])
+                    if index >= len(params):
+                        continue
+                    param = params[index].arg
+                elif index in {p.arg for p in (*helper.args.args, *helper.args.kwonlyargs)}:
+                    param = index
+                else:
+                    continue
+                if writes_result(helper, param, cls, local):
+                    filled.add(ctor)
+        return filled
+
     sites: dict[str, int] = {}
-    if not tree.body or not isinstance(tree.body[0], (ast.FunctionDef, ast.AsyncFunctionDef)):
-        return sites
-    for loop in walk(tree.body[0].body, stop_at_loop=True):
+    for loop in walk(fn.body, stop_at_loop=True):
         if not isinstance(loop, loops):
             continue
         # A for-loop iterable and the loop's else block are evaluated at most once.
         target = loop.test if isinstance(loop, ast.While) else loop.target
-        varying = {
-            n.id
-            for n in walk([target, *loop.body])
-            if isinstance(n, ast.Name) and isinstance(n.ctx, (ast.Store, ast.Del))
-        }
-        for call in walk(loop.body):
-            if not isinstance(call, ast.Call) or not isinstance(call.func, (ast.Name, ast.Attribute)):
+        varying: set[str] = set()
+        rebound: set[str] = set()
+        mutated: set[str] = set()
+        bindings: dict[ast.Call, list[ast.expr]] = {}
+        calls = []
+        # The target or while condition affects bindings. Only calls in
+        # the body are eligible. Check them once all mutations are known.
+        for in_body, nodes in ((False, walk([target])), (True, walk(loop.body))):
+            for node in nodes:
+                if in_body and isinstance(node, ast.Call) and isinstance(node.func, (ast.Name, ast.Attribute)):
+                    calls.append(node)
+                if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+                    if node.id in varying:
+                        rebound.add(node.id)
+                    varying.add(node.id)
+                elif isinstance(node, ast.ExceptHandler) and node.name:
+                    varying.add(node.name)
+                elif isinstance(node, (ast.Attribute, ast.Subscript)) and isinstance(node.ctx, (ast.Store, ast.Del)):
+                    mutated.update(roots(node))
+                elif isinstance(node, ast.AugAssign):
+                    mutated.update(roots(node.target))
+                elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in mutators:
+                    mutated.update(roots(node.func.value))
+                elif isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr)):
+                    value = node.value
+                    # A list comprehension can allocate distinct mutable buffers.
+                    # A later channels[i][x] write makes sharing the element
+                    # across iterations unsafe, even with a constant width.
+                    if isinstance(value, ast.ListComp) and isinstance(value.elt, ast.Call):
+                        if isinstance(value.elt.func, ast.Name) and value.elt.func.id == "bytearray":
+                            value = value.elt
+                    if isinstance(value, ast.Call):
+                        bindings[value] = node.targets if isinstance(node, ast.Assign) else [node.target]
+        varying.update(mutated)
+        filled = output_arguments(calls, bindings, rebound)
+        for call in calls:
+            name = call.func.id if isinstance(call.func, ast.Name) else ast.unparse(call.func)
+            if name not in candidates or call in filled:
                 continue
-            name = ast.unparse(call.func)
-            if name in candidates and not depends_on_iteration(call, varying):
+            if any(isinstance(t, ast.Name) and t.id in mutated for t in bindings.get(call, ())):
+                continue
+            if not depends_on_iteration(call, varying):
                 sites[name] = min(sites.get(name, call.lineno), call.lineno)
     return sites
 
@@ -4983,7 +5736,7 @@ def detect_loop_invariant_call(conn: sqlite3.Connection) -> list[dict]:
 
     rows = conn.execute(
         "SELECT s.id, s.name, s.qualified_name, s.kind, f.path as file_path, "
-        "s.line_start, s.line_end, ms.loop_invariant_calls "
+        "s.file_id, s.line_start, s.line_end, ms.loop_invariant_calls "
         "FROM symbols s "
         "JOIN files f ON s.file_id = f.id "
         "JOIN math_signals ms ON ms.symbol_id = s.id "
@@ -5110,11 +5863,22 @@ def detect_loop_invariant_call(conn: sqlite3.Connection) -> list[dict]:
         "dateutil",
     }
 
+    # Parse lazily and share definitions across symbols within this scan.
+    definitions = functools.lru_cache(maxsize=8)(_hoist_definitions)
     results = []
     for r in rows:
-        if _is_test_path(r["file_path"]):
+        if _skip_symbol_path(r["file_path"]):
             continue
         inv_calls = json.loads(r["loop_invariant_calls"]) if r["loop_invariant_calls"] else []
+        inv_calls = [
+            c
+            for c in inv_calls
+            if (c or "").lower() not in _INTENTIONAL_CALLS
+            and _call_leaf(c).lower() not in _INTENTIONAL_CALLS
+            and (c or "").lower() not in _VOLATILE_LOOP_CALLS
+        ]
+        if not inv_calls:
+            continue
         snippet = _read_symbol_source(r["file_path"], r["line_start"], r["line_end"])
         raised_constructors: set[str] = set()
         try:
@@ -5124,12 +5888,17 @@ def detect_loop_invariant_call(conn: sqlite3.Connection) -> list[dict]:
         sites = None
         if tree is not None:
             if snippet and r["file_path"].lower().endswith((".py", ".pyi")):
-                sites = _python_hoist_sites(tree, set(inv_calls))
+                sites = _python_hoist_sites(
+                    tree,
+                    set(inv_calls),
+                    definitions=functools.partial(definitions, conn, r["file_id"], r["file_path"]),
+                    owner=(r["qualified_name"] or "").rpartition(".")[0],
+                )
+        if tree is not None and "raise" in snippet:
             for raise_node in (node for node in ast.walk(tree) if isinstance(node, ast.Raise)):
                 if isinstance(raise_node.exc, ast.Call):
                     rendered = ast.unparse(raise_node.exc.func).lower()
                     raised_constructors.update({rendered, rendered.rsplit(".", 1)[-1]})
-        # Filter out intentional per-iteration calls
         flagged = []
         heavyweight_hits = []
         for c in inv_calls:
@@ -5137,13 +5906,7 @@ def detect_loop_invariant_call(conn: sqlite3.Connection) -> list[dict]:
                 continue
             call_full = (c or "").lower()
             call_leaf = _call_leaf(c).lower()
-            if (
-                call_full in _INTENTIONAL_CALLS
-                or call_leaf in _INTENTIONAL_CALLS
-                or call_full in _VOLATILE_LOOP_CALLS
-                or call_full in raised_constructors
-                or call_leaf in raised_constructors
-            ):
+            if call_full in raised_constructors or call_leaf in raised_constructors:
                 continue
             flagged.append(c)
             # V3 — escalate when the call is a parse/deserialize on a
@@ -5338,8 +6101,8 @@ def detect_list_membership(conn: sqlite3.Connection) -> list[dict]:
 def detect_manual_dedup(conn: sqlite3.Connection) -> list[dict]:
     """Nested loops in dedup/unique-named functions without set usage."""
     rows = conn.execute(
-        "SELECT s.id, s.name, s.qualified_name, s.kind, f.path as file_path, "
-        "s.line_start, ms.has_nested_loops, ms.loop_with_compare, ms.calls_in_loops "
+        "SELECT s.id, s.name, s.qualified_name, s.kind, f.path as file_path, f.id AS file_id, f.hash AS source_hash, "
+        "s.line_start, s.line_end, f.language, ms.has_nested_loops, ms.loop_with_compare, ms.calls_in_loops "
         "FROM symbols s "
         "JOIN files f ON s.file_id = f.id "
         "JOIN math_signals ms ON ms.symbol_id = s.id "
@@ -5360,13 +6123,19 @@ def detect_manual_dedup(conn: sqlite3.Connection) -> list[dict]:
         calls = _iter_loop_calls(r)
         if _call_in(calls, {"set", "Set", "HashSet"}):
             continue
+        site = {}
+        if r["language"] == "python":
+            site = _python_loop_site(conn, r, "unique")
+            if site is None:
+                continue
         results.append(
             _finding(
                 "unique",
                 "nested-dedup",
                 r,
-                "Nested loops with comparisons in dedup function",
-                "high",
+                "Nested comparison in a deduplication candidate. Check survivor order and duplicate payloads.",
+                "medium" if site else "low",
+                **site,
             )
         )
     return results
@@ -5381,11 +6150,11 @@ def detect_manual_dedup(conn: sqlite3.Connection) -> list[dict]:
 def detect_manual_accumulation(conn: sqlite3.Connection) -> list[dict]:
     """Loops with accumulator in sum/total-named functions.
 
-    Same Big-O (both O(n)) — idiom improvement, flagged at low confidence.
+    Confirm semantics before changing an implementation.
     """
     rows = conn.execute(
-        "SELECT s.id, s.name, s.qualified_name, s.kind, f.path as file_path, "
-        "s.line_start, ms.loop_depth, ms.loop_with_accumulator, ms.calls_in_loops "
+        "SELECT s.id, s.name, s.qualified_name, s.kind, f.path as file_path, f.id AS file_id, f.hash AS source_hash, "
+        "s.line_start, s.line_end, f.language, ms.loop_depth, ms.loop_with_accumulator, ms.calls_in_loops "
         "FROM symbols s "
         "JOIN files f ON s.file_id = f.id "
         "JOIN math_signals ms ON ms.symbol_id = s.id "
@@ -5404,13 +6173,19 @@ def detect_manual_accumulation(conn: sqlite3.Connection) -> list[dict]:
         calls = _iter_loop_calls(r)
         if _call_in(calls, {"sum", "reduce", "aggregate", "prod"}):
             continue
+        site = {}
+        if r["language"] == "python":
+            site = _python_loop_site(conn, r, "accumulation")
+            if site is None:
+                continue
         results.append(
             _finding(
                 "accumulation",
                 "manual-sum",
                 r,
-                "Loop with accumulator in sum/total function (idiomatic improvement)",
+                "Accumulator loop. Check the starting value, rounding stage and evaluation order.",
                 "low",
+                **site,
             )
         )
     return results
@@ -5425,15 +6200,16 @@ def detect_manual_accumulation(conn: sqlite3.Connection) -> list[dict]:
 def detect_manual_groupby(conn: sqlite3.Connection) -> list[dict]:
     """Loops in group/categorize-named functions without defaultdict/groupby.
 
-    Same Big-O (both O(n)) — idiom improvement.
+    A guarded append also identifies Python candidates without naming hints.
     """
     rows = conn.execute(
-        "SELECT s.id, s.name, s.qualified_name, s.kind, f.path as file_path, "
-        "s.line_start, ms.loop_depth, ms.loop_with_accumulator, ms.calls_in_loops "
+        "SELECT s.id, s.name, s.qualified_name, s.kind, f.path as file_path, f.id AS file_id, f.hash AS source_hash, "
+        "s.line_start, s.line_end, f.language, ms.loop_depth, ms.loop_with_accumulator, ms.calls_in_loops "
         "FROM symbols s "
         "JOIN files f ON s.file_id = f.id "
         "JOIN math_signals ms ON ms.symbol_id = s.id "
-        "WHERE (s.name LIKE '%group%' OR s.name LIKE '%Group%' "
+        "WHERE ((f.language = 'python' AND ms.subscript_in_loops = 1 AND ms.calls_in_loops LIKE '%append%') "
+        "OR s.name LIKE '%group%' OR s.name LIKE '%Group%' "
         "  OR s.name LIKE '%bucket%' OR s.name LIKE '%Bucket%' "
         "  OR s.name LIKE '%partition%' OR s.name LIKE '%Partition%' "
         "  OR s.name LIKE '%categorize%' OR s.name LIKE '%Categorize%' "
@@ -5449,15 +6225,23 @@ def detect_manual_groupby(conn: sqlite3.Connection) -> list[dict]:
         if _is_test_path(r["file_path"]):
             continue
         calls = _iter_loop_calls(r)
-        if _call_in(calls, {"groupby", "group_by", "defaultdict", "setdefault", "groupingBy", "Collectors"}):
+        if r["language"] != "python" and _call_in(
+            calls, {"groupby", "group_by", "defaultdict", "setdefault", "groupingBy", "Collectors"}
+        ):
             continue
+        site = {}
+        if r["language"] == "python":
+            site = _python_loop_site(conn, r, "groupby")
+            if site is None:
+                continue
         results.append(
             _finding(
                 "groupby",
                 "manual-check",
                 r,
-                "Manual loop in group-by function (idiomatic improvement)",
+                "Grouping candidate. Check key identity, order and repeated values.",
                 "low",
+                **site,
             )
         )
     return results
@@ -5657,12 +6441,11 @@ def detect_async_fire_and_forget(conn: sqlite3.Connection) -> list[dict]:
 def detect_manual_maxmin(conn: sqlite3.Connection) -> list[dict]:
     """Loops with comparisons in max/min-named functions.
 
-    Same Big-O (both O(n)) — this is an idiom improvement, flagged at low
-    confidence.
+    Python loops require a comparison that actually updates the selected value.
     """
     rows = conn.execute(
-        "SELECT s.id, s.name, s.qualified_name, s.kind, f.path as file_path, "
-        "s.line_start, ms.loop_depth, ms.loop_with_compare, "
+        "SELECT s.id, s.name, s.qualified_name, s.kind, f.path as file_path, f.id AS file_id, f.hash AS source_hash, "
+        "s.line_start, s.line_end, f.language, ms.loop_depth, ms.loop_with_compare, "
         "ms.loop_with_accumulator, ms.calls_in_loops "
         "FROM symbols s "
         "JOIN files f ON s.file_id = f.id "
@@ -5685,13 +6468,19 @@ def detect_manual_maxmin(conn: sqlite3.Connection) -> list[dict]:
         calls = _iter_loop_calls(r)
         if _call_in(calls, {"max", "min", "Math.max", "Math.min", "Collections.max", "Collections.min"}):
             continue
+        site = {}
+        if r["language"] == "python":
+            site = _python_loop_site(conn, r, "max-min")
+            if site is None:
+                continue
         results.append(
             _finding(
                 "max-min",
                 "manual-loop",
                 r,
-                "Manual loop with comparisons in max/min function (idiomatic improvement)",
+                "Comparison loop. Check tie order, initial values and empty inputs.",
                 "low",
+                **site,
             )
         )
     return results
@@ -5727,14 +6516,10 @@ def detect_spread_accumulator(conn: sqlite3.Connection) -> list[dict]:
     query_cost=QUERY_COST_MEDIUM,
 )
 def detect_string_concat_loop(conn: sqlite3.Connection) -> list[dict]:
-    """Loops with accumulation patterns and string-related call hints.
-
-    Relies primarily on the structural pattern (loop + accumulator) combined
-    with calls to string methods (append/concat) or string-building name hints.
-    """
+    """Review a growing text receiver in Python and string-building hints elsewhere."""
     rows = conn.execute(
-        "SELECT s.id, s.name, s.qualified_name, s.kind, f.path as file_path, "
-        "s.line_start, s.line_end, ms.loop_depth, ms.calls_in_loops, ms.loop_with_accumulator "
+        "SELECT s.id, s.name, s.qualified_name, s.kind, f.path as file_path, f.id AS file_id, f.hash AS source_hash, "
+        "s.line_start, s.line_end, f.language, ms.loop_depth, ms.calls_in_loops, ms.loop_with_accumulator "
         "FROM symbols s "
         "JOIN files f ON s.file_id = f.id "
         "JOIN math_signals ms ON ms.symbol_id = s.id "
@@ -5746,6 +6531,20 @@ def detect_string_concat_loop(conn: sqlite3.Connection) -> list[dict]:
     results = []
     for r in rows:
         if _is_test_path(r["file_path"]):
+            continue
+        if r["language"] == "python":
+            site = _python_loop_site(conn, r, "string-concat")
+            if site is not None:
+                results.append(
+                    _finding(
+                        "string-concat",
+                        "loop-concat",
+                        r,
+                        "A text accumulator grows in a loop. Check seed text and intermediate prefixes.",
+                        "medium",
+                        **site,
+                    )
+                )
             continue
         snippet = _read_symbol_source(r["file_path"], r["line_start"], r["line_end"])
         if re.search(r"\.append\s*\(", snippet) and re.search(r"\.join\s*\(", snippet):
@@ -6703,6 +7502,18 @@ def run_detectors(
                 conn, detector_entries, task_filter, only_set, exclude_set
             )
 
+        # A Python += site can answer either explicit task. In a combined
+        # scan present just the more specific finding at that same location.
+        growth = {
+            (f["symbol_id"], f["location"])
+            for f in findings
+            if f["task_id"] == "quadratic-string" and f.get("evidence", {}).get("matched_patterns")
+        }
+        if growth:
+            findings = [
+                f for f in findings if f["task_id"] != "string-concat" or (f["symbol_id"], f["location"]) not in growth
+            ]
+
         # Catalog detectors query the whole index, so scope their findings by
         # file_id here (idiom detectors are already scoped at the source via
         # set_idiom_scope). Filtering before enrichment also keeps the costly
@@ -6775,6 +7586,10 @@ def run_detectors(
 
         return findings
     finally:
+        # A long-lived CLI or MCP host may never start another scan.
+        _FILE_LINES_CACHE.clear()
+        _IN_MEMORY_CALL_CACHE.clear()
+        _FRAMEWORK_PACK_CACHE.clear()
         # Always restore the prior active profile so a single run can't leak
         # into subsequent invocations or other commands sharing the process.
         _ACTIVE_FRAMEWORK_PROFILE = previous_profile

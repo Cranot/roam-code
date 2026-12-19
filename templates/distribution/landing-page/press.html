@@ -23,10 +23,10 @@
   <meta property="og:image" content="https://roam-code.com/og-code-analysis.png">
   <meta property="og:image:width" content="1731">
   <meta property="og:image:height" content="909">
-  <meta property="og:image:alt" content="Roam — Give your agent a code map.">
+  <meta property="og:image:alt" content="Roam — What changes? What must stay true?">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:image" content="https://roam-code.com/og-code-analysis.png">
-  <meta name="twitter:image:alt" content="Roam — Give your agent a code map.">
+  <meta name="twitter:image:alt" content="Roam — What changes? What must stay true?">
 
   <script type="application/ld+json">
   {
@@ -87,22 +87,21 @@
     <article>
       <h2>One-liner</h2>
       <p>
-        <em>Roam gives coding agents reusable local code analysis and checks:
-        code connections to query, algorithmic alternatives to investigate,
-        and check results to act on.</em>
+        <em>Roam gives coding agents local tools to trace what a change
+        could affect, explore other ways to implement it and check how
+        the results differ.</em>
       </p>
 
       <h2>Two-paragraph blurb</h2>
       <p>
-        Roam equips the coding agent a developer already uses with a local
-        code index and built-in analyses. The agent can query function callers,
-        inspect a detected pattern alongside a catalogued alternative, and
-        check a proposed change. It gets source locations and scoped results
-        to use in its next step, instead of implementing every analysis itself.
-        Refresh the index as code changes. Agents call the tools through the
-        command line or MCP, the protocol for connecting tools to an agent.
-        Roam's static analysis runs locally without model calls;
-        a connected agent's own model usage and data handling are separate.
+        Roam helps developers and their coding agents investigate a codebase
+        and test decisions about how to change it. Agents can query a local
+        index of functions and dependencies and consult a catalog of algorithms.
+        For example, a shorter lookup can give a different discount when a
+        code appears twice. A team can run both versions and use Roam’s CLI
+        to compare the saved results. Agents can also call selected tools
+        through the Model Context Protocol (MCP). Static checks run locally
+        without model calls. A connected agent’s model usage is separate.
       </p>
       <p>
         The tools are free and open source under Apache 2.0. With the run
@@ -207,8 +206,8 @@
       CLI and MCP inventory; check <a href="https://pypi.org/project/roam-code/">PyPI</a>
       for the published version.</p>
       <ul>
-        <li><strong>288</strong> CLI commands</li>
-        <li><strong>259</strong> MCP tools (17 in the default core preset)</li>
+        <li><strong>290</strong> CLI commands</li>
+        <li><strong>261</strong> MCP tools (17 in the default core preset)</li>
         <li><strong>28</strong> programming languages</li>
       </ul>
       <p>The CLI total includes aliases; the default MCP preset is smaller

@@ -112,3 +112,109 @@ def test_same_line_javascript_and_python_property_keep_lexical_owners(tmp_path):
         ("app.js", "app.js::<module>", 4, "first"),
         ("app.py", "Box.value", 6, "load"),
     }
+
+
+@pytest.mark.parametrize("decoy", ["shadow", "data"])
+def test_reference_owner_stays_in_source_file_when_local_is_unindexed(tmp_path, decoy):
+    files = {
+        "other.py": "class Box:\n    def __init__(self):\n        self.data = []\n",
+        "model.test.mjs": (
+            "const real = {items: []};\n"
+            f"const {decoy} = 0;\n"
+            "test('clone', () => {\n"
+            "  const data = structuredClone(real);\n"
+            "});\n"
+            "const stored = structuredClone(real);\n"
+            "function wrap() { const data = structuredClone(real); return data; }\n"
+        ),
+    }
+    for path, source in files.items():
+        (tmp_path / path).write_text(source, encoding="utf-8")
+    git_init(tmp_path)
+    output, status = index_in_process(tmp_path)
+    assert status == 0, output
+    with open_db(readonly=True, project_root=tmp_path) as conn:
+        rows = list(
+            conn.execute(
+                """
+                SELECT s.name, s.kind, e.line, s.file_id, e.source_file_id
+                FROM edges e JOIN symbols s ON s.id = e.source_id JOIN symbols t ON t.id = e.target_id
+                WHERE e.kind = 'reference' AND t.name = 'real'
+                """
+            )
+        )
+    assert all(r[3] == r[4] for r in rows), [tuple(r) for r in rows]
+    assert {(r[0], r[1], r[2]) for r in rows} == {
+        ("<module>", "module", 4),
+        ("stored", "constant", 6),
+        ("wrap", "function", 7),
+    }
+
+
+def test_commonjs_export_is_not_an_extra_consumer(tmp_path):
+    (tmp_path / "lib.cjs").write_text(
+        "function pad(text) { return text; }\nfunction send() { register({ pad }); }\nmodule.exports = { pad };\n",
+        encoding="utf-8",
+    )
+    git_init(tmp_path)
+    output, status = index_in_process(tmp_path)
+    assert status == 0, output
+    with open_db(readonly=True, project_root=tmp_path) as conn:
+        assert conn.execute("SELECT is_exported FROM symbols WHERE name='pad'").fetchone()[0]
+        consumers = conn.execute(
+            """
+            SELECT s.name, e.line FROM edges e
+            JOIN symbols s ON s.id=e.source_id JOIN symbols t ON t.id=e.target_id
+            WHERE t.name='pad' AND e.kind='reference'
+            """
+        )
+        assert [tuple(row) for row in consumers] == [("send", 2)]
+
+
+def test_python_references_and_annotations_use_the_enclosing_declaration(tmp_path):
+    (tmp_path / "consumer.py").write_text(
+        "PREFIX = 1\n"
+        "class Item: pass\n"
+        "def callback(): pass\n"
+        "class Contract:\n"
+        "    def render(self): ...\n"
+        "    def route(self, value: Item): register(callback)\n"
+        "def render(value: Item): register(callback)\n"
+        "def convert(value: Item): ...\n"
+        "def convert(value: Item): register(callback)\n"
+        "REGISTRY = [callback]\n"
+        "register(callback)\n"
+        "class Bag:\n"
+        "    def __init__(self):\n"
+        "        self.left: Item = None\n"
+        "        self.right: Item = None\n"
+        "        self.action = wrap(callback)\n"
+        "        register(callback)\n",
+        encoding="utf-8",
+    )
+    git_init(tmp_path)
+    output, status = index_in_process(tmp_path)
+    assert status == 0, output
+    with open_db(readonly=True, project_root=tmp_path) as conn:
+        rows = conn.execute(
+            """
+            SELECT s.qualified_name, s.line_start, e.line, e.kind, t.name
+            FROM edges e JOIN symbols s ON s.id = e.source_id JOIN symbols t ON t.id = e.target_id
+            WHERE e.kind IN ('reference', 'type_ref') AND t.name IN ('Item', 'callback')
+            """
+        ).fetchall()
+    assert {tuple(row) for row in rows} == {
+        ("Contract.route", 6, 6, "type_ref", "Item"),
+        ("Contract.route", 6, 6, "reference", "callback"),
+        ("render", 7, 7, "type_ref", "Item"),
+        ("render", 7, 7, "reference", "callback"),
+        ("convert", 8, 8, "type_ref", "Item"),
+        ("convert", 9, 9, "type_ref", "Item"),
+        ("convert", 9, 9, "reference", "callback"),
+        ("REGISTRY", 10, 10, "reference", "callback"),
+        ("consumer.py::<module>", 1, 11, "reference", "callback"),
+        ("Bag.left", 14, 14, "type_ref", "Item"),
+        ("Bag.right", 15, 15, "type_ref", "Item"),
+        ("Bag.action", 16, 16, "reference", "callback"),
+        ("Bag.__init__", 13, 17, "reference", "callback"),
+    }

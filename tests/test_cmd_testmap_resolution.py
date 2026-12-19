@@ -2,7 +2,7 @@
 
 ``cmd_testmap`` accepts a single symbol-or-path target. If the target
 contains ``/`` or ``.`` and resolves as a file, the file branch is
-taken (no resolver involvement, ``resolution=symbol`` default). Else
+taken (``file`` for exact paths, ``file_substring`` for a unique basename). Else
 ``find_symbol`` is called once and the matched tier is threaded into
 ``_test_map_symbol_json``. An unresolved target emits a structured
 unresolved envelope rather than only ``found=False``.
@@ -80,3 +80,66 @@ class TestTestmapResolution:
         assert summary["partial_success"] is True
         assert data["resolution"] == "unresolved"
         assert data["partial_success"] is True
+
+
+def test_file_verdict_counts_distinct_paths_in_text_and_json(project_factory, cli_runner, monkeypatch):
+    root = project_factory(
+        {
+            "ledger.py": "def total(): return 10\n",
+            "tests/test_ledger.py": "from ledger import total\ndef test_total(): assert total() == 10\n",
+        }
+    )
+    monkeypatch.chdir(root)
+    result = invoke_cli(cli_runner, ["test-map", "ledger.py"], json_mode=True)
+    data = json.loads(result.stdout)
+    assert data["test_callers"] == [x["path"] for x in data["test_importers"]] == ["tests/test_ledger.py"]
+    summary = data["summary"]
+    assert summary["test_files"] == 1
+    # Like affected-tests, file-level evidence carries the conservative
+    # non-symbol flag even when the path is exact.
+    assert summary["resolution"] == "file" and summary["partial_success"]
+    assert "1 test file" in summary["verdict"]
+    text = invoke_cli(cli_runner, ["test-map", "ledger.py"])
+    assert text.exit_code == 0
+    assert text.stdout.splitlines()[0] == "VERDICT: " + summary["verdict"]
+    assert "test_total" in text.stdout
+
+
+def test_file_ambiguity_and_literal_basename(project_factory, cli_runner, monkeypatch):
+    root = project_factory(
+        {
+            "a/posting.py": "def debit(): return 1\n",
+            "b/posting.py": "def credit(): return 2\n",
+            "a/demo_posting.py": "def preview(): return 3\n",
+            "a/rate_x.py": "def vat(): return 4\n",
+            "b/rateAx.py": "def gross(): return 5\n",
+            "total.py": "def total(): return 6\n",
+            "b/total.py": "def total(): return 7\n",
+            **{f"pkg{i:02}/month.py": "def month(): return 8\n" for i in range(22)},
+        }
+    )
+    monkeypatch.chdir(root)
+
+    def lookup(path, expected_exit=0):
+        result = invoke_cli(cli_runner, ["test-map", path], json_mode=True)
+        assert result.exit_code == expected_exit, result.stdout
+        return json.loads(result.stdout)
+
+    data = lookup("posting.py")
+    assert data["summary"]["state"] == "ambiguous"
+    assert data["summary"]["partial_success"] and data["summary"]["candidate_count"] == 2
+    assert data["candidates"] == ["a/posting.py", "b/posting.py"]
+    assert "test_callers" not in data
+    text = invoke_cli(cli_runner, ["test-map", "posting.py"])
+    assert all(p in text.stdout for p in data["candidates"])
+    exact = lookup("b\\posting.py")
+    assert exact["path"] == "b/posting.py" and exact["resolution"] == "file"
+    assert lookup("total.py")["path"] == "total.py"
+    suffix = lookup("rate_x.py")
+    assert suffix["path"] == "a/rate_x.py"
+    assert suffix["resolution"] == "file_substring" and suffix["summary"]["partial_success"]
+    assert lookup("missing/posting.py", expected_exit=1)["resolution"] == "unresolved"
+    many = lookup("month.py")
+    assert many["summary"]["candidate_count"] == 22
+    assert many["summary"]["candidates_truncated"] is True
+    assert many["candidates"] == [f"pkg{i:02}/month.py" for i in range(20)]

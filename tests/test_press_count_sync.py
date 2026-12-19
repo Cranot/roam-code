@@ -105,7 +105,9 @@ def test_homepage_example_action_reaches_captured_output_without_replacing_the_m
     page = HomepageParser((SITE / "index.html").read_text(encoding="utf-8"))
     header = next(page.root.find("header"))
     assert any(
-        link.attrs.get("href") == "#home-example-heading" and "Trace a checkout change" in normalized(link.text())
+        link.attrs.get("href") == "#home-example-heading"
+        and "What calls the price calculator?" in normalized(link.text())
+        and "roam impact calculate_total" in normalized(link.text())
         for link in header.find("a")
     )
     maps = [node for node in header.find("figure") if "data-atlas" in node.attrs]

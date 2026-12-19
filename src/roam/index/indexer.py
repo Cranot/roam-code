@@ -37,7 +37,7 @@ from roam.index.discovery import discover_files
 from roam.index.django_post import resolve_all_django  # noqa: F401
 from roam.index.file_roles import classify_file
 from roam.index.incremental import get_index_changed_files
-from roam.index.manifest import GitSnapshot, capture_git_snapshot, record_indexer_run
+from roam.index.manifest import MATH_SIGNALS_VERSION, GitSnapshot, capture_git_snapshot, record_indexer_run
 from roam.index.parser import (
     FOXPRO_MEMO_SUFFIXES,
     active_parse_issues,
@@ -1161,7 +1161,7 @@ def _store_symbols(conn, file_id, rel_path, symbols, all_symbol_rows, extractor_
     if not symbols:
         return
 
-    parent_ids_by_name = _seed_parent_ids_for_batch_parent_linking(conn, file_id, symbols)
+    seeded_parents = _seed_parent_ids_for_batch_parent_linking(conn, file_id, symbols)
     insert_sql = """INSERT INTO symbols
        (file_id, name, qualified_name, kind, signature,
         line_start, line_end, docstring, visibility,
@@ -1183,7 +1183,7 @@ def _store_symbols(conn, file_id, rel_path, symbols, all_symbol_rows, extractor_
                 sym["docstring"],
                 sym["visibility"],
                 1 if sym["is_exported"] else 0,
-                parent_ids_by_name.get(sym.get("parent_name")),
+                seeded_parents.get(sym.get("parent_name")),
                 sym.get("default_value"),
                 1 if sym.get("is_async") else 0,
                 sym.get("decorators") or "",
@@ -1216,13 +1216,17 @@ def _store_symbols(conn, file_id, rel_path, symbols, all_symbol_rows, extractor_
         row_by_key = {_row_key(row): row["id"] for row in new_rows}
         symbol_ids = [row_by_key.get(_sym_key(sym)) for sym in symbols]
 
-    for sym, sym_id in zip(symbols, symbol_ids):
-        parent_ids_by_name.setdefault(sym["name"], sym_id)
-
     from roam.index.parser import detect_language
     from roam.languages.registry import JS_FAMILY_LANGUAGES
 
     js_owners = detect_language(rel_path) in JS_FAMILY_LANGUAGES
+    is_python = rel_path.endswith((".py", ".pyi"))
+    # Keep the INSERT values separate from owners resolved inside this batch.
+    parent_ids_by_name = seeded_parents.copy()
+    if not (js_owners or is_python):
+        for sym, sym_id in zip(symbols, symbol_ids):
+            parent_ids_by_name.setdefault(sym["name"], sym_id)
+
     # JS/TS extractors normally emit owners before their children. Keep
     # that association for same-named type and value declarations.
     hoisted_functions = {}
@@ -1235,8 +1239,8 @@ def _store_symbols(conn, file_id, rel_path, symbols, all_symbol_rows, extractor_
     preceding_owners = {}
     preceding_value_owners = {}
     parent_updates = []
+    stored_parents = {}
     python_scope_ids = {}
-    is_python = rel_path.endswith((".py", ".pyi"))
     for sym, sym_id in zip(symbols, symbol_ids):
         parent_name = sym.get("parent_name")
         parent_id = (
@@ -1258,15 +1262,17 @@ def _store_symbols(conn, file_id, rel_path, symbols, all_symbol_rows, extractor_
             parent_id = python_scope_ids.get(parent_name)
         if is_python and sym["kind"] in ("function", "method", "property", "validator"):
             python_scope_ids[sym["qualified_name"]] = sym_id
-        parent_updates.append((parent_id, sym_id))
+        stored_parents[sym_id] = parent_id
+        if parent_id != seeded_parents.get(parent_name):
+            parent_updates.append((parent_id, sym_id))
         name = sym["qualified_name"]
         preceding_owners[name] = sym_id
         if name in hoisted_functions and sym["kind"] not in {"interface", "type_alias"}:
             preceding_value_owners[name] = sym_id
 
-    conn.executemany("UPDATE symbols SET parent_id = ? WHERE id = ?", parent_updates)
+    if parent_updates:
+        conn.executemany("UPDATE symbols SET parent_id = ? WHERE id = ?", parent_updates)
 
-    stored_parents = {sym_id: parent_id for parent_id, sym_id in parent_updates}
     for sym, sym_id in zip(symbols, symbol_ids):
         all_symbol_rows[sym_id] = {
             "parent_id": stored_parents[sym_id],
@@ -1839,6 +1845,7 @@ class Indexer:
         self._parse_issue_paths: dict[Path, str] = {}
         self._phase5_cache = _Phase5SourceCache()
         self._js_package_scopes: dict[str, list[str] | None] = {}
+        self._math_signals_retry: set[str] = set()
 
     def _log(self, msg: str):
         """Log a message to stderr, respecting quiet mode."""
@@ -2086,11 +2093,15 @@ class Indexer:
     def _compute_symbol_metrics(
         self, conn, file_id, tree, parsed_source, rel_path: str, compute_complexity_fn, verbose: bool
     ) -> None:
-        if compute_complexity_fn is None or tree is None:
+        if tree is None:
+            return
+        if compute_complexity_fn is None:
+            self._math_signals_retry.add(rel_path)
             return
         try:
             compute_complexity_fn(conn, file_id, tree, parsed_source)
         except Exception as e:
+            self._math_signals_retry.add(rel_path)
             if verbose:
                 self._log(f"  Warning: complexity analysis failed for {rel_path}: {e}")
 
@@ -2952,11 +2963,14 @@ class Indexer:
         # correctly hashes only .roam/config.json + .roamignore. That produced
         # a false config-drift warning immediately after every healthy index.
         notes_payload: dict = {
+            "math_signals_version": MATH_SIGNALS_VERSION,
             "index_options": {
                 "force": bool(force),
                 "include_excluded": bool(include_excluded),
-            }
+            },
         }
+        if self._math_signals_retry:
+            notes_payload["math_signals_retry"] = sorted(self._math_signals_retry)
         if self._js_package_scopes:
             # Missing directory keys represent no self-import entry. Keep ordinary
             # repositories without root self-exports from growing manifest history.
@@ -3085,6 +3099,7 @@ class Indexer:
         # W408: phase wall-clock map. Persisted into the manifest ``notes``
         # JSON under "phase_timings". Stable keys live in ``_PhaseTimer``.
         self._phase_timer = _PhaseTimer(self._quiet, self._log)
+        self._math_signals_retry.clear()
         t_discover = time.perf_counter()
         git_before = capture_git_snapshot(self.root)
         self._log("Discovering files...")

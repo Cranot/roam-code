@@ -305,6 +305,29 @@ class TestDarkMatterExpectedPatternAnnotation:
 
 
 class TestHypothesisEngine:
+    def test_python_sql_uses_the_whole_literal_and_exact_relation(self, tmp_path):
+        (tmp_path / "reader.py").write_text(
+            "# Read from sharedhelper\n" * 250 + 'sql = f"SELECT {columns} FROM main.\\"Graph_Metrics\\""\n'
+        )
+        (tmp_path / "writer.py").write_text(
+            "# Read from sharedhelper\n"
+            'db.executemany("INSERT OR REPLACE INTO " "main.graph_metrics VALUES (?)", rows)\n'
+        )
+        engine = HypothesisEngine(tmp_path)
+        result = engine.hypothesize("reader.py", "writer.py")
+        assert result["category"] == "SHARED_DB"
+        assert result["detail"] == "both reference table(s): main.graph_metrics"
+        assert engine.hypothesize("writer.py", "reader.py") == result
+
+    def test_python_qualified_sql_avoids_false_shared_schema(self, tmp_path):
+        (tmp_path / "left.py").write_text(
+            '"""SELECT * FROM ours"""\nrows = db.execute("SELECT * FROM archive.first /* JOIN irrelevant */")\n'
+        )
+        (tmp_path / "right.py").write_text(
+            '# Read from ours\nrows = db.execute("SELECT * FROM archive.second -- JOIN irrelevant")\n'
+        )
+        assert HypothesisEngine(tmp_path).hypothesize("left.py", "right.py")["category"] != "SHARED_DB"
+
     def test_hypothesis_shared_db(self, tmp_path):
         (tmp_path / "a.py").write_text("rows = conn.execute('SELECT * FROM invoices WHERE id = ?')\n")
         (tmp_path / "b.py").write_text("conn.execute('INSERT INTO invoices (id, amount) VALUES (?, ?)')\n")
