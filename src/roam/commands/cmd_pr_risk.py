@@ -685,6 +685,29 @@ def _author_count_risk(author_counts: list[int]) -> float:
     return _clamp01(sum(inv_counts) / len(inv_counts))
 
 
+def _affected_symbols(graph, symbol_ids: list[int]) -> set[int]:
+    """Union of ancestors of each changed symbol, including calls between them.
+
+    A symbol cannot count itself via a cycle. Remember one reachable
+    changed symbol per node, then use None once it can reach two or more.
+    Each node needs at most two passes, even with many shared callers.
+    """
+    origins: dict[int, int | None] = {sid: sid for sid in symbol_ids if sid in graph}
+    pending = list(origins)
+    while pending:
+        node = pending.pop()
+        origin = origins[node]
+        for caller in graph.predecessors(node):
+            if caller not in origins:
+                origins[caller] = origin
+            elif origins[caller] is None or origins[caller] == origin:
+                continue
+            else:
+                origins[caller] = None
+            pending.append(caller)
+    return {node for node, origin in origins.items() if node != origin}
+
+
 def _fetch_file_author_churn(conn, file_ids):
     """Batch-fetch git churn history for file_ids, grouped by file_id.
 
@@ -1280,16 +1303,21 @@ def pr_risk_cmd(ctx, commit_range, staged, author, persist):
         # marker and substitutes an empty graph so the remaining
         # composite factors degrade to zero rather than crashing.
         G = _run_check("build_symbol_graph", build_symbol_graph, conn, default=nx.DiGraph())
-        RG = G.reverse()
+
+        # Compute callers once per file. Reuse its count in the breakdown and
+        # take a union for the PR, since callers can span multiple files.
+        symbols_by_file: dict[int, list[int]] = {fid: [] for fid in file_map.values()}
+        for row in batched_in(conn, "SELECT file_id, id FROM symbols WHERE file_id IN ({ph})", list(symbols_by_file)):
+            symbols_by_file[row["file_id"]].append(row["id"])
 
         all_affected = set()
         changed_sym_ids = set()
-        for path, fid in file_map.items():
-            syms = conn.execute("SELECT id FROM symbols WHERE file_id = ?", (fid,)).fetchall()
-            for s in syms:
-                changed_sym_ids.add(s["id"])
-                if s["id"] in RG:
-                    all_affected.update(nx.descendants(RG, s["id"]))
+        blast_by_file = {}
+        for fid, symbol_ids in symbols_by_file.items():
+            changed_sym_ids.update(symbol_ids)
+            affected = _affected_symbols(G, symbol_ids)
+            blast_by_file[fid] = len(affected)
+            all_affected.update(affected)
 
         blast_pct = len(all_affected) * 100 / total_syms_repo if total_syms_repo else 0
 
@@ -1561,17 +1589,12 @@ def pr_risk_cmd(ctx, commit_range, staged, author, persist):
         # --- Per-file risk breakdown ---
         per_file = []
         for path, fid in file_map.items():
-            syms = conn.execute("SELECT id FROM symbols WHERE file_id = ?", (fid,)).fetchall()
-            file_affected = set()
-            for s in syms:
-                if s["id"] in RG:
-                    file_affected.update(nx.descendants(RG, s["id"]))
             churn = churn_data.get(path, {})
             per_file.append(
                 {
                     "path": path,
-                    "symbols": len(syms),
-                    "blast": len(file_affected),
+                    "symbols": len(symbols_by_file[fid]),
+                    "blast": blast_by_file[fid],
                     "churn": churn.get("churn", 0),
                     "lines_added": diff_stats.get(path, (0, 0))[0],
                     "lines_removed": diff_stats.get(path, (0, 0))[1],
