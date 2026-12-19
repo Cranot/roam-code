@@ -44,7 +44,33 @@ def _quote_at(text: str, i: int) -> str | None:
         return None
     if ch in "'\"" and text.startswith(ch * 3, i):
         return ch * 3
+    if ch == "'" and _is_rust_lifetime(text, i):
+        return None
     return ch
+
+
+def _is_rust_lifetime(text: str, i: int) -> bool:
+    """True when the apostrophe at ``text[i]`` opens a Rust lifetime.
+
+    ``&'a str`` / ``Foo<'static, T>``: the apostrophe follows a reference
+    or generic opening and a bare identifier with no closing quote.
+    Treating it as a string start hid every parameter after it
+    (``fn f(label: &'a str, count: usize)`` lost ``count``). A closing
+    quote right after the identifier (``'a'``, ``','``) is a character
+    literal, and a quote after ``=`` is a string default; both stay
+    string-aware.
+    """
+    j = i - 1
+    while j >= 0 and text[j].isspace():
+        j -= 1
+    if j < 0 or text[j] not in "&<":
+        return False
+    k = i + 1
+    if k >= len(text) or not (text[k].isalpha() or text[k] == "_"):
+        return False
+    while k < len(text) and (text[k].isalnum() or text[k] == "_"):
+        k += 1
+    return k >= len(text) or text[k] != "'"
 
 
 def _extract_param_list(signature: str) -> str | None:
@@ -88,6 +114,23 @@ def _extract_param_list(signature: str) -> str | None:
     # Unbalanced signature (truncated store): fall back to the remainder
     # rather than discarding parameters that are plainly present.
     return signature[start + 1 :]
+
+
+def _lambda_header_follows(text: str, i: int) -> bool:
+    """True when text after ``lambda`` can start its parameter header.
+
+    A parameter name, ``*args``/``**kwargs``, ``/``, or the colon of a
+    parameter-less lambda. A comma or closing paren right after the
+    keyword means ``lambda`` was an ordinary identifier (a JavaScript
+    parameter name or a default referencing a variable), not a Python
+    lambda expression.
+    """
+    while i < len(text) and text[i].isspace():
+        i += 1
+    if i >= len(text):
+        return False
+    ch = text[i]
+    return ch.isalpha() or ch in "_*/:"
 
 
 def _split_top_level_commas(params_str: str) -> list[str]:
@@ -135,17 +178,19 @@ def _split_top_level_commas(params_str: str) -> list[str]:
         if (
             bracket_depth == 0
             and angle_depth == 0
-            and prev_nonspace != "."
+            and prev_nonspace in ("=", ":")
             and params_str.startswith("lambda", i)
             and (i == 0 or not (params_str[i - 1].isalnum() or params_str[i - 1] == "_"))
-            and (
-                i + 6 >= len(params_str)
-                or not (params_str[i + 6].isalnum() or params_str[i + 6] == "_")
-            )
+            and (i + 6 >= len(params_str) or not (params_str[i + 6].isalnum() or params_str[i + 6] == "_"))
+            and _lambda_header_follows(params_str, i + 6)
         ):
             # Commas in a lambda default's own parameter list
             # (``cb=lambda x, y=1: x + y``) do not separate the outer
             # parameters; they are shielded until the header's colon.
+            # The ``=``/``:`` context plus a plausible header start keep a
+            # JavaScript parameter merely named ``lambda``
+            # (``function f(lambda, payload)``, ``x = lambda``) from
+            # opening a header and swallowing the outer comma.
             lambda_headers += 1
         elif ch == ":" and lambda_headers and bracket_depth == 0 and angle_depth == 0:
             lambda_headers -= 1
@@ -163,12 +208,7 @@ def _split_top_level_commas(params_str: str) -> list[str]:
                 angle_depth += 1
         elif ch == ">" and angle_depth > 0:
             angle_depth -= 1
-        elif (
-            ch == ","
-            and bracket_depth == 0
-            and angle_depth == 0
-            and lambda_headers == 0
-        ):
+        elif ch == "," and bracket_depth == 0 and angle_depth == 0 and lambda_headers == 0:
             parts.append("".join(current).strip())
             current = []
             prev_nonspace = ""

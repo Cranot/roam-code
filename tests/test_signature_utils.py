@@ -3,10 +3,10 @@
 Covers parse_param_names across the behaviors documented in its docstring:
 empty/None/unparseable handling, comma-splitting with bracket-depth
 tracking, annotation/default stripping, ``*``/``**`` markers, and the
-``_IGNORED_PARAM_NAMES`` receiver/placeholder filter. Also pins a few
-quirks (positional-only ``/`` survives; nested-paren defaults are
-regex-truncated) so future refactors of the parser are forced to be
-intentional about them.
+``_IGNORED_PARAM_NAMES`` receiver/placeholder filter, bare ``*``/``/``
+separator dropping, string-aware defaults, Python lambda-header
+shielding (without mistaking a JavaScript parameter named ``lambda``
+for one), and Rust lifetime apostrophes.
 """
 
 from __future__ import annotations
@@ -250,3 +250,30 @@ def test_args_kwargs_and_lambda_default():
 def test_unterminated_string_default_does_not_hang_or_invent_params():
     assert parse_param_names('def f(a="unterminated, b)') == ["a"]
     assert parse_param_names("def f(a='unterminated, b)") == ["a"]
+
+
+def test_lambda_as_plain_identifier_is_not_a_lambda_header():
+    # JavaScript allows `lambda` as a parameter name / default value; it
+    # must not open a Python lambda header and swallow the outer comma.
+    assert parse_param_names("function f(lambda, payload)") == ["lambda", "payload"]
+    assert parse_param_names("function f(x = lambda, payload = 2)") == ["x", "payload"]
+
+
+def test_python_lambda_defaults_still_shield_their_commas():
+    assert parse_param_names("def f(cb=lambda x, y: x + y, z=0)") == ["cb", "z"]
+    assert parse_param_names("def f(cb=lambda *args, **kwargs: args, z=0)") == ["cb", "z"]
+
+
+def test_rust_lifetime_apostrophe_is_not_a_string():
+    assert parse_param_names("fn f(label: &'a str, count: usize)") == ["label", "count"]
+    assert parse_param_names("fn f(label: &'static str, count: usize)") == [
+        "label",
+        "count",
+    ]
+    assert parse_param_names("fn f(label: &'_ str, count: usize)") == ["label", "count"]
+
+
+def test_char_and_string_literals_stay_string_aware():
+    assert parse_param_names("def f(sep=',', count=1)") == ["sep", "count"]
+    assert parse_param_names("def f(ch='a', count=1)") == ["ch", "count"]
+    assert parse_param_names("def f(text='a,b', count=1)") == ["text", "count"]
