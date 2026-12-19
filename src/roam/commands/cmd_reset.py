@@ -58,7 +58,7 @@ def reset_command(ctx, force, root, dry_run):
     json_mode = ctx.obj.get("json") if ctx.obj else False
 
     project_root = find_project_root(root)
-    db_path_preview = get_db_path(project_root)
+    db_path_preview = get_db_path(project_root, create=False)
     if dry_run:
         # preview shouldn't require --force.
         size_bytes = 0
@@ -110,7 +110,7 @@ def reset_command(ctx, force, root, dry_run):
         ctx.exit(EXIT_USAGE)
         return
 
-    db_path = get_db_path(project_root)
+    db_path = get_db_path(project_root, create=False)
 
     removed = False
 

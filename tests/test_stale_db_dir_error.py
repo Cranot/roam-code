@@ -243,7 +243,7 @@ class TestStaleIndexDbPathResolution:
     def test_check_stale_degrades_stale_db_dir_error(self, monkeypatch):
         """Configured db_dir failures remain a stale-index signal."""
 
-        def _boom():
+        def _boom(*args, **kwargs):
             raise StaleDbDirError(
                 "/missing/.roam",
                 ".roam/config.json db_dir",
@@ -260,7 +260,7 @@ class TestStaleIndexDbPathResolution:
     def test_check_stale_propagates_unexpected_db_path_errors(self, monkeypatch):
         """Programmer-class path resolution errors must not be mislabeled as stale."""
 
-        def _boom():
+        def _boom(*args, **kwargs):
             raise RuntimeError("programmer bug")
 
         monkeypatch.setattr("roam.db.connection.get_db_path", _boom)

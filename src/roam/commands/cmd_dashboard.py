@@ -52,7 +52,7 @@ def _overview(conn):
     try:
         from roam.db.connection import get_db_path
 
-        db_path = get_db_path()
+        db_path = get_db_path(create=False)
         if db_path.exists():
             index_age_s = int(time.time() - db_path.stat().st_mtime)
         else:
