@@ -267,3 +267,239 @@ def test_sanitized_value_replacement_cli_clean(tmp_path, monkeypatch):
     result, row = _check_rules_cli(proj, monkeypatch)
     assert row["passed"] is True
     assert result.exit_code == 0
+
+
+def test_dataflow_file_glob_brace_alternation_matches():
+    """``dataflow_match`` file_glob supports ``{a,b}`` like other rule types.
+
+    Other rule types route file_glob through ``roam._glob_match``, which
+    expands brace alternation (and ``roam rules-validate`` advertises
+    ``{a,b}`` as glob syntax). The dataflow matcher used raw fnmatch, so
+    ``src/**/*.{ts,tsx}`` only matched a file literally ending in
+    ``.{ts,tsx}`` -- a custom dataflow rule scoped that way never fired.
+    """
+    from roam.rules.dataflow import _match_glob
+
+    assert _match_glob("src/app.ts", "src/**/*.{ts,tsx}") is True
+    assert _match_glob("src/app.tsx", "src/**/*.{ts,tsx}") is True
+    assert _match_glob("src/nested/app.tsx", "src/**/*.{ts,tsx}") is True
+    assert _match_glob("app.ts", "*.{ts,tsx}") is True
+    assert _match_glob("src/app.js", "src/**/*.{ts,tsx}") is False
+    # "**/" also matches zero directories, like the shared matcher: the
+    # shipped "**/*.py" dataflow rules must cover root-level files, and
+    # "src/**/*.py" files directly under src/.
+    assert _match_glob("app.py", "**/*.py") is True
+    assert _match_glob("src/app.py", "src/**/*.py") is True
+    assert _match_glob("src/app.py", "**/*.py") is True
+    assert _match_glob("src/app.py", None) is True
+    assert _match_glob("src\\app.ts", "src\\**\\*.{ts,tsx}") is True
+
+
+# Exact-set universe for the dataflow file_glob matcher. The dataflow
+# matcher must agree with the shared ``roam._glob_match.matches_glob``
+# used by every other rule type: a hand-rolled fnmatch/Path.match union
+# diverged on suffix anchoring (Path.match right-anchors, so "foo.py"
+# matched "src/foo.py"), on ``*``/``?`` crossing "/" under ``**``, and
+# on ``[...]`` being a character class under ``**`` (the shared matcher
+# treats brackets literally there, so a file literally named
+# "[abc].py" is the only match for "**/[abc].py").
+_GLOB_UNIVERSE = [
+    "app.ts",
+    "app.tsx",
+    "app.js",
+    "app.jsx",
+    "app.tsx.bak",
+    "app.md",
+    "src/app.ts",
+    "src/app.tsx",
+    "src/nested/app.ts",
+    "src/nested/app.tsx",
+    "src/app.js",
+    "other/app.ts",
+    "other/app.tsx",
+]
+
+_TS_AND_TSX = [
+    "app.ts",
+    "app.tsx",
+    "src/app.ts",
+    "src/app.tsx",
+    "src/nested/app.ts",
+    "src/nested/app.tsx",
+    "other/app.ts",
+    "other/app.tsx",
+]
+
+_TS_ONLY = ["app.ts", "src/app.ts", "src/nested/app.ts", "other/app.ts"]
+
+
+def _matched(pattern, universe=_GLOB_UNIVERSE):
+    from roam.rules.dataflow import _match_glob
+
+    return [path for path in universe if _match_glob(path, pattern)]
+
+
+def test_dataflow_file_glob_exact_sets():
+    # Each pattern independently, exact set and order: root and nested
+    # .ts/.tsx match once each; .js/.jsx/.tsx.bak/.md never match.
+    assert _matched("**/*.ts") == _TS_ONLY
+    # No "**" -> the shared matcher's fnmatch branch, where "*" crosses
+    # "/" (pinned in tests/test_glob_match.py and the pre-existing
+    # dataflow behaviour for "*.ts"), so root and nested both match.
+    assert _matched("*.{ts,tsx}") == _TS_AND_TSX
+    assert _matched("**/*.{ts,tsx}") == _TS_AND_TSX
+    assert _matched("src/**/*.{ts,tsx}") == [
+        "src/app.ts",
+        "src/app.tsx",
+        "src/nested/app.ts",
+        "src/nested/app.tsx",
+    ]
+
+
+def test_dataflow_file_glob_duplicate_alternative_no_duplicates():
+    for pattern in ("*.{ts,ts}", "**/*.{ts,ts}"):
+        matched = _matched(pattern)
+        assert matched == _TS_ONLY
+        assert len(matched) == len(set(matched))
+
+
+def test_dataflow_file_glob_nonrecursive_pattern_not_expanded():
+    # A pattern without "**" is anchored at the start of the path: it
+    # must not suffix-match at any depth (Path.match right-anchoring
+    # used to expand "foo.py" to "src/foo.py").
+    universe = ["foo.py", "src/foo.py", "src/nested/foo.py", "xsrc/foo.py"]
+    assert _matched("foo.py", universe) == ["foo.py"]
+    assert _matched("src/foo.py", universe) == ["src/foo.py"]
+    assert _matched("?.py", ["a.py", "b.py", "ab.py", "x/a.py", "a/b.py"]) == ["a.py", "b.py"]
+    assert _matched("[abc].py", ["a.py", "b.py", "d.py", "a/b.py"]) == ["a.py", "b.py"]
+
+
+def test_dataflow_file_glob_doublestar_segment_semantics():
+    from roam.rules.dataflow import _match_glob
+
+    # Under "**", "*" and "?" stay within one path segment.
+    assert _match_glob("x/src/app.py", "**/src/*.py") is True
+    assert _match_glob("src/app.py", "**/src/*.py") is True
+    assert _match_glob("x/src/nested/app.py", "**/src/*.py") is False
+    assert _match_glob("axc/x", "a?c/**") is True
+    assert _match_glob("a/c/x", "a?c/**") is False
+    # Under "**", "[...]" is literal text, not a character class; the
+    # literally-bracketed filename must still be matchable.
+    assert _match_glob("[abc].py", "**/[abc].py") is True
+    assert _match_glob("a.py", "**/[abc].py") is False
+    # An unmatched "{" is a literal character, not alternation.
+    assert _match_glob("app.{ts", "*.{ts") is True
+    assert _match_glob("app.ts", "*.{ts") is False
+    assert _match_glob("src/app.{ts", "**/*.{ts") is True
+
+
+def test_dataflow_file_glob_other_languages_no_regression():
+    universe = [
+        "app.py",
+        "src/app.py",
+        "src/nested/app.py",
+        "app.go",
+        "src/app.go",
+        "app.rs",
+        "src/app.java",
+        "src/nested/app.java",
+        "app.py.bak",
+    ]
+    assert _matched("**/*.py", universe) == ["app.py", "src/app.py", "src/nested/app.py"]
+    assert _matched("src/**/*.py", universe) == ["src/app.py", "src/nested/app.py"]
+    assert _matched("**/*.{py,go}", universe) == [
+        "app.py",
+        "src/app.py",
+        "src/nested/app.py",
+        "app.go",
+        "src/app.go",
+    ]
+    assert _matched("*.rs", universe) == ["app.rs"]
+    assert _matched("src/**/*.java", universe) == ["src/app.java", "src/nested/app.java"]
+
+
+def test_dataflow_exempt_files_do_not_overreach(tmp_path):
+    # End to end: "{py,py}" must not duplicate findings, and an exempt
+    # pattern for the root file must not exempt the nested namesake.
+    files = {
+        "app.py": "def run(a):\n    unused = 1\n    return a\n",
+        "src/app.py": "def run(a):\n    unused = 1\n    return a\n",
+    }
+    rules = {
+        "dead.yaml": (
+            'name: "Dead assignment detector"\n'
+            "severity: warning\n"
+            "type: dataflow_match\n"
+            "match:\n"
+            "  patterns: [dead_assignment]\n"
+            '  file_glob: "**/*.{py,py}"\n'
+            "exempt:\n"
+            '  files: ["app.py"]\n'
+        ),
+    }
+    proj = _make_project(tmp_path, files, rules)
+    results = _run_rules(proj)
+    assert len(results) == 1
+    violation_files = [v.get("file") for v in results[0]["violations"]]
+    assert violation_files == ["src/app.py"], results[0]["violations"]
+
+
+def test_dataflow_max_matches_applies_after_exempt_filter(tmp_path):
+    # Regression: the collector must not spend the sole max_matches slot on
+    # an exempt file, hiding a later non-exempt finding (passed:true).
+    files = {
+        "app.py": "def run(a):\n    unused = 1\n    return a\n",
+        "src/app.py": "def run(a):\n    unused = 1\n    return a\n",
+    }
+    rules = {
+        "dead.yaml": (
+            'name: "Dead assignment detector"\n'
+            "severity: warning\n"
+            "type: dataflow_match\n"
+            "match:\n"
+            "  patterns: [dead_assignment]\n"
+            '  file_glob: "**/*.py"\n'
+            "  max_matches: 1\n"
+            "exempt:\n"
+            '  files: ["app.py"]\n'
+        ),
+    }
+    proj = _make_project(tmp_path, files, rules)
+    results = _run_rules(proj)
+    assert len(results) == 1
+    assert results[0]["passed"] is False, results[0]
+    violations = results[0]["violations"]
+    assert len(violations) == 1, violations
+    assert violations[0].get("file") == "src/app.py", violations
+    assert violations[0].get("type") == "dead_assignment", violations
+    assert "app.py" not in [v.get("file") for v in violations]
+
+
+def test_dataflow_max_matches_still_caps_after_exempt_filter(tmp_path):
+    # The final cap still applies after filtering: with two non-exempt
+    # findings and max_matches=1, exactly one violation is returned.
+    files = {
+        "app.py": "def run(a):\n    unused = 1\n    return a\n",
+        "src/app.py": "def run(a):\n    unused = 1\n    return a\n",
+        "lib/app.py": "def run(a):\n    unused = 1\n    return a\n",
+    }
+    rules = {
+        "dead.yaml": (
+            'name: "Dead assignment detector"\n'
+            "severity: warning\n"
+            "type: dataflow_match\n"
+            "match:\n"
+            "  patterns: [dead_assignment]\n"
+            '  file_glob: "**/*.py"\n'
+            "  max_matches: 1\n"
+            "exempt:\n"
+            '  files: ["app.py"]\n'
+        ),
+    }
+    proj = _make_project(tmp_path, files, rules)
+    results = _run_rules(proj)
+    assert len(results) == 1
+    assert results[0]["passed"] is False, results[0]
+    violations = results[0]["violations"]
+    assert len(violations) == 1, violations
+    assert violations[0].get("file") in {"src/app.py", "lib/app.py"}, violations

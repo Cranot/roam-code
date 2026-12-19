@@ -1410,11 +1410,24 @@ def _evaluate_dataflow_match(rule: dict, conn) -> dict:
     sources = match.get("sources")
     sinks = match.get("sinks")
 
+    # Post-collection filters (exemptions, chain/confidence thresholds) can
+    # drop findings, so max_matches must cap the filtered violations below,
+    # not the collector: otherwise an exempt finding spends the only slot
+    # and hides later findings. Collect unbounded in that case; with no
+    # post-filter, pass the cap through so collection can stop early.
+    has_post_filter = bool(
+        exempt.get("files")
+        or exempt.get("symbols")
+        or match.get("max_chain_length") is not None
+        or match.get("min_confidence") is not None
+    )
+    collect_max_matches = 0 if has_post_filter else max_matches
+
     findings = collect_dataflow_findings(
         conn,
         patterns=patterns,
         file_glob=file_glob,
-        max_matches=max_matches if max_matches > 0 else 0,
+        max_matches=collect_max_matches if collect_max_matches > 0 else 0,
         sources=sources,
         sinks=sinks,
         sanitizers=match.get("sanitizers"),

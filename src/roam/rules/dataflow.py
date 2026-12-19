@@ -13,13 +13,13 @@ It is designed for fast, index-backed scans and custom `dataflow_match` rules.
 
 from __future__ import annotations
 
-import fnmatch
 import json
 import re
 import sqlite3
 from collections import Counter
 from pathlib import Path
 
+from roam._glob_match import matches_glob
 from roam._signature_utils import parse_param_names as _parse_param_names
 from roam.db.connection import batched_in, find_project_root
 from roam.db.edge_kinds import CALL_EDGE_KINDS
@@ -65,13 +65,20 @@ _IGNORED_NAMES = {"_", "self", "cls"}
 
 
 def _match_glob(path: str, pattern: str | None) -> bool:
+    # Delegate to the shared matcher every other rule type uses for
+    # file_glob, so dataflow rules get identical semantics: {a,b}
+    # alternation, "**/" matching zero directories (root-level files
+    # included), "*" / "?" staying within one segment under "**", and
+    # start-anchored matching. A local fnmatch/Path.match union
+    # diverged on all of those (Path.match right-anchors, so "foo.py"
+    # suffix-matched "src/foo.py"; fnmatch let "*" / "?" cross "/"
+    # under "**" and treated "[...]" as a class there, where the
+    # shared matcher treats brackets literally). The one local
+    # convention kept: no pattern means match everything, where the
+    # shared matcher returns False for an empty pattern.
     if not pattern:
         return True
-    norm = (path or "").replace("\\", "/")
-    pat = pattern.replace("\\", "/")
-    if fnmatch.fnmatch(norm, pat):
-        return True
-    return Path(norm).match(pat)
+    return matches_glob(path, pattern)
 
 
 # W886: delegate to the canonical commands-layer helper (W873 audit).
