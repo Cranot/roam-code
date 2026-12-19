@@ -107,6 +107,106 @@ class TestPrRiskBasic:
 # ===========================================================================
 
 
+def test_pr_risk_shares_blast_work(indexed_project, cli_runner, monkeypatch):
+    """Two files share callers. The global count must deduplicate their overlap."""
+    import networkx as nx
+
+    from roam.graph import builder
+
+    paths = ["src/models.py", "src/service.py"]
+    for path in paths:
+        with (indexed_project / path).open("a") as stream:
+            stream.write("\n# changed\n")
+
+    queries = []
+    sizes = {}
+    copies = []
+
+    class Graph(nx.DiGraph):
+        def reverse(self, copy=True):
+            if copy:
+                copies.append(len(self))
+            return super().reverse(copy=copy)
+
+    def build(conn):
+        ids = {}
+        for path in [*paths, "src/utils.py"]:
+            ids[path] = [
+                row[0]
+                for row in conn.execute(
+                    "SELECT s.id FROM symbols s JOIN files f ON f.id = s.file_id WHERE f.path = ? ORDER BY s.id",
+                    (path,),
+                )
+            ]
+            sizes[path] = len(ids[path])
+        a, b = ids[paths[0]][:2]
+        c = ids[paths[1]][0]
+        x, y = ids["src/utils.py"][:2]
+        # a calls b, x calls both files, and y calls x. Some indexed
+        # symbols are deliberately absent from this graph.
+        graph = Graph()
+        graph.add_edges_from([(a, b), (x, a), (x, c), (y, x)])
+        conn.set_trace_callback(queries.append)
+        return graph
+
+    monkeypatch.setattr(builder, "build_symbol_graph", build)
+    result = invoke_cli(cli_runner, ["pr-risk"], cwd=indexed_project, json_mode=True)
+    assert result.exit_code == 0
+    data = json.loads(result.output)
+    assert data["warnings_out"] == []
+    assert [(r["path"], r["symbols"], r["blast"]) for r in data["per_file"]] == [
+        (paths[0], sizes[paths[0]], 3),
+        (paths[1], sizes[paths[1]], 2),
+    ]
+    assert data["blast_radius_pct"] == round(300 / sum(sizes.values()), 1)
+    assert len([sql for sql in queries if "FROM symbols WHERE file_id" in sql]) == 1
+    assert not copies
+
+
+def test_pr_risk_blast_matches_individual_ancestors():
+    """Exhaust every three-node directed graph and seed subset, including self-loops."""
+    import itertools
+
+    import networkx as nx
+
+    from roam.commands.cmd_pr_risk import _affected_symbols
+
+    nodes = range(3)
+    edges = list(itertools.product(nodes, repeat=2))
+    for mask in range(1 << len(edges)):
+        graph = nx.DiGraph()
+        graph.add_nodes_from(nodes)
+        graph.add_edges_from(edge for i, edge in enumerate(edges) if mask & (1 << i))
+        ancestors = {node: nx.ancestors(graph, node) for node in nodes}
+        for size in range(4):
+            for seeds in itertools.combinations(nodes, size):
+                expected = set().union(*(ancestors[node] for node in seeds))
+                assert _affected_symbols(graph, [*seeds, 99]) == expected
+
+
+def test_pr_risk_blast_bounds_shared_caller_visits():
+    """A long chain shared by many changed symbols is expanded at most twice."""
+    from collections import Counter
+
+    import networkx as nx
+
+    from roam.commands.cmd_pr_risk import _affected_symbols
+
+    visits = Counter()
+
+    class Graph(nx.DiGraph):
+        def predecessors(self, node):
+            visits[node] += 1
+            return super().predecessors(node)
+
+    graph = Graph()
+    nx.add_path(graph, range(1000))
+    seeds = list(range(1000, 1100))
+    graph.add_edges_from((999, node) for node in seeds)
+    assert _affected_symbols(graph, seeds) == set(range(1000))
+    assert max(visits.values()) <= 2
+
+
 class TestPrRiskJson:
     """JSON mode output validation."""
 
