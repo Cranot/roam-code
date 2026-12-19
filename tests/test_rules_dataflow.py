@@ -442,3 +442,64 @@ def test_dataflow_exempt_files_do_not_overreach(tmp_path):
     assert len(results) == 1
     violation_files = [v.get("file") for v in results[0]["violations"]]
     assert violation_files == ["src/app.py"], results[0]["violations"]
+
+
+def test_dataflow_max_matches_applies_after_exempt_filter(tmp_path):
+    # Regression: the collector must not spend the sole max_matches slot on
+    # an exempt file, hiding a later non-exempt finding (passed:true).
+    files = {
+        "app.py": "def run(a):\n    unused = 1\n    return a\n",
+        "src/app.py": "def run(a):\n    unused = 1\n    return a\n",
+    }
+    rules = {
+        "dead.yaml": (
+            'name: "Dead assignment detector"\n'
+            "severity: warning\n"
+            "type: dataflow_match\n"
+            "match:\n"
+            "  patterns: [dead_assignment]\n"
+            '  file_glob: "**/*.py"\n'
+            "  max_matches: 1\n"
+            "exempt:\n"
+            '  files: ["app.py"]\n'
+        ),
+    }
+    proj = _make_project(tmp_path, files, rules)
+    results = _run_rules(proj)
+    assert len(results) == 1
+    assert results[0]["passed"] is False, results[0]
+    violations = results[0]["violations"]
+    assert len(violations) == 1, violations
+    assert violations[0].get("file") == "src/app.py", violations
+    assert violations[0].get("type") == "dead_assignment", violations
+    assert "app.py" not in [v.get("file") for v in violations]
+
+
+def test_dataflow_max_matches_still_caps_after_exempt_filter(tmp_path):
+    # The final cap still applies after filtering: with two non-exempt
+    # findings and max_matches=1, exactly one violation is returned.
+    files = {
+        "app.py": "def run(a):\n    unused = 1\n    return a\n",
+        "src/app.py": "def run(a):\n    unused = 1\n    return a\n",
+        "lib/app.py": "def run(a):\n    unused = 1\n    return a\n",
+    }
+    rules = {
+        "dead.yaml": (
+            'name: "Dead assignment detector"\n'
+            "severity: warning\n"
+            "type: dataflow_match\n"
+            "match:\n"
+            "  patterns: [dead_assignment]\n"
+            '  file_glob: "**/*.py"\n'
+            "  max_matches: 1\n"
+            "exempt:\n"
+            '  files: ["app.py"]\n'
+        ),
+    }
+    proj = _make_project(tmp_path, files, rules)
+    results = _run_rules(proj)
+    assert len(results) == 1
+    assert results[0]["passed"] is False, results[0]
+    violations = results[0]["violations"]
+    assert len(violations) == 1, violations
+    assert violations[0].get("file") in {"src/app.py", "lib/app.py"}, violations
