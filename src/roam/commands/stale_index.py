@@ -111,7 +111,7 @@ def check_stale(
         try:
             from roam.db.connection import StaleDbDirError, get_db_path
 
-            db_path = get_db_path()
+            db_path = get_db_path(create=False)
         except StaleDbDirError:
             return True, "index db path could not be resolved"
 
