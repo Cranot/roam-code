@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [14.5.0] — 2026-12-20
+
 ### Added
 
 - `states` finds a minimum set of checks distinguishing observed state

@@ -1,7 +1,7 @@
 {
     "$schema": "https://json.schemastore.org/claude-code-plugin-manifest.json",
     "name": "roam-code",
-    "version": "14.4.0",
+    "version": "14.5.0",
     "description": "Local code intelligence for coding agents. Requires Python 3.11+ and `pip install \"roam-code[mcp]\"` first. The plugin launches `roam` from your PATH with the `core` MCP preset. In an indexed project, use `roam_search_symbol` to locate a definition and `roam_uses` to inspect references before an edit. Refresh with `roam index` after changes.",
     "author": {
         "name": "Cranot",

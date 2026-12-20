@@ -2,7 +2,7 @@
 
 > **Generated — do not hand-edit.** Regenerate with `python scripts/build_commands_doc.py`. Kept in sync by `tests/test_commands_doc_synced.py` (a command dropped from this index, or a new command left undocumented, fails CI — the reconcile-survival invariant).
 
-**290 commands** (283 canonical + aliases) across 7 categories · 261 MCP tools · roam v14.4.0
+**290 commands** (283 canonical + aliases) across 7 categories · 261 MCP tools · roam v14.5.0
 
 ## Getting Started (41)
 

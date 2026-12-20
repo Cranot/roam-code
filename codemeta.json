@@ -2,7 +2,7 @@
     "@context": "https://w3id.org/codemeta/3.0",
     "@type": "SoftwareSourceCode",
     "name": "roam-code",
-    "version": "14.4.0",
+    "version": "14.5.0",
     "description": "Local code intelligence for coding agents. Trace dependencies, explore algorithm choices, review patches and compare saved test results. CLI and MCP server. Local analysis needs no API keys and makes no automatic source-code upload.",
     "license": "https://spdx.org/licenses/Apache-2.0",
     "codeRepository": "https://github.com/Cranot/roam-code",
