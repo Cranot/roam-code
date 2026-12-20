@@ -688,6 +688,9 @@ def constitution_apply(ctx, gate, strict, symbol, file_var, timeout):
     options. Checks with unresolved placeholders are SKIPPED with a
     recorded reason -- never invoked with the literal token.
 
+    Templates must be exactly ``roam <registered-command> [args...]``;
+    one invalid template fails the whole gate before anything runs.
+
     Aggregates the per-check results into a single verdict. With
     ``--strict``, exits 5 on ANY failure -- suitable for CI gates.
     """

@@ -1442,33 +1442,86 @@ def _classify_command(bare: str, known: set[str], deprecated: set[str]) -> tuple
     return "unknown_command", False
 
 
+# Standalone shell operators have no meaning in a required-check
+# template: templates are a single roam invocation executed without a
+# shell, so ``roam health; rm ...`` is a malformed template, not two
+# commands. Quoted occurrences (``roam search "a;b"``) stay legal
+# because they tokenize into a single argument.
+_SHELL_OPERATOR_TOKENS = frozenset({";", "&", "&&", "|", "||", ">", ">>", "<", "<<"})
+
+
+def _validate_required_check_template(template: object, allowed: set[str]) -> tuple[str, Optional[str]]:
+    """Validate one required-check template against the command allow-list.
+
+    Returns ``(verb, error)`` where *error* is ``None`` only when the
+    template is exactly ``roam <registered-command> [args...]``.
+
+    The constitution file arrives with the repo, so a template is
+    untrusted input at apply time: anything else -- another binary
+    (``sh -c ...``), an absolute or relative path, a bare verb with no
+    ``roam`` prefix, an unknown roam command, a global flag before the
+    verb (``roam --override-mode ...``), or a placeholder in the verb
+    position -- must never reach the subprocess runner.
+    """
+    if not isinstance(template, str) or not template.strip():
+        return "", "empty required-check template"
+    if any(ch in template for ch in "\n\r\x00"):
+        return _bare_command_name(template), "required-check template must be a single line"
+    import shlex
+
+    try:
+        tokens = shlex.split(template, posix=True)
+    except ValueError:
+        return _bare_command_name(template), "required-check template has unbalanced quotes"
+    if not tokens:
+        return "", "empty required-check template"
+    if tokens[0] != "roam":
+        return (
+            _bare_command_name(template),
+            "required-check template must start with 'roam <command>'",
+        )
+    if len(tokens) < 2:
+        return "", "required-check template is missing a roam command"
+    verb = tokens[1]
+    if verb not in allowed:
+        return verb, f"'{verb}' is not a registered roam command"
+    if any(token in _SHELL_OPERATOR_TOKENS for token in tokens[2:]):
+        return verb, "shell operators are not supported in required-check templates"
+    return verb, None
+
+
 def _resolve_required_checks(
     required_checks: dict[str, list[str]],
     known: set[str],
     deprecated: set[str],
 ) -> list[CommandStatus]:
-    """Resolve every required-check template against the registered command set."""
+    """Resolve every required-check template against the registered command set.
+
+    Uses the same template validation as ``apply`` so ``check`` never
+    reports a template healthy that ``apply`` would reject.
+    """
+    allowed = known | deprecated
     commands_out: list[CommandStatus] = []
     for gate, items in required_checks.items():
         for raw in items:
-            bare = _bare_command_name(raw)
-            if not bare:
+            verb, error = _validate_required_check_template(raw, allowed)
+            if error is not None:
                 commands_out.append(
                     CommandStatus(
                         gate=gate,
                         command=raw,
-                        name="",
+                        name=verb,
                         resolved=False,
                         state="unknown_command",
                     )
                 )
                 continue
-            state, resolved = _classify_command(bare, known, deprecated)
+            state, resolved = _classify_command(verb, known, deprecated)
             commands_out.append(
                 CommandStatus(
                     gate=gate,
                     command=raw,
-                    name=bare,
+                    name=verb,
                     resolved=resolved,
                     state=state,
                 )
@@ -1780,6 +1833,14 @@ def apply_constitution(
     unresolved skips that check (with a recorded reason) rather than
     invoking the literal string ``${symbol}``.
 
+    Every template in the gate is validated before anything runs: a
+    template must be exactly ``roam <registered-command> [args...]``
+    (see :func:`_validate_required_check_template`). One invalid
+    template fails the whole gate and no command is executed, so a
+    constitution shipped with a cloned repo cannot smuggle an
+    arbitrary command (``sh -c ...``, a bare verb, another binary)
+    into the subprocess runner.
+
     *runner* is an optional callable (used by tests) with the signature
     ``runner(argv: list[str], cwd: Path, timeout: int) -> (exit_code, stdout, stderr)``.
     When None, we use ``subprocess.run`` against the system PATH.
@@ -1813,6 +1874,40 @@ def apply_constitution(
             results=[],
             summary_verdict=f"no required checks declared for gate '{gate}'",
             state="no_checks",
+        )
+    # Validate the whole gate before executing anything: a single
+    # non-allow-listed template fails the gate with zero commands run,
+    # including the valid templates around it.
+    allowed = _known_commands() | _deprecated_commands()
+    validations = [_validate_required_check_template(template, allowed) for template in items]
+    invalid_count = sum(1 for _verb, error in validations if error is not None)
+    if invalid_count:
+        results = [
+            ApplyResult(
+                command=verb,
+                invocation=template if isinstance(template, str) else str(template),
+                exit_code=2,
+                verdict=f"rejected: {error}",
+                skipped=False,
+            )
+            if error is not None
+            else ApplyResult(
+                command=verb,
+                invocation=template,
+                exit_code=0,
+                verdict="",
+                skipped=True,
+                skip_reason="not run: gate validation failed",
+            )
+            for template, (verb, error) in zip(items, validations)
+        ]
+        return ApplyReport(
+            gate=gate,
+            results=results,
+            summary_verdict=(
+                f"{gate} gate: validation failed: {invalid_count} invalid required-check template(s); no commands run"
+            ),
+            state="failed",
         )
     vars_in = dict(variables or {})
     run = runner or _apply_default_runner
