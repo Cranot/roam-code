@@ -189,7 +189,8 @@ class TestPreflightHelpers:
         from roam.mcp_extras.preflight import cold_start_envelope
 
         version = "1.2.3"
-        monkeypatch.setattr(roam, "__version__", version)
+        # Preserve the absence of the lazy version attribute on teardown.
+        monkeypatch.setitem(vars(roam), "__version__", version)
         env = cold_start_envelope("roam_search_symbol")
         command = f'uvx --from "roam-code[mcp]=={version}" roam index'
         assert env["uvx_command"] == command
@@ -201,7 +202,8 @@ class TestPreflightHelpers:
         import roam
         from roam.mcp_extras.preflight import cold_start_envelope
 
-        monkeypatch.setattr(roam, "__version__", version)
+        # Preserve the absence of the lazy version attribute on teardown.
+        monkeypatch.setitem(vars(roam), "__version__", version)
         env = cold_start_envelope("roam_search_symbol")
         assert "uvx_command" not in env
         assert "python -m roam index" in env["summary"]["verdict"]

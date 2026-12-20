@@ -567,7 +567,8 @@ class TestMcpCmd:
         from roam.mcp_server import mcp_cmd
 
         version = "1.2.3"
-        monkeypatch.setattr(roam, "__version__", version)
+        # Preserve the absence of the lazy version attribute on teardown.
+        monkeypatch.setitem(vars(roam), "__version__", version)
         monkeypatch.setattr("roam.mcp_server.mcp", None)
         monkeypatch.setattr("roam.mcp_server._FASTMCP_IMPORT_ERROR", error)
         result = CliRunner().invoke(mcp_cmd, ["--no-auto-index"])
