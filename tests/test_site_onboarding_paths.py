@@ -102,7 +102,7 @@ def test_setup_uvx_example_runs_the_package_entry_point_in_both_steps():
     server = json.loads(config)["servers"]["roam"]
     assert server["type"] == "stdio"
     assert server["command"] == "uvx"
-    assert server["args"] == ["--from", "roam-code[mcp]==14.4.0", "roam", "mcp"]
+    assert server["args"] == ["--from", "roam-code[mcp]==14.5.0", "roam", "mcp"]
     assert shlex.split(command) == [server["command"], *server["args"][:-1], "index"]
     assert "roam_search_symbol" in example.text()
     assert "setup#uvx-mcp" in (SITE / "llms.txt").read_text(encoding="utf-8")

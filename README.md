@@ -161,8 +161,8 @@ In a client, set the command to `uvx` and supply the remaining arguments
 separately. Keep the package and version as a single argument.
 
 ```bash
-uvx --from "roam-code[mcp]==14.4.0" roam index
-uvx --from "roam-code[mcp]==14.4.0" roam mcp
+uvx --from "roam-code[mcp]==14.5.0" roam index
+uvx --from "roam-code[mcp]==14.5.0" roam mcp
 ```
 
 Ask for `roam_search_symbol` on a function you know and check its file and line.
@@ -483,9 +483,9 @@ jobs:
           persist-credentials: false
       # For production, replace the tag with the reviewed 40-character SHA it
       # points at — a release tag is readable but remains movable.
-      - uses: Cranot/roam-code@v14.4.0
+      - uses: Cranot/roam-code@v14.5.0
         with:
-          version: '14.4.0'
+          version: '14.5.0'
           commands: health
           gate: "score>=70"
           sarif: 'true'

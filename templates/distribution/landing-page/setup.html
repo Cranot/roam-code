@@ -161,16 +161,16 @@
       </div>
       <details class="route-check" id="uvx-mcp">
         <summary>Using uvx in VS Code? Start Roam from the right package</summary>
-        <p>The Python package is <code>roam-code</code>. Its command is <code>roam</code>. If your editor tries to run <code>roam-code</code> as a command, use this setup instead. It requires <code>uvx</code> on your path. The first run downloads the package and its MCP dependencies.</p>
-        <p>From the project root, build the index. This example pins both steps to Roam 14.4.0.</p>
-        <pre><code>uvx --from "roam-code[mcp]==14.4.0" roam index</code></pre>
+        <p>The Python package is <code>roam-code</code>. Both <code>roam</code> and <code>roam-code</code> start the CLI. This example uses <code>roam</code>. It requires <code>uvx</code> on your path. The first run downloads the package and its MCP dependencies.</p>
+        <p>From the project root, build the index. Use the same package version for indexing and for the MCP server.</p>
+        <pre><code>uvx --from "roam-code[mcp]==14.5.0" roam index</code></pre>
         <p>Open the same folder in VS Code. In <code>.vscode/mcp.json</code>, merge the Roam entry into any existing <code>servers</code> object. Keep your other servers.</p>
         <pre><code>{
   "servers": {
     "roam": {
       "type": "stdio",
       "command": "uvx",
-      "args": ["--from", "roam-code[mcp]==14.4.0", "roam", "mcp"]
+      "args": ["--from", "roam-code[mcp]==14.5.0", "roam", "mcp"]
     }
   }
 }</code></pre>

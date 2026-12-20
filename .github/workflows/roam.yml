@@ -44,9 +44,9 @@ jobs:
       # This copied downstream template cannot consume this repository's
       # uv.lock. Pin both the action source and its PyPI package version;
       # active source-checkout workflows use uv.lock directly.
-      - uses: Cranot/roam-code@fa7f8d013c94e783282182ab83adc2b096767b9c # roam-code 14.4.0 source
+      - uses: Cranot/roam-code@debbd68946495137c7e74415681d2ece8b3fc83b # roam-code 14.5.0 source
         with:
-          version: '14.4.0'
+          version: '14.5.0'
           commands: 'health pr-risk'
           sarif: 'true'
           sarif-commands: 'health'
