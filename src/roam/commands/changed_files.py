@@ -968,7 +968,7 @@ def git_mode_only_files(root: Path, ref: str) -> set[str]:
     """Files whose only change against *ref* is the file mode (same blob)."""
     try:
         result = subprocess.run(
-            ["git", "diff", "--raw", "-z", "--no-abbrev", "--no-renames", ref],
+            ["git", "diff", "--raw", "-z", "--no-abbrev", "--no-renames", "--end-of-options", ref],
             cwd=str(root),
             capture_output=True,
             text=True,
@@ -985,7 +985,7 @@ def git_mode_only_files(root: Path, ref: str) -> set[str]:
         return set()
     try:
         content = subprocess.run(
-            ["git", "diff", "--numstat", "-z", "--no-renames", ref],
+            ["git", "diff", "--numstat", "-z", "--no-renames", "--end-of-options", ref],
             cwd=str(root),
             capture_output=True,
             timeout=10,

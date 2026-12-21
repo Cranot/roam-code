@@ -320,7 +320,7 @@ def _changed_files_since(root: str, diff_ref: str) -> set[str]:
 
     try:
         result = _sp.run(
-            ["git", "diff", "--name-only", f"{diff_ref}..HEAD"],
+            ["git", "diff", "--name-only", "--end-of-options", f"{diff_ref}..HEAD"],
             capture_output=True,
             text=True,
             timeout=8.0,

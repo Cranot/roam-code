@@ -76,7 +76,7 @@ def _commits_since(rev_range: str, root: Path | None = None) -> list[tuple[str, 
     project_root = root if root is not None else find_project_root()
     try:
         proc = subprocess.run(
-            ["git", "log", rev_range, "--pretty=%h%x09%s"],
+            ["git", "log", "--pretty=%h%x09%s", "--end-of-options", rev_range],
             capture_output=True,
             text=True,
             encoding="utf-8",

@@ -70,6 +70,7 @@ def _git_log_in_range(commit_range: str, *, limit: int = 100, root: Path | None 
                 f"--max-count={limit}",
                 "--pretty=format:%H%x09%h%x09%s%x09%an%x09%ad",
                 "--date=short",
+                "--end-of-options",
                 commit_range,
             ],
             capture_output=True,
@@ -111,7 +112,7 @@ def _diff_for_commit(sha: str, *, root: Path | None = None) -> str:
     project_root = root if root is not None else find_project_root()
     try:
         result = subprocess.run(
-            ["git", "show", "--pretty=", "--unified=3", sha],
+            ["git", "show", "--pretty=", "--unified=3", "--end-of-options", sha],
             capture_output=True,
             text=True,
             timeout=30,
