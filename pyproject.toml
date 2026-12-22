@@ -166,7 +166,7 @@ ci = [
     # is deliberate rather than a floor. Raised to 6.20.1 for the advisories
     # fixed in 6.17.0 through 6.19.0, then to 6.21.4 for CVE-2026-119203,
     # CVE-2026-119204 and CVE-2026-119205 (all fixed in 6.21.4).
-    "pypdf==6.21.4",
+    "pypdf==7.2.0",
     "setuptools==84.1.0",
     "wheel==0.48.0",
 ]
