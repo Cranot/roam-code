@@ -75,7 +75,7 @@ def _git_diff_text(commit_range: str | None, staged: bool = False) -> str:
     if staged:
         args.append("--cached")
     elif commit_range:
-        args.append(commit_range)
+        args.extend(["--end-of-options", commit_range])
     try:
         proc = subprocess.run(
             args,

@@ -115,11 +115,11 @@ _GIT_ERROR = "git_error"
 def _git_diff(root: Path, source: str, base_ref: str, commit_range: str | None) -> tuple[str, str | None]:
     cmd = ["git", "diff", "--unified=0"]
     if commit_range:
-        cmd.append(commit_range)
+        cmd.extend(["--end-of-options", commit_range])
     elif source == "staged":
         cmd.append("--cached")
     elif source == "pr":
-        cmd.append(f"{base_ref}...HEAD")
+        cmd.extend(["--end-of-options", f"{base_ref}...HEAD"])
     elif source == "head":
         cmd.append("HEAD")
     # else: working-tree default
