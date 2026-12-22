@@ -472,7 +472,7 @@ def _acquire_diff(
     if staged:
         git_args.append("--cached")
     elif commit_range:
-        git_args.append(commit_range)
+        git_args.extend(["--end-of-options", commit_range])
     _mark("staged" if staged else ("commit_range" if commit_range else "unstaged"))
 
     try:

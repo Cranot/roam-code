@@ -565,7 +565,7 @@ def _get_all_file_stats(root, *, staged=False, commit_range=None):
     """
     cmd = ["git", "diff", "--numstat"]
     if commit_range:
-        cmd = ["git", "diff", "--numstat", commit_range]
+        cmd = ["git", "diff", "--numstat", "--end-of-options", commit_range]
     elif staged:
         cmd = ["git", "diff", "--cached", "--numstat"]
     stats: dict[str, tuple[int, int]] = {}
