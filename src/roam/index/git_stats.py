@@ -825,7 +825,7 @@ def get_blame_for_file(project_root: Path, file_path: str) -> list[dict]:
     """
     project_root = Path(project_root).resolve()
     result = _run_git(
-        ["git", "blame", "--line-porcelain", file_path],
+        ["git", "blame", "--line-porcelain", "--", file_path],
         cwd=project_root,
     )
     if result is None:

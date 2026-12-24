@@ -118,7 +118,7 @@ def get_diff_text_status(
     if diff_source == "staged":
         cmd.append("--cached")
     elif diff_source == "pr":
-        cmd.append(f"{base_ref}...HEAD")
+        cmd.extend(["--end-of-options", f"{base_ref}...HEAD"])
     elif diff_source == "head":
         cmd.append("HEAD")
     # else: working-tree default — no extra arg
