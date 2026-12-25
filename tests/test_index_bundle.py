@@ -347,3 +347,66 @@ class TestBundleUsesTheConfiguredDatabaseDirectory:
             assert "UserSession" in found.output
         finally:
             os.chdir(back)
+
+
+class TestMalformedManifest:
+    """A bundle whose manifest is valid JSON but the wrong shape must be a
+    clean ValueError (the CLI turns it into 'bundle verification failed'),
+    not an AttributeError traceback."""
+
+    def _bundle_with_manifest(self, tmp_path, manifest_obj):
+        bundle = tmp_path / "bad-manifest.tar.gz"
+        manifest_path = tmp_path / "manifest.json"
+        manifest_path.write_text(json.dumps(manifest_obj), encoding="utf-8")
+        db_path = tmp_path / "index.db"
+        db_path.write_bytes(b"fake-index")
+        with tarfile.open(bundle, mode="w:gz") as w:
+            w.add(manifest_path, arcname="manifest.json")
+            w.add(db_path, arcname="index.db")
+        return bundle
+
+    @pytest.mark.parametrize(
+        "manifest_obj",
+        [
+            [],
+            "manifest",
+            {"index_db": []},
+            {"index_db": {"size_bytes": "not-a-number", "sha256": "x"}},
+            {"index_db": {"size_bytes": 10, "sha256": 123}},
+        ],
+    )
+    def test_wrong_shaped_manifest_is_value_error(self, tmp_path, manifest_obj):
+        bundle = self._bundle_with_manifest(tmp_path, manifest_obj)
+        with pytest.raises(ValueError, match="manifest"):
+            _verify_bundle(bundle)
+
+
+class TestAtomicImportWrite:
+    """Import must not truncate the existing index before the replacement
+    is fully written: a failed extraction leaves the old index intact."""
+
+    def test_failed_write_preserves_existing_index(self, tmp_path):
+        from roam.commands.cmd_index_bundle import _write_index_db
+
+        target = tmp_path / "index.db"
+        target.write_bytes(b"existing-index")
+        corrupt = tmp_path / "corrupt.tar.gz"
+        corrupt.write_bytes(b"not a tarball")
+        with pytest.raises(Exception):
+            _write_index_db(corrupt, target)
+        assert target.read_bytes() == b"existing-index"
+        # No temp litter left behind.
+        assert [p.name for p in tmp_path.iterdir() if p.name.startswith(".index")] == []
+
+    def test_successful_write_replaces_index(self, tmp_path):
+        from roam.commands.cmd_index_bundle import _write_index_db
+
+        target = tmp_path / "index.db"
+        target.write_bytes(b"existing-index")
+        bundle = tmp_path / "ok.tar.gz"
+        db_path = tmp_path / "new.db"
+        db_path.write_bytes(b"new-index-bytes")
+        with tarfile.open(bundle, mode="w:gz") as w:
+            w.add(db_path, arcname="index.db")
+        _write_index_db(bundle, target)
+        assert target.read_bytes() == b"new-index-bytes"
