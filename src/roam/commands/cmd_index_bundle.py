@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sqlite3
 import tarfile
 import tempfile
@@ -174,9 +175,14 @@ def _verify_bundle(bundle_path: Path) -> dict:
         if manifest_fh is None:
             raise ValueError("could not extract manifest.json from bundle")
         manifest = json.loads(manifest_fh.read().decode("utf-8"))
+        if not isinstance(manifest, dict) or not isinstance(manifest.get("index_db"), dict):
+            raise ValueError("bundle manifest is malformed: expected a JSON object with an 'index_db' object")
 
         # Verify size + sha256 of the bundled index_db against the manifest.
-        expected_size = int(manifest.get("index_db", {}).get("size_bytes", -1))
+        try:
+            expected_size = int(manifest["index_db"].get("size_bytes", -1))
+        except (TypeError, ValueError) as exc:
+            raise ValueError("bundle manifest is malformed: index_db.size_bytes is not an integer") from exc
         if index_member.size != expected_size:
             raise ValueError(f"index.db size mismatch: bundle={index_member.size} manifest={expected_size}")
         index_fh = tar.extractfile(index_member)
@@ -190,6 +196,33 @@ def _verify_bundle(bundle_path: Path) -> dict:
         if actual_sha != expected_sha:
             raise ValueError(f"index.db sha256 mismatch: bundle={actual_sha} manifest={expected_sha}")
     return manifest
+
+
+def _write_index_db(bundle_path: Path, target_db: Path) -> None:
+    """Extract the bundle's ``index.db`` onto *target_db* atomically.
+
+    The replacement is streamed to a temp file in the same directory and
+    renamed over the target only once complete, so a failed extraction
+    (corrupt bundle, full disk) never truncates the existing index.
+    """
+    target_db.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=target_db.parent, prefix=".index-", suffix=".tmp")
+    tmp_path = Path(tmp_name)
+    try:
+        with tarfile.open(bundle_path, mode="r:*") as tar:
+            fh = tar.extractfile(tar.getmember("index.db"))
+            if fh is None:
+                raise ValueError("could not extract index.db from bundle")
+            with os.fdopen(fd, "wb") as out:
+                fd = -1  # owned by `out` now
+                for chunk in iter(lambda: fh.read(1 << 20), b""):
+                    out.write(chunk)
+        os.replace(tmp_path, target_db)
+    except BaseException:
+        if fd >= 0:
+            os.close(fd)
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 
 # ---------------------------------------------------------------------------
@@ -451,19 +484,13 @@ def index_import(ctx, bundle, force, no_verify_head, cosign_bundle_path, cosign_
     # Refuse to overwrite without --force.
     if target_db.is_file() and not force:
         raise click.ClickException(f"{target_db} already exists; pass --force to overwrite.")
-    target_db.parent.mkdir(parents=True, exist_ok=True)
-
-    with tarfile.open(bundle_path, mode="r:*") as tar:
-        member = tar.getmember("index.db")
-        fh = tar.extractfile(member)
-        if fh is None:
-            raise click.ClickException(
-                "could not extract index.db from bundle. "
-                "If this looks unexpected, run `roam doctor` to diagnose your install."
-            )
-        with target_db.open("wb") as out:
-            for chunk in iter(lambda: fh.read(1 << 20), b""):
-                out.write(chunk)
+    try:
+        _write_index_db(bundle_path, target_db)
+    except (OSError, ValueError, tarfile.TarError, EOFError) as exc:
+        raise click.ClickException(
+            f"could not extract index.db from bundle: {exc}. "
+            "If this looks unexpected, run `roam doctor` to diagnose your install."
+        ) from exc
 
     if json_mode:
         click.echo(
