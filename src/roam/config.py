@@ -23,6 +23,7 @@ already establishes for ``commands/gate_presets.py``.
 
 from __future__ import annotations
 
+import math
 import os
 from pathlib import Path
 from typing import Any
@@ -131,16 +132,27 @@ def get_retrieve_weights(project_root: Path | None = None) -> dict[str, float]:
     import os as _os
 
     cfg = load_config(project_root).get("retrieve", {})
-    out = {key: float(cfg.get(key, default)) for key, default in DEFAULT_RETRIEVE_WEIGHTS.items()}
-    for key in DEFAULT_RETRIEVE_WEIGHTS:
-        env_name = f"ROAM_RERANK_{key.upper()}"
-        env_val = _os.environ.get(env_name)
-        if env_val is None:
-            continue
+
+    def _weight(value: Any, default: float) -> float:
+        # A mistyped weight (string, list, bool, NaN/inf) falls back to
+        # the default instead of crashing or poisoning the reranker;
+        # env overrides have always ignored invalid floats.
+        if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+            return default
         try:
-            out[key] = float(env_val)
+            number = float(value)
         except ValueError:
-            continue
+            return default
+        return number if math.isfinite(number) else default
+
+    out = {
+        key: _weight(cfg.get(key, default), default)
+        for key, default in DEFAULT_RETRIEVE_WEIGHTS.items()
+    }
+    for key in DEFAULT_RETRIEVE_WEIGHTS:
+        env_val = _os.environ.get(f"ROAM_RERANK_{key.upper()}")
+        if env_val is not None:
+            out[key] = _weight(env_val, out[key])
     return out
 
 

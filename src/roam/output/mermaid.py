@@ -25,16 +25,31 @@ def sanitize_id(name: str) -> str:
     return s
 
 
+def _node_id(name: str) -> str:
+    """``sanitize_id`` for a node position, where empty is not an ID."""
+    return sanitize_id(name) or "_"
+
+
+def _safe_label(text: str) -> str:
+    """A label that cannot break out of its quoted line.
+
+    Labels come from file paths and symbol names, which may contain
+    quotes and (on POSIX) newlines; a raw newline would end the node
+    statement and let the rest inject diagram lines.
+    """
+    return text.replace('"', "'").replace("\r", " ").replace("\n", " ")
+
+
 def node(node_id: str, label: str) -> str:
     """Generate a Mermaid node definition with a quoted label."""
-    safe_id = sanitize_id(node_id)
-    safe_label = label.replace('"', "'")
+    safe_id = _node_id(node_id)
+    safe_label = _safe_label(label)
     return f'    {safe_id}["{safe_label}"]'
 
 
 def edge(source: str, target: str) -> str:
     """Generate a Mermaid edge (``source --> target``)."""
-    return f"    {sanitize_id(source)} --> {sanitize_id(target)}"
+    return f"    {_node_id(source)} --> {_node_id(target)}"
 
 
 def subgraph(name: str, node_lines: list[str]) -> str:
@@ -42,7 +57,7 @@ def subgraph(name: str, node_lines: list[str]) -> str:
 
     *node_lines* should be pre-formatted lines (from :func:`node`).
     """
-    safe_name = name.replace('"', "'")
+    safe_name = _safe_label(name)
     lines = [f'    subgraph "{safe_name}"']
     for n in node_lines:
         # Indent an extra level inside the subgraph
