@@ -98,6 +98,31 @@ class TestNode:
         assert '"' not in result.split("[")[1].replace("'", "").rstrip('"]') or "'" in result
 
 
+class TestLabelNewlines:
+    """Labels come from paths/symbol names; a newline must not break out
+    of the node/subgraph line and inject diagram statements."""
+
+    def test_node_label_newline_cannot_inject(self):
+        from roam.output.mermaid import node
+
+        result = node("a/b.py", 'x"]\n    evil --> victim')
+        assert "\n" not in result
+        assert result.count("-->") == 1  # only inside the quoted label text
+
+    def test_subgraph_name_newline_cannot_inject(self):
+        from roam.output.mermaid import subgraph
+
+        result = subgraph('group"\n    evil --> victim', [])
+        assert result.splitlines()[0].count("-->") == 1
+        assert len(result.splitlines()) == 2
+
+    def test_empty_id_still_a_valid_identifier(self):
+        from roam.output.mermaid import edge, node
+
+        assert node("", "label").strip() == '_["label"]'
+        assert edge("", "b").strip() == "_ --> b"
+
+
 class TestEdge:
     """Tests for edge()."""
 

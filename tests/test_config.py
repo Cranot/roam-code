@@ -240,6 +240,26 @@ class TestRetrieveAccessors:
         assert weights["epsilon"] == 0.01
         assert weights["beta"] == DEFAULT_RETRIEVE_WEIGHTS["beta"]
 
+    def test_get_retrieve_weights_ignores_non_numeric_values(self, tmp_path):
+        # A mistyped weight must fall back to its default, not crash the
+        # accessor (env overrides already ignore invalid floats).
+        proj = _project(
+            tmp_path,
+            '[retrieve]\nalpha = "high"\nbeta = [1, 2]\ngamma = true\n',
+        )
+        weights = get_retrieve_weights(proj)
+        assert weights["alpha"] == DEFAULT_RETRIEVE_WEIGHTS["alpha"]
+        assert weights["beta"] == DEFAULT_RETRIEVE_WEIGHTS["beta"]
+        assert weights["gamma"] == DEFAULT_RETRIEVE_WEIGHTS["gamma"]
+
+    def test_get_retrieve_weights_ignores_non_finite_env(self, tmp_path, monkeypatch):
+        proj = _project(tmp_path, "[retrieve]\nalpha = 0.7\n")
+        monkeypatch.setenv("ROAM_RERANK_ALPHA", "nan")
+        monkeypatch.setenv("ROAM_RERANK_BETA", "inf")
+        weights = get_retrieve_weights(proj)
+        assert weights["alpha"] == 0.7
+        assert weights["beta"] == DEFAULT_RETRIEVE_WEIGHTS["beta"]
+
     def test_get_retrieve_config_includes_non_weight_keys(self, tmp_path):
         proj = _project(
             tmp_path,
