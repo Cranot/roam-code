@@ -100,3 +100,29 @@ def test_run_git_handles_subprocess_error():
 def test_run_git_returns_empty_on_blank_output():
     with patch("subprocess.run", return_value=_ok("   \n")):
         assert git_helpers._run_git(["git", "status"]) == ""
+
+
+def test_git_origin_url_strips_embedded_https_credentials():
+    # CI checkouts commonly embed a token in the origin URL; the origin is
+    # copied into audit trails, reports and the metrics-push payload, so the
+    # credential must never survive this helper.
+    origin = "https://x-access-token:ghp_secret123@github.com/o/r.git\n"
+    with patch("subprocess.run", return_value=_ok(origin)):
+        assert git_helpers.git_origin_url() == "https://github.com/o/r.git"
+
+
+def test_git_origin_url_strips_token_only_userinfo_and_keeps_port():
+    origin = "https://ghp_secret123@git.example.com:8443/o/r.git\n"
+    with patch("subprocess.run", return_value=_ok(origin)):
+        assert git_helpers.git_origin_url() == "https://git.example.com:8443/o/r.git"
+
+
+def test_git_origin_url_keeps_ssh_user_and_path_at_signs():
+    for origin in (
+        "git@github.com:o/r.git",
+        "ssh://git@github.com/o/r.git",
+        "https://github.com/o/r.git?reviewer=a@b.com",
+        "/srv/git/o@r.git",
+    ):
+        with patch("subprocess.run", return_value=_ok(origin + "\n")):
+            assert git_helpers.git_origin_url() == origin
