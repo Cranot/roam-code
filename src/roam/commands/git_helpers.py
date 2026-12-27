@@ -70,9 +70,44 @@ def git_actor() -> str:
     return "<unknown>"
 
 
+def strip_url_credentials(url: str) -> str:
+    """Remove userinfo from an HTTP(S)/FTP URL, leaving other forms intact.
+
+    CI checkouts commonly embed a token in the origin URL
+    (``https://x-access-token:<token>@github.com/owner/repo``). The origin
+    is copied into audit trails, reports, SARIF provenance and the
+    metrics-push payload, so the credential must be stripped at the point
+    the URL is read for display/transmission. SSH forms
+    (``git@host:path``, ``ssh://git@host/path``) carry no secret and are
+    returned unchanged, as are local paths. Only the authority segment is
+    touched: an ``@`` in the path, query or fragment is preserved.
+    """
+    scheme, sep, rest = url.partition("://")
+    if not sep or scheme.lower() not in ("http", "https", "ftp", "ftps"):
+        return url
+    # Authority ends at the first path/query/fragment delimiter.
+    end = len(rest)
+    for delimiter in ("/", "?", "#"):
+        index = rest.find(delimiter)
+        if index != -1:
+            end = min(end, index)
+    authority, tail = rest[:end], rest[end:]
+    if "@" not in authority:
+        return url
+    host = authority.rpartition("@")[2]
+    if not host:
+        return url
+    return f"{scheme}://{host}{tail}"
+
+
 def git_origin_url() -> str:
-    """Return the configured ``remote.origin.url`` or empty string."""
-    return _run_git(["git", "config", "--get", "remote.origin.url"])
+    """Return ``remote.origin.url`` with any embedded credential removed.
+
+    Every caller uses the origin as repo identity for output or
+    transmission, never to authenticate, so stripping here protects all
+    of them at once.
+    """
+    return strip_url_credentials(_run_git(["git", "config", "--get", "remote.origin.url"]))
 
 
 def git_head_sha() -> str:

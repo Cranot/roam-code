@@ -153,3 +153,22 @@ def test_unmatched_suppression_does_not_attach(tmp_path, monkeypatch) -> None:
         results=[_minimal_result()],
     )
     assert "suppressions" not in doc["runs"][0]["results"][0]
+
+
+def test_version_control_provenance_strips_origin_credentials(monkeypatch) -> None:
+    import subprocess
+
+    from roam.output import sarif
+
+    def fake_run(args, **kwargs):
+        if args[:3] == ["git", "config", "--get"]:
+            stdout = "https://x-access-token:ghp_secret123@github.com/o/r.git\n"
+        elif "--abbrev-ref" in args:
+            stdout = "main\n"
+        else:
+            stdout = "abc1234deadbeef\n"
+        return subprocess.CompletedProcess(args=args, returncode=0, stdout=stdout, stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    provenance = sarif._version_control_provenance()
+    assert provenance[0]["repositoryUri"] == "https://github.com/o/r.git"

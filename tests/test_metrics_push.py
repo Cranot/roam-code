@@ -485,3 +485,12 @@ def test_cli_metrics_push_no_pr_analysis_omits_section(tmp_path, cli_runner, tin
     payload = parse_json_output(result)
     inner = payload.get("payload") or {}
     assert "last_pr_analysis" not in inner
+
+
+def test_infer_repo_id_never_includes_origin_credentials():
+    out = _infer_repo_id(
+        {"git_origin": "https://x-access-token:ghp_secret123@github.com/Cranot/roam-code.git"},
+        None,
+    )
+    assert out == "github.com/Cranot/roam-code"
+    assert "ghp_secret123" not in out

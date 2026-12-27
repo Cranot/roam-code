@@ -35,7 +35,12 @@ import click
 from click.testing import CliRunner
 
 from roam.capability import roam_capability
-from roam.commands.git_helpers import detect_roam_version, git_metadata, utc_timestamp
+from roam.commands.git_helpers import (
+    detect_roam_version,
+    git_metadata,
+    strip_url_credentials,
+    utc_timestamp,
+)
 from roam.commands.resolve import ensure_index
 from roam.output.formatter import WarningsOut, echo_text_warnings, json_envelope, to_json
 
@@ -122,7 +127,7 @@ def _infer_repo_id(git_meta: dict, repo_override: str | None) -> str:
     """Derive a stable repo identifier from --repo or the git origin URL."""
     if repo_override:
         return repo_override
-    origin = git_meta.get("git_origin", "")
+    origin = strip_url_credentials(git_meta.get("git_origin", ""))
     if not origin:
         return "<unknown>"
     # Normalise common origin shapes — git@github.com:org/repo.git, https://github.com/org/repo.git

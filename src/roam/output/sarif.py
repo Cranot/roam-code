@@ -944,7 +944,11 @@ def _version_control_provenance() -> list[dict]:
             "branch": branch,
         }
         if remote:
-            entry["repositoryUri"] = remote
+            # The origin may embed a CI token; SARIF is uploaded to code
+            # scanning services, so strip credentials before emitting it.
+            from roam.commands.git_helpers import strip_url_credentials
+
+            entry["repositoryUri"] = strip_url_credentials(remote)
         return [entry]
     except (subprocess.SubprocessError, OSError):
         return []
