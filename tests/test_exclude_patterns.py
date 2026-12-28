@@ -18,7 +18,7 @@ from roam.index.discovery import (
     discover_files,
     load_exclude_patterns,
 )
-from roam.index.gitignore import matches_exclude_patterns, matches_gitignore
+from roam.index.gitignore import _compile_pattern, matches_exclude_patterns, matches_gitignore
 
 # -----------------------------------------------------------------------
 # 1. Loading patterns from .roamignore
@@ -514,6 +514,95 @@ class TestGitignoreSemantics:
         """[!abc] matches any character NOT listed."""
         assert matches_gitignore("file_d.txt", "file_[!abc].txt")
         assert not matches_gitignore("file_a.txt", "file_[!abc].txt")
+
+    def test_malformed_char_class_is_literal_not_a_crash(self):
+        """An unterminated '[' in .roamignore/--glob must not kill indexing."""
+        for pattern in ("[", "[]", "[!]", "[a-", "file_[.txt", "[z-a].txt"):
+            assert not matches_gitignore("file_a.txt", pattern)
+        assert matches_gitignore("[", "[")
+        assert matches_gitignore("file_[.txt", "file_[.txt")
+        assert not matches_exclude_patterns("src/main.py", ["[", "*.log"])
+
+    def test_unterminated_char_classes_compile_in_linear_time(self):
+        """Making unterminated '[' literal must stay linear: precomputing
+        each scan's closer avoids introducing a quadratic rescan from
+        every now-literal '[' on "[[[[…". (The previous code consumed an
+        unterminated class to the end and crashed compiling it; it was
+        not itself quadratic.)"""
+        import time
+
+        for pattern, target in (
+            ("[" * 30000, "[" * 30000),
+            ("[!" * 15000, "[!" * 15000),
+            (r"[\[" * 15000, "[[" * 15000),
+        ):
+            started = time.monotonic()
+            assert matches_gitignore(target, pattern)
+            assert time.monotonic() - started < 2.0
+
+    def test_repeated_fragments_collapse_to_counted_repetition(self):
+        """A consecutive run of identical fragments must not generate a
+        fragment per repetition: "[[[[…", "????" and "[a][a]…" collapse
+        to a single counted repetition, so for such a run the generated
+        regex does not grow with the repetition count. (Alternating
+        fragments do not collapse; the regex can still be O(pattern
+        length) there.)"""
+        for pattern, target in (
+            ("[" * 30000, "[" * 30000),
+            ("?" * 30000, "a" * 30000),
+            ("[a]" * 10000, "a" * 10000),
+            ("[]]" * 10000, "]" * 10000),
+        ):
+            compiled, _basename = _compile_pattern(pattern)
+            assert len(compiled.pattern) < 64
+            assert matches_gitignore(target, pattern)
+            assert not matches_gitignore(target[:-1], pattern)
+            assert not matches_gitignore(target + "x", pattern)
+        # Collapsing preserves ordinary matching semantics.
+        assert matches_gitignore("aaa", "aaa")
+        assert not matches_gitignore("aa", "aaa")
+        assert matches_gitignore("axxb", "a??b")
+        assert not matches_gitignore("axb", "a??b")
+        assert matches_gitignore("ab", "[ab][ab]")
+        assert not matches_gitignore("a", "[ab][ab]")
+
+    def test_char_class_with_literal_bracket_first(self):
+        """[]] and [!]] put a literal ']' in the class (POSIX rule)."""
+        assert matches_gitignore("file_].txt", "file_[]].txt")
+        assert not matches_gitignore("file_a.txt", "file_[]].txt")
+        assert matches_gitignore("file_a.txt", "file_[!]].txt")
+        assert not matches_gitignore("file_].txt", "file_[!]].txt")
+
+    def test_char_class_escaped_members(self):
+        r"""[\]] is a class containing ']' — the escape hides it from the
+        closing-bracket scan; [\^a] contains '^' and 'a', not a negation."""
+        assert matches_gitignore("file_].txt", r"file_[\]].txt")
+        assert not matches_gitignore("file_a.txt", r"file_[\]].txt")
+        assert matches_gitignore("file_a.txt", r"file_[!\]].txt")
+        assert not matches_gitignore("file_].txt", r"file_[!\]].txt")
+        assert matches_gitignore("file_^.txt", r"file_[\^a].txt")
+        assert matches_gitignore("file_a.txt", r"file_[\^a].txt")
+        assert not matches_gitignore("file_b.txt", r"file_[\^a].txt")
+        # An escaped backslash does not hide the real closer.
+        assert matches_gitignore("file_a.txt", r"file_[a\\].txt")
+        assert not matches_gitignore("file_b.txt", r"file_[a\\].txt")
+        # [\] never closes (the ']' is escaped), so it stays literal.
+        assert matches_gitignore("[]", r"[\]")
+        assert not matches_gitignore("]", r"[\]")
+
+    def test_char_class_caret_negation(self):
+        """[^a] negates like [!a]; [^]] negates a literal ']'."""
+        assert matches_gitignore("file_b.txt", "file_[^a].txt")
+        assert not matches_gitignore("file_a.txt", "file_[^a].txt")
+        assert not matches_gitignore("file_/.txt", "file_[^a].txt")
+        assert matches_gitignore("file_a.txt", "file_[^]].txt")
+        assert not matches_gitignore("file_].txt", "file_[^]].txt")
+
+    def test_escaped_hash_and_bang_are_literal(self):
+        """\\# and \\! name files starting with # / ! (gitignore spec)."""
+        assert matches_exclude_patterns("#notes.md", [r"\#notes.md"])
+        assert matches_exclude_patterns("!important.log", ["*.log", r"\!important.log"])
+        assert matches_gitignore("#notes.md", r"\#notes.md")
 
     # -- Question mark --
 
