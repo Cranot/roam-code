@@ -297,6 +297,7 @@ _SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"gho_[A-Za-z0-9]{20,}"),
     re.compile(r"ghs_[A-Za-z0-9]{20,}"),
     re.compile(r"ghu_[A-Za-z0-9]{20,}"),
+    re.compile(r"ghr_[A-Za-z0-9]{20,}"),
     # OpenAI-style sk-proj- keys
     re.compile(r"sk-proj-[A-Za-z0-9_-]{20,}"),
     re.compile(r"sk-[A-Za-z0-9]{20,}"),

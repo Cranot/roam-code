@@ -66,10 +66,12 @@ __all__ = [
 # tests in ``tests/test_evidence_redaction_snapshots.py`` pin the
 # observable behavior.
 SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
-    # GitHub PAT (classic prefix is 36 chars; cover 32-40 for forward-compat).
-    re.compile(r"\bghp_[A-Za-z0-9_]{32,40}\b"),
-    # GitHub fine-grained PAT (82 chars; +/- a small tolerance window).
-    re.compile(r"\bgithub_pat_\w{80,90}\b"),
+    # GitHub classic/OAuth/user-to-server/server-to-server/refresh tokens.
+    # No upper bound: a capped quantifier plus ``\b`` fails to match a
+    # longer token at all, leaking it whole rather than redacting a prefix.
+    re.compile(r"\bgh[pousr]_[A-Za-z0-9_]{32,}\b"),
+    # GitHub fine-grained PAT (82 chars today; longer future forms included).
+    re.compile(r"\bgithub_pat_\w{80,}\b"),
     # OpenAI / Anthropic-shaped keys.
     re.compile(r"\bsk-[A-Za-z0-9_-]{20,}\b"),
     re.compile(r"\bAKIA[0-9A-Z]{16}\b"),  # AWS access key ID
