@@ -230,3 +230,20 @@ def test_each_pattern_fires(secret: str) -> None:
     """Each pattern in ``SECRET_PATTERNS`` fires on its canonical shape."""
     _, fired = redact_secrets_in_string(f"prefix {secret} suffix")
     assert fired is True, f"no pattern fired on {secret!r}"
+
+
+@pytest.mark.parametrize("prefix", ["ghp", "gho", "ghu", "ghs", "ghr"])
+def test_every_github_token_prefix_is_redacted(prefix: str) -> None:
+    token = prefix + "_" + "A1" * 30  # longer than the classic 36-char body
+    redacted, fired = redact_secrets_in_string(f"prefix {token} suffix")
+    assert fired is True
+    assert token not in redacted
+
+
+def test_collector_layer_also_redacts_github_refresh_tokens() -> None:
+    from roam.evidence.collector import _redact_secrets_in_string
+
+    token = "ghr_" + "B2" * 20
+    redacted, fired = _redact_secrets_in_string(f"prefix {token} suffix")
+    assert fired is True
+    assert token not in redacted
