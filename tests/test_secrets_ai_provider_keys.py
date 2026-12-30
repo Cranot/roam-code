@@ -89,3 +89,23 @@ def test_catalogue_covers_the_major_ai_providers() -> None:
     }
     missing = required - names
     assert not missing, f"AI-provider patterns missing from the catalogue: {sorted(missing)}"
+
+
+@pytest.mark.parametrize(
+    ("secret", "expected"),
+    [
+        ("github_pat_" + "A" * 82, "GitHub Fine-Grained Personal Access Token"),
+        (
+            "xoxp-123456789012-123456789012-abcdefghijklmnopqrstuvwx",
+            "Slack Bot Token",
+        ),
+        (
+            "xoxr-123456789012-123456789012-abcdefghijklmnopqrstuvwx",
+            "Slack Bot Token",
+        ),
+    ],
+)
+def test_token_prefix_variants_are_detected(secret: str, expected: str) -> None:
+    """Fine-grained GitHub PATs and non-bot Slack tokens scanned clean before."""
+    hits = _detect(f"TOKEN = '{secret}'")
+    assert expected in hits, f"{expected}: expected that pattern, got {sorted(hits)}"

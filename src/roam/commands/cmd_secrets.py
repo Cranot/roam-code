@@ -84,10 +84,21 @@ _SECRET_PATTERN_DEFS: list[dict] = [
         "pattern": r"ghp_[A-Za-z0-9]{36}",
         "severity": "high",
     },
+    {
+        # Fine-grained PATs use a distinct prefix the gh[pousr]_ family
+        # above cannot match; the producer-boundary redactor already
+        # covers this shape, so the scanner must not pass it as clean.
+        "name": "GitHub Fine-Grained Personal Access Token",
+        "pattern": r"github_pat_[A-Za-z0-9_]{80,90}",
+        "severity": "high",
+    },
     {"name": "GitLab Token", "pattern": r"glpat-[A-Za-z0-9\-]{20,}", "severity": "high"},
     {
+        # xoxb (bot), xoxp (user), xoxa (app), xoxr (refresh) and xoxs
+        # (session) tokens share the numeric-segment shape; only the
+        # bot prefix was covered, so a leaked user token scanned clean.
         "name": "Slack Bot Token",
-        "pattern": r"xoxb-[0-9]{10,13}-[0-9]{10,13}-[a-zA-Z0-9]{24}",
+        "pattern": r"xox[baprs]-[0-9]{10,13}-[0-9]{10,13}-[a-zA-Z0-9]{24}",
         "severity": "high",
     },
     {
@@ -321,6 +332,7 @@ _REMEDIATION: dict[str, str] = {
     "AWS Secret Key": "Use os.environ['AWS_SECRET_ACCESS_KEY'] or AWS Secrets Manager",
     "GitHub Token": "Use os.environ['GITHUB_TOKEN'] or GitHub Actions secrets",
     "GitHub Personal Access Token (classic)": "Use os.environ['GITHUB_TOKEN'] or GitHub Actions secrets",
+    "GitHub Fine-Grained Personal Access Token": "Revoke at github.com/settings/tokens; use os.environ['GITHUB_TOKEN'] or GitHub Actions secrets",
     "GitLab Token": "Use os.environ['GITLAB_TOKEN'] or CI/CD variables",
     "Slack Bot Token": "Use os.environ['SLACK_BOT_TOKEN'] or Slack app config",
     "Slack Webhook": "Use os.environ['SLACK_WEBHOOK_URL'] or secrets manager",
