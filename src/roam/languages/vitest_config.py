@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path, PurePosixPath
 
-from roam._glob_match import _expand_braces, _regex_preserving_doublestar_segments
+from roam._glob_match import _doublestar_match, _expand_braces
 from roam.observability import log_swallowed
 from roam.output.test_commands import _VITEST_DEFAULT_EXCLUDES, _config_patterns, _script_commands, _script_invocations
 from roam.parser_pack import DownloadError, LanguageNotFoundError, get_parser
@@ -86,7 +86,7 @@ def _glob(pattern):
         raise _Unknown
     if pattern.count("{") != pattern.count("}") or pattern.count("{") > 3 or pattern.count(",") > 15:
         raise _Unknown
-    return re.compile("|".join("(?:" + _regex_preserving_doublestar_segments(p) + ")" for p in _expand_braces(pattern)))
+    return _expand_braces(pattern)
 
 
 def _inside(file, root):
@@ -118,11 +118,11 @@ class VitestConfig:
         if self.documented_entries is not None and file not in self.documented_entries:
             return False
         rel = PurePosixPath(file).relative_to(self.root).as_posix()
-        if any(_glob(p).fullmatch(rel) for p in self.excludes):
+        if any(_doublestar_match(rel, expanded) for p in self.excludes for expanded in _glob(p)):
             return False
         if self.includes is None:
             return bool(_DEFAULT_ENTRY.search(rel))
-        return any(_glob(p).fullmatch(rel) for p in self.includes)
+        return any(_doublestar_match(rel, expanded) for p in self.includes for expanded in _glob(p))
 
     def rewrite(self, specifier: str) -> str | None:
         for prefix, root in (self.aliases or {}).items():

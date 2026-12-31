@@ -605,23 +605,27 @@ def _ts_project(root: str, config: str, ancestors: frozenset[str] = frozenset())
 
 
 @functools.lru_cache(maxsize=512)
-def _ts_scope_pattern(pattern: str) -> re.Pattern:
-    from roam._glob_match import _regex_preserving_doublestar_segments
-
+def _ts_scope_pattern(pattern: str) -> str:
     # TS treats a directory literal as recursively including its contents.
     if pattern == ".":
         pattern = "**/*"
     elif not re.search(r"[*?.]", posixpath.basename(pattern)):
         pattern = posixpath.join(pattern, "**", "*")
-    return re.compile(_regex_preserving_doublestar_segments(pattern))
+    return pattern
+
+
+def _ts_scope_match(pattern: str, file: str) -> bool:
+    from roam._glob_match import _doublestar_match
+
+    return _doublestar_match(file, _ts_scope_pattern(pattern))
 
 
 def _ts_project_owns(project: dict, file: str) -> bool:
     if file in project.get("files", ()):
         return True
     includes = project.get("include", [] if "files" in project else [posixpath.join(project["directory"], "**/*")])
-    return any(_ts_scope_pattern(p).fullmatch(file) for p in includes) and not any(
-        _ts_scope_pattern(p).fullmatch(file) for p in project.get("exclude", ())
+    return any(_ts_scope_match(p, file) for p in includes) and not any(
+        _ts_scope_match(p, file) for p in project.get("exclude", ())
     )
 
 

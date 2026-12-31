@@ -48,12 +48,7 @@ positive dead-export report on the public name.
 from __future__ import annotations
 
 import fnmatch
-import re
-from collections.abc import Iterator
 from functools import lru_cache
-
-_REGEX_META_CHARS = frozenset(r".+^${}()|[]")
-
 
 def _find_matching_brace(pat: str, start: int) -> int:
     """Return the index of the ``}`` matching the ``{`` at ``start``.
@@ -98,6 +93,9 @@ def _split_top_level_commas(s: str) -> list[str]:
     return parts
 
 
+_MAX_BRACE_EXPANSIONS = 1024
+
+
 @lru_cache(maxsize=512)
 def _expand_braces(pat: str) -> tuple[str, ...]:
     """Expand ``{a,b}``-style alternation into concrete pattern strings.
@@ -124,51 +122,134 @@ def _expand_braces(pat: str) -> tuple[str, ...]:
       like any other, may itself contain ``/`` or further wildcards, and
       is spliced back into the surrounding pattern before the normal
       matcher runs.
+    - Resource bound: expansion is iterative and capped at
+      ``_MAX_BRACE_EXPANSIONS`` concrete patterns. A pattern such as
+      ``{a,b}`` repeated 30 times would otherwise materialise over a
+      billion strings from a repo-supplied rule/policy pattern; over
+      the cap the pattern expands to nothing (matches nothing) instead
+      of exhausting memory.
     """
-    i = pat.find("{")
-    if i == -1:
-        return (pat,)
-    close = _find_matching_brace(pat, i)
-    if close == -1:
-        return (pat,)
-    prefix, inner, suffix = pat[:i], pat[i + 1 : close], pat[close + 1 :]
-    alternatives = _split_top_level_commas(inner)
-    out: list[str] = []
-    seen: set[str] = set()
-    for alt in alternatives:
-        for expanded in _expand_braces(prefix + alt + suffix):
-            if expanded not in seen:
-                seen.add(expanded)
-                out.append(expanded)
-    return tuple(out)
+    patterns = [pat]
+    while True:
+        expanded_any = False
+        out: list[str] = []
+        seen: set[str] = set()
+        for current in patterns:
+            i = current.find("{")
+            close = _find_matching_brace(current, i) if i != -1 else -1
+            if close == -1:
+                candidates = [current]
+            else:
+                expanded_any = True
+                prefix, inner, suffix = current[:i], current[i + 1 : close], current[close + 1 :]
+                candidates = [prefix + alt + suffix for alt in _split_top_level_commas(inner)]
+            for candidate in candidates:
+                if candidate not in seen:
+                    seen.add(candidate)
+                    out.append(candidate)
+                    if len(out) > _MAX_BRACE_EXPANSIONS:
+                        return ()
+        patterns = out
+        if not expanded_any:
+            return tuple(patterns)
 
 
-def _literal_regex_fragment(c: str) -> str:
-    return "\\" + c if c in _REGEX_META_CHARS else c
+def _doublestar_match(norm: str, pat: str) -> bool:
+    """Match a ``**`` pattern by NFA simulation instead of regex.
 
+    The previous translation (``**`` -> ``.*``) backtracks
+    catastrophically on patterns such as ``**a**a**a...b`` against a
+    long non-matching path — a repo-supplied rule/policy pattern could
+    hang the matcher. Thompson-style simulation over the same token
+    semantics (``*`` = ``[^/]*``, ``?`` = ``[^/]``, ``**/`` =
+    ``(?:.+/)?``, ``**`` = ``.*``, everything else literal) runs in
+    time proportional to ``len(path) * len(pattern)``.
+    """
+    # Build an epsilon-NFA. Transitions are (predicate, target) where
+    # predicate is None for epsilon, the sentinels below are the
+    # character classes of the old regex (``[^/]`` for ``*``/``?`` and
+    # ``.`` — any character except newline — for ``**``), and any other
+    # string matches that exact character.
+    not_slash = object()
+    dot = object()
+    dot_not_slash = object()
+    transitions: list[list[tuple[object, int]]] = [[]]
 
-def _next_segment_safe_fragment(pat: str, i: int) -> tuple[str, int]:
-    c = pat[i]
-    if c == "?":
-        return "[^/]", i + 1
-    if c != "*":
-        return _literal_regex_fragment(c), i + 1
-    if i + 1 >= len(pat) or pat[i + 1] != "*":
-        return "[^/]*", i + 1
-    if i + 2 < len(pat) and pat[i + 2] == "/":
-        return "(?:.+/)?", i + 3
-    return ".*", i + 2
+    def new_state() -> int:
+        transitions.append([])
+        return len(transitions) - 1
 
+    def add(source: int, predicate: object, target: int) -> None:
+        transitions[source].append((predicate, target))
 
-def _segment_safe_fragments(pat: str) -> Iterator[str]:
+    current = 0
     i = 0
     while i < len(pat):
-        fragment, i = _next_segment_safe_fragment(pat, i)
-        yield fragment
+        c = pat[i]
+        nxt = new_state()
+        if c == "?":
+            add(current, not_slash, nxt)
+            i += 1
+        elif c == "*" and i + 1 < len(pat) and pat[i + 1] == "*":
+            if i + 2 < len(pat) and pat[i + 2] == "/":
+                # (?:.+/)? — empty, or one-or-more dot chars followed by
+                # a final "/". The .+ must consume at least one char
+                # before that final slash, so a lone "/" does not match
+                # (``src/**/file.py`` rejects ``src//file.py``), while
+                # ``//`` and ``a/`` do. ``in_prefix`` = inside the .+;
+                # ``after_slash`` = just consumed the final slash and may
+                # exit, or keep consuming as a longer .+ ending later.
+                add(current, None, nxt)
+                in_prefix = new_state()
+                after_slash = new_state()
+                add(current, dot, in_prefix)
+                add(in_prefix, dot_not_slash, in_prefix)
+                add(in_prefix, "/", in_prefix)
+                add(in_prefix, "/", after_slash)
+                add(after_slash, None, nxt)
+                add(after_slash, dot_not_slash, in_prefix)
+                add(after_slash, "/", after_slash)
+                i += 3
+            else:
+                add(current, None, nxt)
+                add(current, dot, current)
+                i += 2
+        elif c == "*":
+            add(current, None, nxt)
+            add(current, not_slash, current)
+            i += 1
+        else:
+            add(current, c, nxt)
+            i += 1
+        current = nxt
+    accept = current
 
+    def closure(states: set[int]) -> set[int]:
+        stack = list(states)
+        while stack:
+            state = stack.pop()
+            for predicate, target in transitions[state]:
+                if predicate is None and target not in states:
+                    states.add(target)
+                    stack.append(target)
+        return states
 
-def _regex_preserving_doublestar_segments(pat: str) -> str:
-    return "".join(_segment_safe_fragments(pat))
+    states = closure({0})
+    for char in norm:
+        following: set[int] = set()
+        for state in states:
+            for predicate, target in transitions[state]:
+                if (
+                    predicate == char
+                    or (predicate is not_slash and char != "/")
+                    or (predicate is dot and char != "\n")
+                    or (predicate is dot_not_slash and char not in "/\n")
+                ):
+                    following.add(target)
+        if not following:
+            return False
+        states = closure(following)
+    return accept in states
 
 
 def _matches_glob(file_path: str, pattern: str) -> bool:
@@ -185,8 +266,7 @@ def _matches_glob(file_path: str, pattern: str) -> bool:
             if fnmatch.fnmatch(norm, expanded):
                 return True
             continue
-        regex = _regex_preserving_doublestar_segments(expanded)
-        if re.match(f"^{regex}$", norm) is not None:
+        if _doublestar_match(norm, expanded):
             return True
     return False
 

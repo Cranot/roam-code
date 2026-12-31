@@ -270,3 +270,39 @@ def test_brace_containing_path_separator():
 
 def test_expand_braces_dedupes_and_preserves_order():
     assert _expand_braces("{a,a,b}") == ("a", "b")
+
+
+def test_brace_expansion_is_capped():
+    # {a,b} x 30 would materialise over a billion patterns; over the
+    # cap the pattern matches nothing instead of exhausting memory.
+    assert _expand_braces("{a,b}" * 30) == ()
+    assert matches_glob("a" * 30, "{a,b}" * 30) is False
+    # Ordinary alternation well under the cap still expands fully.
+    assert len(_expand_braces("{a,b}" * 10)) == 1024
+
+
+def test_doublestar_matching_does_not_backtrack_catastrophically():
+    # The old regex translation (** -> .*) hung on this shape.
+    assert matches_glob("a" * 60, "**a" * 12 + "b") is False
+    assert matches_glob("a" * 60 + "b", "**a" * 12 + "b") is True
+    assert matches_glob("src/deep/nested/file.py", "src/**/file.py") is True
+    assert matches_glob("src/file.py", "src/**/file.py") is True
+
+
+def test_doublestar_slash_requires_a_char_before_the_final_slash():
+    # **/ is (?:.+/)? : empty, or .+ then "/". A lone slash is neither,
+    # so the NFA must not accept it as the whole **/ segment.
+    assert matches_glob("/", "**/") is False
+    assert matches_glob("src//file.py", "src/**/file.py") is False
+    assert matches_glob("//", "**/") is True
+    assert matches_glob("a/", "**/") is True
+    assert matches_glob("//file.py", "**/file.py") is True
+    assert matches_glob("/file.py", "**/file.py") is False
+
+
+def test_doublestar_dot_does_not_cross_newline():
+    # ** was regex .* and **/ was (?:.+/)? ; "." excludes newline,
+    # while * / ? were [^/] and still match it.
+    assert matches_glob("a\nb", "**") is False
+    assert matches_glob("a\n/b.py", "**/b.py") is False
+    assert matches_glob("a\nb", "**/*") is True
