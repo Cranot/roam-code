@@ -268,3 +268,11 @@ def test_validator_and_type_mismatch_type_check_wins() -> None:
     # Warning attribution: names the actual TYPE, not the value's content.
     assert "is 'int'" in msg
     assert "expected non-empty string" in msg
+
+
+def test_bool_does_not_pass_int_or_float_check() -> None:
+    warnings_out: list[str] = []
+    assert extract_typed({"limit": True}, "limit", int, 7, warnings_out=warnings_out) == 7
+    assert extract_typed({"ratio": True}, "ratio", (int, float), 1.5) == 1.5
+    assert extract_typed({"flag": True}, "flag", bool, False) is True
+    assert len(warnings_out) == 1

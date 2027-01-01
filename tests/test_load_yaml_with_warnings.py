@@ -625,3 +625,26 @@ class TestForceTinyParser:
         msg = str(exc_info.value)
         assert "force_tiny_parser" in msg
         assert "tiny_parser" in msg
+
+
+def test_non_utf8_config_is_read_error_not_exception(tmp_path: Path) -> None:
+    path = tmp_path / "config.yml"
+    path.write_bytes(b"rules: \xff\xfe\n")
+    warnings: list[str] = []
+    data, status = load_yaml_with_warnings(
+        path, config_label="config", warnings_out=warnings, return_status=True
+    )
+    assert data == {}
+    assert status == "read_error"
+    assert len(warnings) == 1
+
+
+def test_parse_rule_list_quoted_scalars_and_nan_stay_strings() -> None:
+    from roam.commands._yaml_loader import parse_rule_list
+
+    rules = parse_rule_list(
+        '- name: a\n  max: "5"\n  flag: "true"\n  ratio: nan\n  cap: inf\n  plain: 5\n'
+    )
+    assert rules == [
+        {"name": "a", "max": "5", "flag": "true", "ratio": "nan", "cap": "inf", "plain": 5}
+    ]

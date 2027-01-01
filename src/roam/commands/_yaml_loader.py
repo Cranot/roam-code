@@ -28,6 +28,7 @@ vocabulary the validator strings should mirror.
 from __future__ import annotations
 
 import json as _json
+import math as _math
 from pathlib import Path
 from typing import Any, Callable, Literal, Mapping, TypeVar, overload
 
@@ -206,7 +207,12 @@ def extract_typed(
     (``"expected a list"``, ``"expected a mapping"``, ``` `rules` ```).
     """
     value = config.get(key, default)
-    if isinstance(value, expected_type):
+    # bool is a subclass of int: `limit: true` must not pass an int/float
+    # check and silently act as 1.
+    bool_mismatch = isinstance(value, bool) and expected_type is not bool and not (
+        isinstance(expected_type, tuple) and bool in expected_type
+    )
+    if isinstance(value, expected_type) and not bool_mismatch:
         # Type check passed; run optional semantic validator (W1038-followup).
         # Type-mismatch wins over validator-fail by design — the isinstance
         # short-circuit above ensures the validator only runs on values of
@@ -515,7 +521,10 @@ def load_yaml_with_warnings(
     # ---- Read ------------------------------------------------------------
     try:
         text = path.read_text(encoding="utf-8")
-    except OSError as exc:
+    except (OSError, UnicodeDecodeError) as exc:
+        # UnicodeDecodeError is a ValueError, not an OSError: a config file
+        # saved in a legacy encoding used to crash the caller, breaking the
+        # module mandate that callers never see exceptions.
         append_warning(
             warnings_out,
             config_label,
@@ -680,20 +689,31 @@ def parse_rule_list(text: str) -> list[dict[str, Any]]:
         elif current_rule and ":" in stripped:
             key, val = stripped.split(":", 1)
             key = key.strip()
-            val_str = val.strip().strip('"').strip("'")
+            raw_val = val.strip()
             coerced: Any
-            if val_str.lower() == "true":
-                coerced = True
-            elif val_str.lower() == "false":
-                coerced = False
+            if len(raw_val) >= 2 and raw_val[0] == raw_val[-1] and raw_val[0] in "\"'":
+                # Quoted scalars are strings in YAML: "5" / "true" must not
+                # be coerced the way the unquoted forms are.
+                coerced = raw_val[1:-1]
             else:
-                try:
-                    coerced = int(val_str)
-                except ValueError:
+                val_str = raw_val.strip('"').strip("'")
+                if val_str.lower() == "true":
+                    coerced = True
+                elif val_str.lower() == "false":
+                    coerced = False
+                else:
                     try:
-                        coerced = float(val_str)
+                        coerced = int(val_str)
                     except ValueError:
-                        coerced = val_str
+                        try:
+                            number = float(val_str)
+                        except ValueError:
+                            coerced = val_str
+                        else:
+                            # float() accepts nan/inf spellings YAML treats
+                            # as plain strings; a NaN threshold would make
+                            # every later comparison silently False.
+                            coerced = number if _math.isfinite(number) else val_str
             current_rule[key] = coerced
 
     if current_rule:
